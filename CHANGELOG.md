@@ -30,6 +30,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Macros can ask for the fields of a type, also of another module: `(fields User)`.
 - `(defer (net/close fd))` runs code at the end of the scope, also with `return`, `break`, `continue`, `try!`, `some!` and `become`.
 - A macro can expand to a `def` or a `var` in a body. Before, this was possible only at the top level.
+- A program that stops shows the calls that led there, each with its file, line and function: after a failed index check, a division by zero,
+  a failed `assert` and a `panic`. This works with our own code generator, on ARM64. Programs do not become slower, but larger:
+  130 bytes for a small one, a quarter for the compiler.
 
 ### Changed
 

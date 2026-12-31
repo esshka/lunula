@@ -32,7 +32,8 @@ function here(src, how) {
 }
 function native(src, how) {
   writeFileSync(join(dir, 'main.lun'), src);
-  return spawnSync('sh', ['-c', '"$0" "$@" 2>&1', L, how === 'error' ? 'run' : how, 'main.lun'], { cwd: dir, encoding: 'utf8' }).stdout.trimEnd();
+  return spawnSync('sh', ['-c', '"$0" "$@" 2>&1', L, how === 'error' ? 'run' : how, 'main.lun'], { cwd: dir, encoding: 'utf8' }).stdout
+    .replace(/^  (at .+ in .+|\.\.\.)\n/gm, '').trimEnd();                  // wasm does not show the calls: see tests/calls.py
 }
 
 // the standard library inside the module is complete

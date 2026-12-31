@@ -1,0 +1,80 @@
+;; trace.lun — the table that std/core/trace.lun reads after an error: for each address that a call returns to,
+;; where this call is in the source. Our own code generator fills it; with LLVM it stays empty.
+;;
+;; If a function was copied in place of a call, the place of each call in the copy leads to the place of the
+;; replaced call. So the functions that disappeared are still in the trace.
+
+(var m-pos 0)                                              ; what becomes MIR now: file, line and column in one number; 0: unknown
+(var pl-pos (new (Vec i64))) (var pl-fn (new (Vec i64)))   ; place number p - 1 -> its position, the symbol of its function,
+(var pl-up (new (Vec i64)))                                ; and the place of the call that this function replaced, or 0
+(var pl-key (new (Map str i64)))
+
+(defn pos-of [file i64, line i64, col i64] -> i64 (bit-or (<< file 40) (bit-or (<< line 12) (omin col 4095))))
+(defn place [pos i64, fn i64, up i64] -> i64
+  (def key (str pos " " fn " " up))
+  (def old (.get-or pl-key key 0))
+  (when (> old 0) (return old))
+  (.push pl-pos pos) (.push pl-fn fn) (.push pl-up up)
+  (.put pl-key key (.len pl-pos))
+  (.len pl-pos))
+(defn call-place [] -> i64 (if (= m-pos 0) 0 (place m-pos (.sym mf) 0))) ; the place of a call that is made now
+(defn place-in [p i64, call i64] -> i64                    ; the same place in a copy that replaces a call
+  (when (or (= p 0) (= call 0)) (return (+ p call)))       ; code that the compiler made, such as a release, has no place
+  (def up (at pl-up (- p 1)))
+  (place (at pl-pos (- p 1)) (at pl-fn (- p 1)) (if (= up 0) call (place-in up call))))
+
+(defn is-stop-fn [s str] -> bool                           ; the functions that print an error: a trace starts at their callers
+  (or (= s "core/bounds-fail") (= s "core/div-fail") (= s "core/assert-fail") (= s "core/panic-str") (= s "core/fail-exit")
+      (= s "core/library-function") (= s "core/library-fail")))
+(defn trace-last [order (Vec i64)] -> (Vec i64)            ; the code of a trace runs once, so it must not push the other functions apart
+  (def out (new (Vec i64)))
+  (for [pass 0 2]
+    (for [i 0 (.len order)]
+      (def name (.name (at m-syms (.sym (at m-fns (at order i))))))
+      (when (= (or (= name "core/fail-exit") (str/starts-with name "core/trace")) (= pass 1)) (.push out (at order i)))))
+  out)
+
+(defn trace-sym [] -> i64                                  ; the optimizer must not know what is in it, so it can change
+  (when (< (sym-find "calls") 0) (put-word (sym-add "calls" "lunula.calls" Y-RW) 0))
+  (sym-find "calls"))
+
+(var tb-at (new (Vec i64))) (var tb-place (new (Vec i64))) ; the word after each call, in order, and the place of the call
+(defn note-call [p i64]
+  (when (and (> p 0) (not (is-stop-fn (.name (at m-syms (at pl-fn (- p 1)))))))
+    (.push tb-at (.len ac)) (.push tb-place p)))
+
+(var tb-text (new Bytes)) (var tb-texts (new (Map str i64)))
+(defn text-at [s str, file i64] -> i64                     ; a constant string, as str-const makes it, behind a word for its file
+  (def key (str file " " s))
+  (when (.has tb-texts key) (return (.get-or tb-texts key 0)))
+  (def from (if (< file 0) 0 (text-at (at g-files file) -1)))
+  (pad-to tb-text 8)
+  (def here (+ (.len tb-text) 8))
+  (.put tb-texts key here)
+  (u64 tb-text from) (u64 tb-text (str/len s)) (text tb-text s) (.push tb-text 0)
+  here)
+
+;; The address of the code; its size and where the strings start, both in bytes; a word for the reader. Then numbers (uleb) for each call:
+;; the distance from the call before it, in instructions, and one or more places: the name of the function / 4, + 1 if
+;; another place follows; line; column. The name is 8 bytes behind the distance of the name of its file.
+(defn fill-trace [first i64]                               ; first: the symbol of the first function in the code
+  (def s (sym-find "calls"))
+  (when (< s 0) (return))
+  (def b (new Bytes))
+  (var last 0)
+  (for [k 0 (.len tb-at)]
+    (uleb b (- (at tb-at k) last))
+    (set! last (at tb-at k))
+    (var p (at tb-place k))
+    (while (> p 0)
+      (def pos (at pl-pos (- p 1))) (def up (at pl-up (- p 1)))
+      (uleb b (+ (/ (text-at (fn-short (.name (at m-syms (at pl-fn (- p 1))))) (>> pos 40)) 4) (if (> up 0) 1 0)))
+      (uleb b (bit-and (>> pos 12) 0xFFFFFFF)) (uleb b (bit-and pos 4095))
+      (set! p up)))
+  (pad-to b 8)
+  (def y (at m-syms s))
+  (.clear (.data y))
+  (put-addr s first)
+  (u64 (.data y) (* 4 (.len ac))) (u64 (.data y) (+ 32 (.len b))) (u64 (.data y) 0)
+  (.append (.data y) b)
+  (.append (.data y) tb-text))

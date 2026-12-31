@@ -25,6 +25,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |
 | 12 | `lower.lun`, `lower-program.lun` | typed AST to MIR: expressions and checks; whole programs and hot builds |
 | 12 | `libraries.lun` | `extern` with `:from`: the lookup at the first call, and the list for `lunula audit` |
+| 12 | `trace.lun` | the place of each call in the source, for the calls that a program shows when it stops |
 | 12 | `release.lun` | the code that counts owners and releases values |
 | 12 | `owncheck.lun` | a second look at the releases: see [Memory](#memory) |
 | 13 | `opt.lun` and the files in [The optimizer](#the-optimizer) | faster MIR |
@@ -101,6 +102,17 @@ directions. A pass that changes loops makes a plan in SSA form, then changes pla
 comes in front of it, behind a test that no index leaves its array and that no arrays overlap. So a program that stops with an error
 does it at the same place, with the same message. If a pass is not sure, it changes nothing.
 
+## The calls after an error
+
+`fail-exit` in `std/core.lun` calls `trace` in `std/core/trace.lun`. It follows the frames through x29 and looks for each address in a table that
+`trace.lun` made: from the address behind a call to its function, file and line. Nothing reads this table before an error. The rules that keep it right:
+
+- `gen` keeps the position of the expression in `m-pos`, and each call in MIR gets it as its place, in `w`. No pass of the optimizer looks at it.
+- If a pass copies a function in place of a call, the place of each copied call leads to the place of the replaced one (`place-in`).
+- Each function that calls has a frame with x29 and x30. If its calls never return, only these calls make one, so the normal path costs nothing.
+- An address outside the code of the program ends the list, because there x29 can be anything. The first function of a fiber returns to 1, and its
+  x29 leads to the stack of the handler.
+
 ## Effects
 
 The compiler has four small parts for effects, and [`std/effect.lun`](../std/effect.lun) has the rest: macros and a library.
@@ -145,6 +157,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 |---|---|
 | `examples` | the examples run; the benchmarks compile |
 | `fmt` | all files of the repository are formatted and keep their tokens; random spaces come back; a file with errors does not change |
+| `calls` | the calls that a program shows when it stops: closures, handlers, tests, hot builds, deep recursion |
 | `errors` | each code has a section in `ERRORS.md`, and the programs there do what the page says |
 | `wasm` | native and wasm print the same; exports work |
 | `web` | the compiler as wasm makes the same bytes as the native one; its console; each program of the tutorial, here and natively |

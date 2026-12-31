@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
+ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -20,6 +20,7 @@ t_examples() {
   for f in bench/*.lun; do $L check --strict "$f" > /dev/null; ok $? "check --strict $f"; done
 }
 t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures and crashes"; }
+t_calls() { python3 tests/calls.py; ok $? "the calls that a program shows when it stops"; }
 t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
 t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }
 t_wasm() {  # the same program must print the same thing natively and as wasm

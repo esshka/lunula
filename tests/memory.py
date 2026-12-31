@@ -9,6 +9,7 @@ hot build. LLVM without optimization builds some of them too. Usage: python3 tes
 """
 import os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from calls import no_calls
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 60
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 KEEP = os.environ.get('KEEP')
@@ -246,7 +247,7 @@ class G:
 def sh(cmd, env={}):
     try: p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=60, env={**os.environ, **env})
     except subprocess.TimeoutExpired: return 'timeout', ''
-    return p.returncode, p.stdout + p.stderr
+    return p.returncode, p.stdout + no_calls(p.stderr)
 
 def one(k):
     src = G(random.Random(SEED * 1000003 + k)).program()

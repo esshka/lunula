@@ -7,6 +7,7 @@ Our build uses LUNULA_HEAP=check, so it also finds wrong counts of owners. Usage
 """
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from calls import no_calls
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 40
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 PAD = ' '.join(f'(+= acc (* (bit-xor k {i}) (+ acc {i * 3 + 1})))' for i in range(12))        # too large to be copied into a caller
@@ -116,7 +117,7 @@ class G:
 
 def sh(cmd, env={}):
     p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120, env={**os.environ, **env})
-    return p.returncode, p.stdout + p.stderr
+    return p.returncode, p.stdout + no_calls(p.stderr)
 def one(k):
     src = G(random.Random(SEED * 1000003 + k)).program()
     with tempfile.TemporaryDirectory() as d:

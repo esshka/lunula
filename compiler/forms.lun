@@ -68,7 +68,8 @@
   (sp "raw/load32" X-RAW) (sp "raw/store32" X-RAW) (sp "raw/add" X-RAW) (sp "raw/null" X-RAW)
   (sp "raw/copy" X-RAW) (sp "raw/fill" X-RAW) (sp "raw/sqrt" X-RAW) (sp "raw/floor" X-RAW) (sp "raw/ceil" X-RAW)
   (sp "raw/abs" X-RAW) (sp "raw/trunc" X-RAW) (sp "raw/ctz" X-RAW) (sp "raw/f64-bits" X-RAW) (sp "raw/bits-f64" X-RAW)
-  (sp "raw/switch" X-RAW) (sp "raw/argc" X-RAW) (sp "raw/argv" X-RAW) (sp "raw/heap-base" X-RAW) (sp "raw/grow" X-RAW) (sp "raw/trap" X-RAW))
+  (sp "raw/switch" X-RAW) (sp "raw/argc" X-RAW) (sp "raw/argv" X-RAW) (sp "raw/heap-base" X-RAW) (sp "raw/grow" X-RAW) (sp "raw/trap" X-RAW)
+  (sp "raw/frame" X-RAW) (sp "raw/calls" X-RAW))
 
 (defn need-args [e Sexp, lo i64, hi i64] -> bool
   (def n (- (nkids e) 1))
@@ -633,9 +634,9 @@
      (.push k (check-val (kid e 1) TY-PTR))
      (.push k (check-val (kid e 2) (if (= s "raw/copy") TY-PTR TY-I64)))
      (.push k (check-val (kid e 3) TY-I64)))
-    ((or (= s "raw/argc") (= s "raw/argv") (= s "raw/heap-base"))
+    ((or (= s "raw/argc") (= s "raw/argv") (= s "raw/heap-base") (= s "raw/frame") (= s "raw/calls"))
      (set! (.k out) N-ARGV)
-     (set! (.x out) (cond ((= s "raw/argc") 0) ((= s "raw/argv") 1) (else 2)))
+     (set! (.x out) (cond ((= s "raw/argc") 0) ((= s "raw/argv") 1) ((= s "raw/frame") 4) ((= s "raw/calls") 5) (else 2)))
      (set! (.ty out) (if (= s "raw/argc") TY-I64 TY-PTR)))
     ((= s "raw/trap") (set! (.k out) N-TRAP) (set! (.ty out) TY-NEVER))
     ((= s "raw/grow")

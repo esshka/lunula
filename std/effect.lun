@@ -96,7 +96,7 @@
   (.push f.keys 0) (.push f.fns end-fn) (.push f.calls end-call)
   (def sp (raw/add f.stack (- STACK 32)))
   (raw/store sp 0 (raw/load Ptr start-fn 0))
-  (raw/store sp 8 1) (raw/store sp 16 0) (raw/store sp 24 0)
+  (raw/store sp 8 1) (raw/store sp 16 (raw/add (as Ptr f) 8)) (raw/store sp 24 0) ; from `back`, a trace finds the stack below this one
   (set! f.sp sp)
   id)
 

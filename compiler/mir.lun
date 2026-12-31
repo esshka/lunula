@@ -19,7 +19,7 @@
 (def M-ST 12)     ; w bytes at a + n = b
 (def M-LDX 13)    ; d = w bytes at a + b * n; n is 1 or w
 (def M-STX 14)    ; w bytes at a + b * n = c; n is 1 or w
-(def M-CALL 15)   ; d = symbol n (args)
+(def M-CALL 15)   ; d = symbol n (args)           w, here and below: its place, see trace.lun
 (def M-ICALL 16)  ; d = code at address a (args)
 (def M-EXT 17)    ; d = C function with the signature g-exts[n] (args)     a: its address, if it is from a library
 (def M-COPY 18)   ; copy c bytes from b to a; they may overlap
@@ -51,6 +51,7 @@
 (def U-FNEG 1) (def U-SQRT 2) (def U-FLOOR 3) (def U-CEIL 4) (def U-FABS 5) (def U-FTRUNC 6)
 (def U-FBITS 7) (def U-BITSF 8) (def U-I2F 9) (def U-F2I 10) (def U-SX32 11) (def U-P2I 12) (def U-I2P 13)
 (def U-CTZ 15)    ; number of zero bits below the lowest 1; 64 for 0
+(def U-FRAME 16)  ; the address of this frame, for std/core/trace.lun; a has no meaning
 (def U-FENCE 14)  ; same address, but memory must not be reordered across it
 
 ;; Alias classes: accesses with different classes never touch the same memory, except that
@@ -97,6 +98,7 @@
   (set! mf (MFn :sym sym :kind kind :params (new (Vec i64)) :ret ret :cls (new (Vec i64)) :blks (new (Vec Blk)) :order (new (Vec i64))))
   (set! m-named (new (Vec bool)))
   (set! m-depth 0)
+  (set! m-pos 0)
   (.push m-fns mf)
   (at-blk (blk)))
 
@@ -130,7 +132,7 @@
   (def i (ins M-BRC -1 a b -1 op rare)) (set! (.args i) (two t f)))
 (defn call-v [s i64, c i64, args (Vec i64)] -> i64
   (def d (if (< c 0) -1 (vreg c)))
-  (def i (ins M-CALL d -1 -1 -1 s 0)) (set! (.args i) args)
+  (def i (ins M-CALL d -1 -1 -1 s (call-place))) (set! (.args i) args)
   d)
 
 ;; d = v. The instruction that made v writes to d directly if nobody else reads v.
@@ -237,7 +239,7 @@
 (defn un-name [u i64] -> str
   (cond ((= u U-FNEG) "fneg") ((= u U-SQRT) "sqrt") ((= u U-FLOOR) "floor") ((= u U-CEIL) "ceil") ((= u U-FABS) "fabs")
         ((= u U-FTRUNC) "ftrunc") ((= u U-FBITS) "f64-bits") ((= u U-BITSF) "bits-f64") ((= u U-I2F) "i64->f64") ((= u U-F2I) "f64->i64")
-        ((= u U-SX32) "sext32") ((= u U-P2I) "ptr->i64") ((= u U-I2P) "i64->ptr") ((= u U-CTZ) "ctz") (else "fence")))
+        ((= u U-SX32) "sext32") ((= u U-P2I) "ptr->i64") ((= u U-I2P) "i64->ptr") ((= u U-CTZ) "ctz") ((= u U-FRAME) "frame of") (else "fence")))
 (defn args-str [i Ins] -> str
   (def sb (new StringBuilder))
   (.push sb "(")

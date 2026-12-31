@@ -1,0 +1,65 @@
+;; trace.lun — after an error: the calls that led to it, the newest first. A part of core.lun.
+;;
+;; Our own code generator makes a chain of all calls: x29 is the address of a word with the x29 of the caller, and the
+;; next word is where to continue there. compiler/trace.lun describes the table that says which call this is. With LLVM
+;; there is no table, and nothing is printed.
+;;
+;; This code allocates nothing, because the memory can be full. It has no global, and it does not use StringBuilder: the
+;; first needs code at the start of each program, and the second changes which functions the optimizer copies.
+
+(def TRACE-LINES 30)                                       ; a deep recursion prints only so many
+
+(defn- trace-num [table Ptr] -> i64                         ; the next number of the table
+  (var at-byte (raw/load Ptr table 24))
+  (var v 0) (var s 0) (var b 128)
+  (while (>= b 128)
+    (set! b (raw/load8 at-byte 0))
+    (set! at-byte (raw/add at-byte 1))
+    (set! v (bit-or v (<< (bit-and b 127) s)))
+    (+= s 7))
+  (raw/store table 24 at-byte)
+  v)
+
+(defn- trace-print [before str, n i64]                      ; a text and a number
+  (if (< n 10) (eprint-raw before) (trace-print before (/ n 10)))
+  (write-all 2 (raw/add (cstr "0123456789") (% n 10)) 1))
+
+(defn- trace-call [table Ptr, back i64, limit i64] -> i64   ; print the call that returns to the instruction `back`; the number of lines
+  (def names (raw/add table (raw/load i64 table 16)))
+  (raw/store table 24 (raw/add table 32))
+  (var here 0) (var lines 0)
+  (while (and (< here back) (< (raw/load i64 table 24) (as i64 names)))
+    (+= here (trace-num table))
+    (var more true)
+    (while more
+      (def name (trace-num table)) (def line (trace-num table)) (def col (trace-num table))
+      (set! more (= (bit-and name 1) 1))
+      (when (= here back)
+        (when (= lines limit) (return (+ lines 1)))
+        (inc! lines)
+        (def fun (raw/add names (* (>> name 1) 8)))
+        (def file (raw/add names (raw/load i64 fun -8)))
+        (eprint-raw "  at ") (eprint-raw (raw/ref str file)) (trace-print ":" line) (trace-print ":" col)
+        (eprint-raw " in ") (eprint-raw (raw/ref str fun)) (eprint-raw "\n"))))
+  lines)
+
+(defn- trace []
+  (def table (raw/calls))
+  (def code (raw/load i64 table 0))
+  (when (= code 0) (return))
+  (var fp (raw/load i64 (raw/frame) 0))
+  (var back (raw/load i64 (raw/frame) 8))
+  (var lines 0)
+  (for [n 0 1000]
+    (if (= back 1)                                         ; the first function of a fiber: see `make` in effect.lun
+        (set! fp (raw/load i64 (raw/load Ptr (as Ptr fp) 0) 16))
+        (do
+          (def off (- back code))                          ; in C code, or in an older version of a hot build, x29 can be anything
+          (when (or (< off 0) (> off (raw/load i64 table 8))) (return))
+          (+= lines (trace-call table (/ off 4) (- TRACE-LINES lines)))
+          (when (> lines TRACE-LINES) (break))))
+    (def next (raw/load i64 (as Ptr fp) 0))
+    (set! back (raw/load i64 (as Ptr fp) 8))
+    (when (and (!= back 1) (<= next fp)) (return))         ; a caller is at a higher address
+    (set! fp next))
+  (eprint-raw "  ...\n"))

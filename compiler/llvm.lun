@@ -137,6 +137,7 @@
     ((= u U-CTZ)
      (need "cttz" "declare i64 @llvm.cttz.i64(i64, i1)")
      (op1 (str "call i64 @llvm.cttz.i64(i64 " a ", i1 false)")))
+    ((= u U-FRAME) "null")
     ((= u U-P2I) (op1 (str "ptrtoint ptr " a " to i64")))
     ((= u U-I2P) (op1 (str "inttoptr i64 " a " to ptr")))
     (else (op1 (str "call ptr asm sideeffect \"\", \"=r,0,~{memory}\"(ptr " a ")")))))

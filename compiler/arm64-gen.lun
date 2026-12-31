@@ -122,11 +122,13 @@
 (defn emit-call [i Ins]
   (def by-reg (= (.op i) M-ICALL))
   (def pl (places (.args i) 1000))
+  (when (= g-frame 0) (a-pair STP-PRE FP LR SP -16) (a-addi FP SP 0)) ; a call that never returns needs no frame, but a trace does
   (save-rare i true)
   (when by-reg (put-in 16 (.a i)))
   (pass-below (.args i) pl)
   (pass (.args i) pl)
   (if by-reg (a-callr 16) (a-call (.n i)))
+  (note-call (.w i))
   (take-result (.d i))
   (save-rare i false))
 
@@ -270,7 +272,7 @@
     (else
      (def d (dst (.d i) 16))
      (def a (use-i (.a i) 16))
-     (cond ((= u U-SX32) (a2 SXTW d a)) ((= u U-CTZ) (a2 RBIT d a) (a2 CLZ d d)) (else (a-mov d a)))
+     (cond ((= u U-SX32) (a2 SXTW d a)) ((= u U-CTZ) (a2 RBIT d a) (a2 CLZ d d)) ((= u U-FRAME) (a-mov d FP)) (else (a-mov d a)))
      (done (.d i) 16))))
 
 (defn emit-memory [i Ins]
@@ -316,7 +318,7 @@
   (a-addi 15 SP 0)
   (a-mem false 15 a 0 8 15)
   (a-addi SP b 0)
-  (a-pair LDP-POST 16 17 SP 16)
+  (a-pair LDP-POST 16 LR SP 16)                            ; for std/core/trace.lun: a function that starts returns to 1
   (a-pair LDP-POST FP 19 SP 16)
   (a-jumpr 16))
 

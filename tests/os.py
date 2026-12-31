@@ -15,9 +15,8 @@ def programs(d):
         r = subprocess.run([L, 'test', src], cwd=d, stdin=subprocess.DEVNULL, env={**os.environ, **env}, capture_output=True, text=True, errors='replace')
         check(r.returncode == 0 and os.listdir(d) == [], f'tests/os.lun with {env}', os.listdir(d), r.stdout[-2000:], r.stderr[-2000:])
 
-def talk(fd, until):
-    """what the program writes to its terminal, up to a text"""
-    out = b''
+def talk(fd, until, out=b''):
+    """what the program writes to its terminal, up to a text; out: what is here already"""
     while until not in out:
         if not select.select([fd], [], [], 20)[0]: break
         try: part = os.read(fd, 4096)
@@ -26,10 +25,11 @@ def talk(fd, until):
         out += part
     return out.decode(errors='replace').replace('\r\n', '\n')
 
+CALLS_OF_PANIC = '  at tests/term.lun:11:25 in ask\n  at tests/term.lun:17:10 in main\n' if own and os.environ.get('LUNULA_BACKEND') != 'llvm' else ''
 def terminal(d):
     subprocess.run([L, 'build', 'tests/term.lun', '-o', f'{d}/term'], check=True)
     for end, want, status in (('', 'end\n', 0), ('early', 'error: cannot list /no/such/folder: No such file or directory\n', 0),
-                              ('panic', 'panic: stop\n', 1), ('exit', '', 5)):
+                              ('panic', 'panic: stop\n' + CALLS_OF_PANIC, 1), ('exit', '', 5)):
         ours, theirs = pty.openpty()
         fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack('4H', 33, 101, 0, 0))
         before = termios.tcgetattr(theirs)
@@ -44,8 +44,8 @@ def terminal(d):
             got = talk(ours, b'>\r\n'); out += got
             check(got.split('\n')[0] == f'<{key.encode().hex()}>', f'the key {key!r}', repr(got))   # and no echo
         os.write(ours, b'')
+        rest = talk(ours, want.replace('\n', '\r\n').encode(), out.split('<71>\n')[-1].replace('\n', '\r\n').encode())  # first, because the program waits for a reader
         check(p.wait(20) == status, f'the status of {end!r}', p.returncode)
-        rest = out.split('<71>\n')[-1] + (talk(ours, want.replace('\n', '\r\n').encode()) if want and want not in out else '')
         check(rest == want, f'the end of {end!r}', repr(rest))
         after = termios.tcgetattr(theirs)
         after[3] &= ~getattr(termios, 'PENDIN', 0)          # the kernel of macOS sets it when lines come back

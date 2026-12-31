@@ -105,7 +105,7 @@
 
 (defn call-code [op i64, code i64, c i64, args (Vec i64)] -> i64
   (def d (if (< c 0) -1 (vreg c)))
-  (def i (ins op d code -1 -1 0 0)) (set! (.args i) args)
+  (def i (ins op d code -1 -1 0 (call-place))) (set! (.args i) args)
   d)
 
 (defn gen-call [n Node, tail bool] -> i64
@@ -379,7 +379,7 @@
   (def key (str "clos " fi))
   (when (>= (sym-find key) 0) (return (sym-find key)))
   (def f (at g-fns fi))
-  (def outer mf) (def ob mb) (def od m-depth) (def on m-named)
+  (def outer mf) (def ob mb) (def od m-depth) (def on m-named) (def op m-pos)
   (def s (sym-add (str "thunk " fi) (str "thunk:" (.name f)) Y-FN))
   (m-start s MK-FN (cls-of (.ret f)))
   (param T-P)
@@ -390,7 +390,7 @@
              (ins M-TAIL -1 -1 -1 -1 (fsym fi) 0)))
   (set! (.args i) as)
   (m-finish)
-  (set! mf outer) (set! mb ob) (set! m-depth od) (set! m-named on)
+  (set! mf outer) (set! mb ob) (set! m-depth od) (set! m-named on) (set! m-pos op)
   (const-object key (str "clos:" (.name f)) s 0))
 
 (defn gen-closure [n Node] -> i64
@@ -439,8 +439,11 @@
     (seal)))
 
 (defn gen [n Node] -> i64
+  (def outer m-pos)
+  (when (>= (.file n) 0) (set! m-pos (pos-of (.file n) (.line n) (.col n))))
   (def v (gen-node n (.k n)))
   (when (and (has-flag n F-LATE) (>= v 0) (not (.pin (at (.locals (at g-fns g-fi)) (.tmp n))))) (push-own v (.ty n) false))
+  (set! m-pos outer)
   v)
 (defn gen-node [n Node, k i64] -> i64
   (cond
@@ -581,7 +584,10 @@
            (else (un-v (cond ((= x 1) U-SQRT) ((= x 2) U-FLOOR) ((= x 3) U-CEIL) ((= x 4) U-FABS) (else U-FTRUNC)) T-F v))))
     ((= k N-NULL) (null-v))
     ((= k N-ARGV)
-     (if (= (.x n) 0) (ld-v T-I (adr-v (arg-sym "argc")) 0 8 A-ANY) (ld-v T-P (adr-v (arg-sym "argv")) 0 8 A-ANY)))
+     (cond ((= (.x n) 0) (ld-v T-I (adr-v (arg-sym "argc")) 0 8 A-ANY))
+           ((= (.x n) 4) (un-v U-FRAME T-P (int-v 0)))
+           ((= (.x n) 5) (adr-v (trace-sym)))
+           (else (ld-v T-P (adr-v (arg-sym "argv")) 0 8 A-ANY))))
     ((= k N-SWITCH) (def a (gen (nk n 0))) (ins M-SWITCH -1 a (gen (nk n 1)) -1 0 0) -1)
     ((= k N-TRAP) (ins M-TRAP -1 -1 -1 -1 0 0) (dead-end) -1)
     (else (dead-end) -1)))

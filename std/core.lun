@@ -432,7 +432,8 @@
 (defn eprintln-str [s str] (eprint-raw s) (eprint-raw "\n"))
 
 (defn fail-exit []
-  (if-target wasm32 (raw/trap) (do (flush-out) (exit 1) (raw/trap))))
+  (if-target wasm32 (raw/trap) (do (trace) (flush-out) (exit 1) (raw/trap))))
+(include "core/trace.lun")
 (defmacro panic [msg] `(do (core/panic-str ~msg) (raw/trap)))
 (defn panic-str [msg str] (eprintln-str (str "panic: " msg)) (fail-exit))
 (defn assert-fail [msg str] (eprintln-str msg) (fail-exit))

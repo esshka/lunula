@@ -180,6 +180,22 @@ is not proved is a compile error instead of a runtime check. `pop`, `last`, `ins
 know with `:requires`. Your own functions can have such a clause: `:strict-requires` is enforced only in
 strict mode. Still checked while running: `assert`, `panic`, `(.pop heap)`, arenas and running out of memory.
 
+**When a program stops** at a failed check, an `assert` or a `panic`, it shows the calls that led there, the newest first:
+
+```
+f.lun:1:39: index 7 is out of bounds for length 3
+  at f.lun:1:39 in get
+  at f.lun:4:12 in main
+```
+
+- `main:fn23` is a closure that was made in `main`. A value that is released at the end of a block has the place of the block.
+- The code of a `handle` is on the list too, up to the function with the `handle`. After 30 lines, the list ends with `...`.
+- `become` can hide a call: the new function takes the place of the old one, so the old one is not on the list.
+- Functions that are inlined can hide a call too: if a function calls itself, the optimizer can copy it into itself and make a loop of it.
+  Other inlined functions are still on the list.
+- Under `lunula watch`, the list ends where an older version of the program called the new one.
+- The list needs our own code generator. Programs that go through LLVM (always on x86-64) and wasm modules show only the first line.
+
 ## Capabilities
 
 `:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args sys/Random net/Connect net/Listen ffi/Raw` limits what a

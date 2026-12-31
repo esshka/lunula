@@ -7,6 +7,7 @@ points that iterate until they escape, structs of f64, fields with two names, an
 """
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
+from calls import no_calls
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 60
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 PER = 12                                                   # functions in a program
@@ -163,7 +164,7 @@ def one(d, i):
     for f in range(PER):
         res = []
         for back in ('own', 'llvm'):
-            try: q = subprocess.run([f'{d}/p{i}-{back}', str(f)], capture_output=True, text=True, timeout=20); res.append((q.returncode, q.stdout, q.stderr))
+            try: q = subprocess.run([f'{d}/p{i}-{back}', str(f)], capture_output=True, text=True, timeout=20); res.append((q.returncode, q.stdout, no_calls(q.stderr)))
             except subprocess.TimeoutExpired: res.append(('time', '', ''))
         if res[0] != res[1]:
             keep = f'/tmp/lunula-loops-{SEED}-{i}.lun'; open(keep, 'w').write(src)

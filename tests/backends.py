@@ -9,6 +9,7 @@ itself, LLVM without optimization is right: program 246 of seed 22 shows such an
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 import fuzz
+from calls import no_calls
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 100
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 INTS = [0, 1, -1, 2, 3, 7, 8, 63, 64, 255, 4095, 4096, 65535, 65536, -65537, 16777216, 2147483647, -2147483648, 4294967295, 9223372036854775807, -9223372036854775808, 81985529216486895]
@@ -102,7 +103,7 @@ def run(d, i, backend, effects, mode='--release'):
     if c.returncode: raise SystemExit(f'build failed ({backend}): {c.stderr[:1500]}\n{src}')
     q = subprocess.run([b], capture_output=True, text=True, timeout=60)
     os.remove(b); os.remove(b + '.lun')
-    return q.returncode, q.stdout, q.stderr.replace(b, 'p')
+    return q.returncode, q.stdout, no_calls(q.stderr).replace(b, 'p')
 
 def one(d, i):
     want = run(d, i, 'llvm', False); llvm_wrong = 0

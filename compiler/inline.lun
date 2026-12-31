@@ -68,7 +68,9 @@
       (if (= (.op x) M-RET)
           (do (when (>= (.d call) 0) (.push to (new-ins M-MOV (.d call) (+ by (.a x)) 0)))
               (.push to (new-ins M-JMP -1 -1 rest)))
-          (.push to (copy-ins x by bmap)))))
+          (do (def y (copy-ins x by bmap))
+              (when (or (= (.op y) M-CALL) (= (.op y) M-ICALL)) (set! (.w y) (place-in (.w y) (.w call))))
+              (.push to y)))))
   (.push out rest))
 
 (defn is-drop-fn [s i64] -> bool (str/starts-with (.name (at m-syms s)) "drop:")) ; there are many calls, and few of them are worth a copy

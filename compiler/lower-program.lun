@@ -1,7 +1,7 @@
 ;; lower-program.lun — MIR for functions, whole programs and hot builds.
 
 (defn is-rare-fn [s str] -> bool                           ; a path that calls one of these is not worth an optimization
-  (or (= s "core/bounds-fail") (= s "core/div-fail") (= s "core/assert-fail") (= s "core/panic-str") (= s "core/library-function")
+  (or (is-stop-fn s)
       (str/starts-with s "core/Vec.grow") (str/starts-with s "core/Map.grow") (str/starts-with s "core/Bytes.grow") (str/starts-with s "core/StringBuilder.grow")))
 
 (defn lower-fn [fi i64]
