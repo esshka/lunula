@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net libraries os crypto hot lsp fuzz"
+ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -61,6 +61,7 @@ t_url() {  # natively, as wasm, with a heap that finds leaks, and with AddressSa
 t_octagon() { $L run tests/octagon.lun; ok $? "octagon closure vs textbook"; }
 t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
 t_effects() { for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/effects.lun > /dev/null; ok $? "effects with the backend $b"; done; }
+t_derive() { python3 tests/derive.py; ok $? "std/derive: =, show, copy and JSON"; }
 t_arm64() { python3 tests/arm64.py; ok $? "ARM64 instructions against a table from clang"; }
 t_backends() { [ -z "$OWN" ] || python3 tests/backends.py "${BACKENDS:-40}"; ok $? "our own backend and LLVM agree on random programs"; }
 t_loops() {

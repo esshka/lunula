@@ -1,0 +1,4 @@
+;; ink.lun — a module that tests/derive.lun does not use itself: it sees this type only as a field of Card.
+(use std/derive [derive])
+(defenum Ink Black (Mix i64 i64 i64))
+(derive Ink [= show copy json])

@@ -275,7 +275,7 @@
         (def label (str/slice key (.len pre) (.len key)))
         (.add self label 3 (macro-text label (at lunula/g-macros.vals i)))))))
 
-(def MODULES ["str" "fs" "os" "proc" "term" "sys" "time" "math" "json" "sort" "hash" "crypto" "enc" "net" "ui" "lisp" "hot" "effect" "url"])
+(def MODULES ["str" "fs" "os" "proc" "term" "sys" "time" "math" "json" "sort" "hash" "crypto" "enc" "net" "ui" "lisp" "hot" "effect" "url" "derive"])
 
 (defn complete [root str, path str, text str, line i64, unit i64] -> str
   (def l (line-at text line))

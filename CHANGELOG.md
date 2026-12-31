@@ -26,6 +26,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Unix sockets: `net/listen-unix` and `net/connect-unix`.
 - `net/recv-exact` reads exactly `n` bytes, or says that the connection ended.
 - A new capability, `net/Listen`. A function with only `net/Connect` cannot open a port.
+- `(derive User [= show copy json])` from `std/derive` writes equality, `show`, a deep copy, and JSON in both directions for structs and enums.
+- Macros can ask for the fields of a type, also of another module: `(fields User)`.
 
 ### Changed
 

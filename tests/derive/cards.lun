@@ -1,0 +1,9 @@
+;; cards.lun — types for tests/derive.lun. Their names and variants mean something else there.
+(use std/derive [derive])
+(use ink)
+(defstruct Card [title str, ink ink/Ink])                  ; tests/derive.lun has the `derive` for it
+(defn card [title str] -> Card (Card title (ink/Mix 1 2 3)))
+(defenum Reply (Ok i64) (Err str) None)
+(derive Reply [= show copy json])
+(defenum Data null (num f64) (str str) (list (Vec Data)) (obj (Map str Data)))
+(derive Data [= show copy json])

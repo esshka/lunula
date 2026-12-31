@@ -272,8 +272,62 @@ A macro is a function from code to code, run by the compiler:
 Templates nest as in Scheme: inside an inner quasiquote, `~~x` reaches the outer level.
 
 Compile-time code has `list cons first second last rest nth count concat map filter reduce reverse
-range partition take-n drop symbol gensym str name = < + - * / % not error read-file` and the usual
+range partition take-n drop symbol gensym str name = < + - * / % not error read-file fields` and the usual
 `if cond let do fn and or`. `(error "...")` reports at the call site. `lunula expand` shows results.
+
+`(fields T)` tells a macro what the compiler knows about a type: a list of the type, its fields or variants, and its methods.
+
+```lisp
+(defstruct User [name str, tags (Vec str)])
+(defenum Shape Dot (Circle f64))
+(fields User)    ; (main/User ([name str] [tags (core/Vec str)]) ())
+(fields Shape)   ; (main/Shape ((main/Shape/Dot) (main/Shape/Circle f64)) ())
+(fields i64)     ; (i64 () ())
+
+(defmacro columns [T] `[~@(map (fn [f] (str (first f))) (second (fields T)))])
+(columns User)   ; ["name" "tags"]
+```
+
+- A method is `[show main/User.show]`: its name, and the function.
+- You can put the names of the answer into code. They mean the same type, variant or function in each module, also without a `use`.
+- A macro at the top level of a file sees only what is above it. A macro in a function sees all types, and in a generic function the types of this use.
+
+## Derive
+
+`derive` writes the usual methods of a struct or an enum:
+
+```lisp
+(use std/derive [derive])
+(defenum Shape Dot (Circle f64) (Rect f64 f64))
+(defstruct User [name str, shape Shape, boss (Option User)])
+(derive Shape [= show copy json])
+(derive User [= show copy json])                 ; a generic type: (derive (Pair A B) [=])
+
+(.= a b)                        ; true if all fields are equal. The operator `=` does not compare structs
+(println a)                     ; (User :name "ann" :shape (Circle 1.5) :boss None)
+(.copy a)                       ; a copy of the value and of all values in it
+(.to-json a)                    ; {"name":"ann","shape":{"Circle":1.5},"boss":null}
+(match (User/from-json text)    ; a (Result User str)
+  ((Ok u) (println u))
+  ((Err e) (eprintln e)))       ; $.shape.Circle: expected a number, got a string
+```
+
+- Fields can be `i64`, `f64`, `bool`, `str`, each type that has the same method, and `Vec`, `Map` and `Option` of these. `Vec`, `Map` and
+  `Option` have the methods too: `((inst Vec/from-json User) text)`.
+- If a field has another type, the error names the field. Write the method for this type by hand: `=`, `show`, `copy`, or for JSON
+  `(defn write-json [self, out StringBuilder] ...)` and `(defn read-json [src str, i i64] -> (Result T str) ...)`, where the value starts
+  at byte `i`. The functions `derive/read-i64`, `derive/read-str` and so on read the parts.
+- `derive` stands below the type, but the types of the fields can come later. It also works for a type of another module.
+- `copy` refuses a type with a `drop`: the copy would release the same thing again. Write it by hand.
+- `=` for `f64` is as always: a value with a NaN in it is not equal to its copy.
+- A value that contains itself has no end, so these methods do not come back from it.
+
+**JSON.** A struct is an object. A variant is `"Dot"`, `{"Circle":1.5}` or `{"Rect":[1.0,2.0]}`. `None` is `null` and `(Some x)` is `x`, but
+`[x]` if `x` is an `Option` too. The keys of a `(Map i64 V)` are strings with digits. NaN and the infinite numbers are the strings `"NaN"`,
+`"Infinity"` and `"-Infinity"`. Each `f64` comes back exactly, also on wasm32. The text has all digits of an `i64`, but JavaScript rounds those above 2^53.
+
+`from-json` ignores fields that the struct does not have. All others must be there, also those with an `Option`. If a field is there twice, the
+first one counts; two equal keys of a `Map` are an error. An `i64` needs a number without a point or an exponent. A text can have 512 levels.
 
 ## Modules
 
@@ -284,7 +338,10 @@ range partition take-n drop symbol gensym str name = < + - * / % not error read-
 ```
 
 Standard modules load on first use, no `use` needed: `str fs os proc term sys time math json sort hash crypto enc
-net ui lisp hot effect url`. Each file in `std/` is short and is its own reference.
+net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
+
+A JSON document gives values by name, such as `(.get-str doc "name")`. For an object or an array inside it, `(json/parse (.get-json doc "tags"))`
+makes a document of its own. [Derive](#derive) reads JSON into a struct.
 
 ### URLs
 
@@ -376,9 +433,6 @@ program that uses one does not compile.
 ```
 
 When `t` goes away, also after an early `return`, and when the program ends or panics, the terminal gets its old mode back.
-
-A JSON document gives values by name, such as `(.get-str doc "name")`. For an object or an array inside it, `(json/parse (.get-json doc "tags"))`
-makes a document of its own.
 
 ## Network
 

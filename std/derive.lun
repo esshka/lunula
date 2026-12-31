@@ -1,0 +1,361 @@
+;; derive.lun — writes =, show, copy and JSON for a struct or an enum.
+;;
+;;   (use std/derive [derive])
+;;   (defstruct User [name str, tags (Vec str)])
+;;   (derive User [= show copy json])
+;;
+;;   (.= a b)  (println a)  (.copy a)
+;;   (.to-json a)              ; {"name":"ann","tags":["x"]}
+;;   (User/from-json text)     ; (Result User str); an error says where: $.tags[1]: expected a string, got 7
+;;
+;; `derive` runs before the compiler knows all types. So it writes methods whose body is one more macro: that one runs
+;; when the method is checked, and `(fields T)` knows everything then, also the type arguments of a generic type.
+
+(include "derive/number.lun")
+
+(comptime
+  (defn derive-leaf? [t] (or (= t 'i64) (= t 'f64) (= t 'bool) (= t 'str)))
+  (defn derive-short [t]                                   ; main/Shape/Circle -> "Circle"
+    (let [s (name (if (list? t) (first t) t))]
+      (reduce (fn [acc i] (if (= (substr s i (+ i 1)) "/") (substr s (+ i 1)) acc)) s (range (count s)))))
+  (defn derive-method [about op] (second (first (filter (fn [m] (= (name (first m)) op)) (nth about 2)))))
+  (defn derive-lacks [t op]                                ; the part of the type t that has no method op, or nil
+    (cond ((derive-leaf? t) nil)
+          ((not (derive-method (fields t) op)) t)
+          ((and (list? t) (or (= (first t) 'core/Vec) (= (first t) 'core/Map) (= (first t) 'core/Option)))
+           (first (filter (fn [x] x) (map (fn [x] (derive-lacks x op)) (rest t)))))
+          (else nil)))
+  (defn derive-check [what t op]
+    (let [bad (derive-lacks t op)]
+      (if bad (error (str what ": the type " t " cannot do this, because " bad " has no method `" op
+                          "`. Give it one with `derive` or `impl`, or write this method by hand")))))
+  (defn derive-about [T op]                                ; what `fields` says, after a look at each part
+    (let [about (fields T) t (first about)]
+      (cond ((not about) nil)
+            ((not (derive-method about op)) (error (str "`" T "` is another name for " t "; use the name of a struct or an enum")))
+            (else (map (fn [p] (if (vector? p)
+                                   (derive-check (str "field `" (first p) "` of " t) (second p) op)
+                                   (map (fn [x] (derive-check (str "variant `" (derive-short (first p)) "` of " t) x op)) (rest p))))
+                       (second about))
+                  about))))
+  (defn derive-element [T op] (let [t (first (fields T))] (derive-check "an element" t op) t))
+  (defn derive-names [p s] (map (fn [_] (gensym s)) (rest p))) ; a name for each value of a variant
+  (defn derive-pattern [p names] (if (empty? names) (first p) (cons (first p) names)))
+  (defn derive-struct? [about] (or (empty? (second about)) (vector? (first (second about)))))
+  (defn derive-get [p x] (list (symbol "." (first p)) x))
+  (defn derive-flat [xs] (reduce concat '() xs))
+  (defn derive-zip [f xs ys] (map (fn [i] (f (nth xs i) (nth ys i))) (range (count xs))))
+
+  ;; the code for one value of the type t
+  (defn derive-same [t a b] (if (derive-leaf? t) `(= ~a ~b) `(.= ~a ~b)))
+  (defn derive-copy [t x]                                  ; not (.copy x): that is the field `copy`, if the type has one
+    (let [f (derive-method (fields t) "copy")]
+      (cond ((not f) x) ((list? t) `((inst ~f ~@(rest t)) ~x)) (else (list f x)))))
+  (defn derive-show [t x] (if (= t 'str) `(derive/quoted ~x) x))
+  (defn derive-write [t x out]
+    (cond ((= t 'i64) `(.push-i64 ~out ~x))
+          ((= t 'bool) `(.push-bool ~out ~x))
+          ((= t 'f64) `(.push ~out (derive/f64->json ~x)))
+          ((= t 'str) `(.push ~out (derive/quoted ~x)))
+          (else `(.write-json ~x ~out))))
+  (defn derive-read [t src i]                              ; a (Result t str)
+    `(the (core/Result ~t str)
+          (~(if (derive-leaf? t) (symbol "derive/read-" t) (derive-method (fields t) "read-json")) ~src ~i)))
+
+  (defn derive-key [p]                                     ; "name": inside a string literal
+    (let [s (derive-short (first p))]
+      (str "\"" (reduce (fn [acc i] (let [c (substr s i (+ i 1))] (str acc (if (= c "\\") "\\\\" c)))) "" (range (count s))) "\":")))
+  (defn derive-json-text [T]
+    `((defn to-json [self] -> str
+        (def out# (new core/StringBuilder))
+        (.write-json self out#)
+        (.finish out#))
+      (defn from-json [text# str] -> (core/Result ~T str)
+        (def i# (derive/start text#))
+        (if (< i# 0)
+            (core/Err (derive/not-json))
+            (match (derive/read ~T text# i#)
+              ((Ok x#) (core/Ok x#))
+              ((Err e#) (core/Err (str "$" e#))))))))
+  (defn derive-methods [T op]
+    (cond ((= op '=) `((defn = [self, o# ~T] -> bool (derive/same-body ~T self o#))))
+          ((= op 'show) `((defn show [self] -> str (derive/show-body ~T self))))
+          ((= op 'copy) `((defn copy [self] -> ~T (derive/copy-body ~T self))))
+          ((= op 'json)
+           `((defn write-json [self, out# core/StringBuilder] (derive/write-body ~T self out#))
+             (defn read-json [src# str, i# i64] -> (core/Result ~T str) (derive/read-body ~T src# i#))
+             ~@(derive-json-text T)))
+          (else (error (str "derive knows =, show, copy and json, not " op)) '()))))
+
+(defmacro derive [T ops]
+  (if (vector? ops)
+      `(impl ~T ~@(derive-flat (map (fn [op] (derive-methods T op)) ops)))
+      (do (error "expected (derive Type [= show copy json])") '(do))))
+
+(defmacro same-body [T a b]
+  (let [about (derive-about T "=")]
+    (if (derive-struct? about)
+        `(and true ~@(map (fn [p] (derive-same (second p) (derive-get p a) (derive-get p b))) (second about)))
+        `(match ~a
+           ~@(map (fn [p]
+                    (let [xs (derive-names p "a") ys (derive-names p "b")]
+                      `(~(derive-pattern p xs)
+                        (match ~b
+                          (~(derive-pattern p ys) (and true ~@(derive-zip (fn [t i] (derive-same t (nth xs i) (nth ys i))) (rest p) (range (count xs)))))
+                          (_ false)))))
+                  (second about))))))
+
+(defmacro copy-body [T x]
+  (let [about (derive-about T "copy") t (first about)]
+    (if (derive-method about "drop") (error (str t " has a `drop`, and it would run for the copy too. Write `copy` for this type by hand")))
+    (if (derive-struct? about)
+        `(~(if (list? t) (first t) t) ~@(map (fn [p] (derive-copy (second p) (derive-get p x))) (second about)))
+        `(match ~x
+           ~@(map (fn [p] (let [xs (derive-names p "a")]
+                            `(~(derive-pattern p xs) ~(derive-pattern p (derive-zip derive-copy (rest p) xs)))))
+                  (second about))))))
+
+(defmacro show-body [T x]                                  ; as you write it in a program
+  (let [about (derive-about T "show")]
+    (if (derive-struct? about)
+        `(str ~(str "(" (derive-short (first about)))
+              ~@(derive-flat (map (fn [p] (list (str " :" (first p) " ") (derive-show (second p) (derive-get p x)))) (second about)))
+              ")")
+        `(match ~x
+           ~@(map (fn [p]
+                    (let [xs (derive-names p "a") head (derive-short (first p))]
+                      (if (empty? xs)
+                          `(~(first p) (str ~head))
+                          `(~(derive-pattern p xs)
+                            (str ~(str "(" head) ~@(derive-flat (derive-zip (fn [t a] (list " " (derive-show t a))) (rest p) xs)) ")")))))
+                  (second about))))))
+
+;; {"name":...} for a struct; "Dot", {"Circle":1.5} or {"Rect":[1,2]} for an enum
+(defmacro write-body [T x out]
+  (let [about (derive-about T "write-json")
+        push (fn [s] `(.push ~out ~s))
+        comma (fn [i s] (if (= i 0) s (str "," s)))]
+    (if (derive-struct? about)
+        `(do ~(push "{")
+             ~@(derive-flat (derive-zip (fn [p i] (list (push (comma i (derive-key p))) (derive-write (second p) (derive-get p x) out)))
+                                        (second about) (range (count (second about)))))
+             ~(push "}"))
+        `(match ~x
+           ~@(map (fn [p]
+                    (let [xs (derive-names p "a") n (count xs) key (derive-key p)]
+                      `(~(derive-pattern p xs)
+                        ~@(if (= n 0)
+                              (list (push (substr key 0 (- (count key) 1))))
+                              (concat (list (push (str "{" key (if (> n 1) "[" ""))))
+                                      (derive-flat (derive-zip (fn [i a] (concat (if (= i 0) '() (list (push ","))) (list (derive-write (nth p (+ i 1)) a out))))
+                                                               (range n) xs))
+                                      (list (push (if (> n 1) "]}" "}"))))))))
+                  (second about))))))
+
+(defmacro step [path e]                                    ; the value of e, or return its error with one more part of the path
+  `(match ~e ((Ok x#) x#) ((Err e#) (return (core/Err (str ~path e#))))))
+
+(defmacro read-body [T src i]
+  (let [about (derive-about T "read-json") t (first about) parts (second about)]
+    (if (derive-struct? about)
+        (let [xs (map (fn [p] (gensym "x")) parts)]
+          `(do (if (derive/object? ~src ~i) (do) (return (core/Err (derive/wrong ~src ~i "an object"))))
+               ~@(derive-zip (fn [p x] `(def ~x (derive/step ~(str "." (first p))
+                                                             ~(derive-read (second p) src `(derive/step "" (derive/member ~src ~i ~(str (first p))))))))
+                             parts xs)
+               (core/Ok (~(if (list? t) (first t) t) ~@xs))))
+        (let [name (gensym "name") at (gensym "at") items (gensym "items")]
+          `(do (def ~name (derive/step "" (derive/variant ~src ~i)))
+               (def ~at (derive/payload ~src ~i))           ; -1 if there is only a name
+               (cond
+                 ~@(map (fn [p]
+                          (let [xs (derive-names p "x") n (count xs) s (derive-short (first p))]
+                            `((and (= ~name ~s) ~(if (= n 0) `(< ~at 0) `(>= ~at 0)))
+                              ~@(if (> n 1) `((def ~items (derive/step ~(str "." s) (derive/array-of ~src ~at ~n)))) '())
+                              ~@(derive-zip (fn [k x] `(def ~x (derive/step ~(if (> n 1) (str "." s "[" k "]") (str "." s))
+                                                                            ~(derive-read (nth p (+ k 1)) src (if (> n 1) `(derive/item ~items ~k) at)))))
+                                            (range n) xs)
+                              (core/Ok ~(derive-pattern p xs)))))
+                        parts)
+                 (else (core/Err (str ": `" ~name ~(str "` with this kind of value is not a variant of " t))))))))))
+
+;; ============================================================================
+;; Reading JSON. The text is checked before, and `i` is the place where a value starts.
+;; ============================================================================
+
+(defn start [text str] -> i64                              ; the place of the value, or -1 if this is not JSON
+  (def d (json/parse text))
+  (if (.valid? d) d.root -1))
+(defn not-json [] -> str (str "$: this is not JSON; the error is near byte " json/p-i))
+(defn quoted [s str] -> str (json/quote-str s))            ; also right as a string of Lunula
+(defn wrong [src str, i i64, want str] -> str
+  (def c (str/byte-at src i))
+  (def end (json/skip src i))
+  (str ": expected " want ", got "
+       (cond ((= c \{) "an object") ((= c \[) "an array") ((= c \") "a string")
+             ((> (- end i) 40) "a long number") (else (str/slice src i end)))))
+(defn object? [src str, i i64] -> bool (= (str/byte-at src i) \{))
+(defn member [src str, i i64, key str] -> (Result i64 str)
+  (def at-i (json/find-key src i key))
+  (if (< at-i 0) (Err (str "." key ": this field is missing")) (Ok at-i)))
+(defn first-item [src str, i i64] -> i64 (json/skip-ws src (+ i 1)))
+(defn next-item [src str, i i64] -> i64                    ; the item after the one at i, or the closing bracket
+  (def j (json/skip-ws src (json/skip src i)))
+  (if (= (str/byte-at src j) \,) (json/skip-ws src (+ j 1)) j))
+(defn- places [src str, i i64] -> (Vec i64)                ; of the items of an array, or the keys of an object
+  (def out (new (Vec i64)))
+  (def close (if (= (str/byte-at src i) \{) \} \]))
+  (var j (first-item src i))
+  (while (!= (str/byte-at src j) close)
+    (.push out j)
+    (set! j (next-item src (if (= close \}) (json/value-after-key src j) j))))
+  out)
+(defn array-of [src str, i i64, n i64] -> (Result (Vec i64) str)
+  (def want (str "an array of " n))
+  (when (!= (str/byte-at src i) \[) (return (Err (wrong src i want))))
+  (def out (places src i))
+  (if (= (.len out) n) (Ok out) (Err (str ": expected " want ", got " (.len out)))))
+(defn item [xs (Vec i64), i i64] -> i64 (at xs i))
+(defn variant [src str, i i64] -> (Result str str)         ; "Name" or {"Name": ...}
+  (def c (str/byte-at src i))
+  (when (= c \") (return (Ok (json/decode src i))))
+  (def keys (if (= c \{) (places src i) (new (Vec i64))))
+  (if (= (.len keys) 1) (Ok (json/decode src (at keys 0))) (Err (wrong src i "a string or an object with one name"))))
+(defn payload [src str, i i64] -> i64
+  (if (object? src i) (json/value-after-key src (first-item src i)) -1))
+
+(defn- whole [s str] -> (Option i64)                       ; exact, or None
+  (def from (if (str/starts-with s "-") 1 0))
+  (def n (.len s))
+  (when (or (= n from) (and (> n (+ from 1)) (= (str/byte-at s from) \0))) (return None))
+  (var v 0)                                                ; below zero, because there is no 9223372036854775808
+  (for [i from n]
+    (def d (- (str/byte-at s i) \0))
+    (when (or (< d 0) (> d 9) (< v (/ (+ -9223372036854775808 d) 10))) (return None))
+    (set! v (- (* v 10) d)))
+  (cond ((= from 1) (Some v)) ((= v -9223372036854775808) None) (else (Some (- v)))))
+(defn read-i64 [src str, i i64] -> (Result i64 str)
+  (if (json/num? src i)
+      (match (whole (str/slice src i (json/skip src i)))
+        ((Some v) (Ok v))
+        (None (Err (wrong src i "an integer that fits in i64"))))
+      (Err (wrong src i "an integer"))))
+(defn read-f64 [src str, i i64] -> (Result f64 str)        ; JSON has no NaN, so it is a string
+  (when (= (str/byte-at src i) \")
+    (match (json/decode src i)
+      ("NaN" (return (Ok (/ 0.0 0.0))))
+      ("Infinity" (return (Ok (/ 1.0 0.0))))
+      ("-Infinity" (return (Ok (/ -1.0 0.0))))
+      (_ (do))))
+  (unless (json/num? src i) (return (Err (wrong src i "a number"))))
+  (def x (text->f64 (str/slice src i (json/skip src i))))
+  (if (= (- x x) 0.0) (Ok x) (Err (wrong src i "a number that fits in f64"))))
+(defn read-bool [src str, i i64] -> (Result bool str)
+  (def c (str/byte-at src i))
+  (if (or (= c \t) (= c \f)) (Ok (= c \t)) (Err (wrong src i "true or false"))))
+(defn read-str [src str, i i64] -> (Result str str)
+  (if (= (str/byte-at src i) \") (Ok (json/decode src i)) (Err (wrong src i "a string"))))
+(defn f64->json [x f64] -> str
+  (cond ((!= x x) "\"NaN\"") ((= (- x x) 0.0) (f64->text x)) ((> x 0.0) "\"Infinity\"") (else "\"-Infinity\"")))
+
+;; ============================================================================
+;; Containers
+;; ============================================================================
+
+(defmacro same [T a b] (derive-same (derive-element T "=") a b))
+(defmacro copied [T x] (derive-copy (derive-element T "copy") x))
+(defmacro shown [T x] (derive-show (derive-element T "show") x))
+(defmacro write [T x out] (derive-write (derive-element T "write-json") x out))
+(defmacro read [T src i] (derive-read (derive-element T "read-json") src i))
+(defmacro json-text [T] `(impl ~T ~@(derive-json-text T)))
+
+(impl (Vec T)
+  (defn = [self, o (Vec T)] -> bool
+    (when (!= (.len self) (.len o)) (return false))
+    (for [i 0 (.len self)] (unless (same T (at self i) (at o i)) (return false)))
+    true)
+  (defn copy [self] -> (Vec T)
+    (def out (new (Vec T) (.len self)))
+    (for [i 0 (.len self)] (.push out (copied T (at self i))))
+    out)
+  (defn show [self] -> str
+    (def out (new StringBuilder))
+    (.push out "[")
+    (for [i 0 (.len self)] (.push out (str (if (= i 0) "" " ") (shown T (at self i)))))
+    (.push out "]")
+    (.finish out))
+  (defn write-json [self, out StringBuilder]
+    (.push out "[")
+    (for [i 0 (.len self)] (when (> i 0) (.push out ",")) (write T (at self i) out))
+    (.push out "]"))
+  (defn read-json [src str, start i64] -> (Result (Vec T) str)
+    (when (!= (str/byte-at src start) \[) (return (Err (wrong src start "an array"))))
+    (def out (new (Vec T)))
+    (var i (first-item src start))
+    (while (!= (str/byte-at src i) \])
+      (.push out (step (str "[" (.len out) "]") (read T src i)))
+      (set! i (next-item src i)))
+    (Ok out)))
+(json-text (Vec T))
+
+(defn- (key->text K) [k K] -> str (str k))
+(defmacro text->key [K s]                                  ; an Option
+  (if (= (first (fields K)) 'str) `(Some ~s) `(whole ~s)))
+
+(impl (Map K V)
+  (defn = [self, o (Map K V)] -> bool                      ; the order of the keys does not count
+    (when (!= (.len self) (.len o)) (return false))
+    (for [i 0 (.len self)]
+      (match (.get o (.key-at self i))
+        ((Some x) (unless (same V (.val-at self i) x) (return false)))
+        (None (return false))))
+    true)
+  (defn copy [self] -> (Map K V)
+    (def out (new (Map K V) (.len self)))
+    (for [i 0 (.len self)] (.put out (.key-at self i) (copied V (.val-at self i))))
+    out)
+  (defn show [self] -> str
+    (def out (new StringBuilder))
+    (.push out "{")
+    (for [i 0 (.len self)] (.push out (str (if (= i 0) "" ", ") (shown K (.key-at self i)) " " (shown V (.val-at self i)))))
+    (.push out "}")
+    (.finish out))
+  (defn write-json [self, out StringBuilder]
+    (.push out "{")
+    (for [i 0 (.len self)]
+      (when (> i 0) (.push out ","))
+      (.push out (quoted (key->text (.key-at self i))))
+      (.push out ":")
+      (write V (.val-at self i) out))
+    (.push out "}"))
+  (defn read-json [src str, start i64] -> (Result (Map K V) str)
+    (unless (object? src start) (return (Err (wrong src start "an object"))))
+    (def out (new (Map K V)))
+    (var i (first-item src start))
+    (while (!= (str/byte-at src i) \})
+      (def text (json/decode src i))
+      (def path (str "[" (quoted text) "]"))
+      (def k (match (text->key K text) ((Some k) k) (None (return (Err (str path ": expected an integer as the key"))))))
+      (when (.has out k) (return (Err (str path ": this key is there twice"))))
+      (set! i (json/value-after-key src i))
+      (.put out k (step path (read V src i)))
+      (set! i (next-item src i)))
+    (Ok out)))
+(json-text (Map K V))
+
+;; None is null, and (Some x) is x. If x can be null itself, (Some x) is [x].
+(comptime (defn derive-option? [T] (let [t (first (fields T))] (and (list? t) (= (first t) 'core/Option)))))
+(defmacro write-some [T x out]
+  (if (derive-option? T) `(do (.push ~out "[") (write ~T ~x ~out) (.push ~out "]")) `(write ~T ~x ~out)))
+(defmacro read-some [T src i]
+  (if (derive-option? T) `(read ~T ~src (item (step "" (array-of ~src ~i 1)) 0)) `(read ~T ~src ~i)))
+
+(derive (Option T) [= show copy])
+(impl (Option T)
+  (defn write-json [self, out StringBuilder]
+    (match self
+      ((Some x) (write-some T x out))
+      (None (.push out "null"))))
+  (defn read-json [src str, i i64] -> (Result (Option T) str)
+    (if (= (str/byte-at src i) \n) (Ok None) (Ok (Some (step "" (read-some T src i)))))))
+(json-text (Option T))

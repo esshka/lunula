@@ -356,10 +356,15 @@
 
 (defn expand-deep [e Sexp] -> Sexp
   (unless (is-seq e) (return e))
+  (when (and (or (head-is e "impl") (head-is e "defn") (head-is e "defn-")) (> (nkids e) 1) (is-list (kid e 1)))
+    (for [i 1 (nkids (kid e 1))] (.push c-tpn (.s (kid (kid e 1) i))) (.push c-tpt -1)))
   (when (and (is-list e) (> (nkids e) 0) (= (.tag (kid e 0)) S-SYM))
     (when (or (= (.s (kid e 0)) "defmacro") (= (.s (kid e 0)) "comptime")) (return e))
     (def mac (find-macro (kid e 0) c-mod))
-    (when (> (str/len mac) 0) (return (expand-deep (expand-macro (.get-or g-macros mac g-nosx) e)))))
+    (when (> (str/len mac) 0)
+      (set! ct-open false)
+      (def x (expand-macro (.get-or g-macros mac g-nosx) e))
+      (return (if ct-open e (expand-deep x)))))             ; it asks for the fields of a type parameter
   (def k (new (Vec Sexp)))
   (for [i 0 (nkids e)] (.push k (expand-deep (kid e i))))
   (mk (.tag e) e (.n e) (.s e) k))
@@ -371,6 +376,7 @@
   (def forms (read-source path (fs/read-text path)))
   (for [i 0 (.len forms)]
     (def f (at forms i))
+    (enter-ctx m (new (Vec str)) (new (Vec i64)) -1)
     (unless (or (head-is f "defmacro") (head-is f "comptime")) (println (show (expand-deep f)))))
   (if (> g-errors 0) 1 0))
 
@@ -390,7 +396,7 @@
 
 (defn is-definition [s str] -> bool
   (or (str/starts-with s "(def") (str/starts-with s "(use ") (str/starts-with s "(impl ")
-      (str/starts-with s "(extern ") (str/starts-with s "(var ") (str/starts-with s "(comptime ")))
+      (str/starts-with s "(extern ") (str/starts-with s "(derive ") (str/starts-with s "(var ") (str/starts-with s "(comptime ")))
 
 (defn cmd-repl [] -> i64
   (def self (quote-arg (sys/arg 0)))

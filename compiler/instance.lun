@@ -34,7 +34,7 @@
      (for [i 0 (nkids (kid e 1))] (.push args (parse-type (kid (kid e 1) i))))
      (fn-type args (if (> (nkids e) 2) (parse-type (kid e 2)) TY-VOID)))
     ((and (is-list e) (> (nkids e) 0) (= (.tag (kid e 0)) S-SYM))
-     (def d (resolve (.s (kid e 0)) c-mod e))
+     (def d (resolve (.s (kid e 0)) c-mod (kid e 0)))
      (when (< d 0) (err e "undefined_type" (str "unknown type `" (.s (kid e 0)) "`")) (return TY-NEVER))
      (def args (new (Vec i64)))
      (for [i 1 (nkids e)] (.push args (parse-type (kid e i))))
@@ -94,6 +94,58 @@
   (load-ctx sv)
   t)
 
+;; --- types for macros -----------------------------------------------------------
+
+;; Names of other modules may mean nothing, or something else, where the macro is used. So each name keeps its definition: see `resolve`.
+(defn def-sym [d i64, e Sexp] -> Sexp (mk S-SYM e (+ d 1) (.name (at g-defs d)) g-nokids))
+(defn type-form [t i64, e Sexp] -> Sexp                    ; the inverse of parse-type
+  (def ty (at g-tys t))
+  (when (= (.kind ty) K-PRIM) (return (mk-sym e (.name ty))))
+  (def fun (= (.kind ty) K-FN))
+  (when (and (not fun) (= (.len (.args ty)) 0)) (return (def-sym (.decl ty) e)))
+  (def k (new (Vec Sexp))) (def args (new (Vec Sexp)))
+  (for [i 0 (.len (.args ty))] (.push args (type-form (at (.args ty) i) e)))
+  (if fun
+      (do (.push k (mk-sym e "fn")) (.push k (mk S-VEC e 0 "" args)) (.push k (type-form (.decl ty) e)))
+      (do (.push k (def-sym (.decl ty) e)) (for [i 0 (.len args)] (.push k (at args i)))))
+  (mk-list e k))
+
+;; (fields T): the type, its fields [name type] or variants (Name type ...), and its methods [name function]
+(defn ct-fields [a Sexp, e Sexp] -> Sexp
+  (unless (ty-closed a c-tpn c-tpt) (set! ct-open true))
+  (when ct-open (return (mk-sym e "nil")))
+  (def before g-errors)
+  (set! c-early c-top)
+  (def t (parse-type a))
+  (set! c-early false)
+  (when (> g-errors before)
+    (when c-top
+      (note (str "the macro at " (at g-files (.file e)) ":" (.line e) " runs before the rest of the file is read: put it below this type and the types of its fields")))
+    (return (mk-sym e "nil")))
+  (def ty (at g-tys t))
+  (def parts (new (Vec Sexp))) (def methods (new (Vec Sexp)))
+  (when (or (= (.kind ty) K-STRUCT) (= (.kind ty) K-ENUM))
+    (def own (.name (at g-defs (.decl ty))))
+    (for [i 0 (.len (.fnames ty))]
+      (def k (new (Vec Sexp)))
+      (def name (at (.fnames ty) i))
+      (if (= (.kind ty) K-STRUCT)
+          (do (.push k (mk-sym e name)) (.push k (type-form (at (.fields ty) i) e))
+              (.push parts (mk S-VEC e 0 "" k)))
+          (do (.push k (def-sym (.get-or g-defkey (str own "/" name) 0) e))
+              (for [j 0 (at (.vcnt ty) i)] (.push k (type-form (at (.fields ty) (+ (at (.voff ty) i) j)) e)))
+              (.push parts (mk-list e k)))))
+    (def pre (str own "."))
+    (for [d 0 (.len g-defs)]
+      (def df (at g-defs d))
+      (when (and (= (.kind df) D-FN) (str/starts-with (.name df) pre))
+        (def k (new (Vec Sexp)))
+        (.push k (mk-sym e (str/slice (.name df) (str/len pre) (str/len (.name df))))) (.push k (def-sym d e))
+        (.push methods (mk S-VEC e 0 "" k)))))
+  (def out (new (Vec Sexp)))
+  (.push out (type-form t e)) (.push out (mk-list e parts)) (.push out (mk-list e methods))
+  (mk-list e out))
+
 (defn core-type [name str] -> i64
   (inst-type (.get-or g-defkey (str "core/" name) -1) (new (Vec i64)) g-nosx))
 (defn vec-type [elem i64] -> i64
@@ -118,7 +170,7 @@
        (when (> (nkids e) 2) (unify (kid e 2) (.decl ty) tps out m))))
     ((and (is-list e) (or (= (ty-kind t) K-STRUCT) (= (ty-kind t) K-ENUM)))
      (def ty (at g-tys t))
-     (def d (resolve (.s (kid e 0)) m e))
+     (def d (resolve (.s (kid e 0)) m (kid e 0)))
      (when (and (= d (.decl ty)) (= (- (nkids e) 1) (.len (.args ty))))
        (for [i 0 (.len (.args ty))] (unify (kid e (+ i 1)) (at (.args ty) i) tps out m))))
     (else (do))))

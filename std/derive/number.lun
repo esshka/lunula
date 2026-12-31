@@ -1,0 +1,113 @@
+;; number.lun — f64 to text and back without a loss, the same on each target. A part of derive.lun.
+;;
+;; Native programs have `snprintf` and `strtod` for this. The rest of this file does the same without them, for wasm32:
+;; it calculates with all digits of a number, so the results are exact.
+
+(defn f64->text [x f64] -> str (if-target wasm32 (f64->text-exact x) (core/f64->str x)))
+(defn text->f64 [s str] -> f64 (if-target wasm32 (text->f64-exact s) (str/to-f64 s)))
+
+(defstruct Decimal [digits str, point i64])                ; 0.DIGITS * 10^point, without a zero at an end; 0 has no digits
+
+(defn- decimal [digits str, point i64] -> Decimal          ; without the zeros
+  (var a 0) (var b (.len digits))
+  (while (= (str/byte-at digits a) \0) (inc! a))
+  (while (and (> b a) (= (str/byte-at digits (- b 1)) \0)) (dec! b))
+  (Decimal (str/slice digits a b) (if (= a b) 0 (- point a))))
+(defn- compare [a Decimal, b Decimal] -> i64               ; neither is 0
+  (if (= a.point b.point) (core/str-compare a.digits b.digits) (- a.point b.point)))
+
+(def LIMB 1000000000)
+(defn- exact [m i64, e i64] -> Decimal                     ; m * 2^e
+  (def v (new (Vec i64)))                                  ; the low digits come first, 9 in each
+  (var rest m)
+  (while (> rest 0) (.push v (% rest LIMB)) (set! rest (/ rest LIMB)))
+  (var left (if (< e 0) (- e) e))
+  (while (> left 0)                                        ; m * 2^-k is m * 5^k with the point k places to the left
+    (def k (if (> left 13) 13 left))
+    (var f 1)
+    (for [i 0 k] (*= f (if (< e 0) 5 2)))
+    (var carry 0)
+    (for [i 0 (.len v)]
+      (def x (+ (* (at v i) f) carry))
+      (set! (at v i) (% x LIMB))
+      (set! carry (/ x LIMB)))
+    (when (> carry 0) (.push v (% carry LIMB)) (when (>= carry LIMB) (.push v (/ carry LIMB))))
+    (-= left k))
+  (def sb (new StringBuilder))
+  (var i (- (.len v) 1))
+  (while (>= i 0)
+    (var scale 100000000)
+    (while (> scale 0) (.push-byte sb (+ \0 (% (/ (at v i) scale) 10))) (set! scale (/ scale 10)))
+    (dec! i))
+  (def digits (.finish sb))
+  (decimal digits (+ (.len digits) (if (< e 0) e 0))))
+
+(defn- mantissa [bits i64] -> i64
+  (def m (bit-and bits 4503599627370495))
+  (if (< bits 4503599627370496) m (+ m 4503599627370496)))
+(defn- exponent [bits i64] -> i64 (def e (>> bits 52)) (if (= e 0) -1074 (- e 1075)))
+(defn- nearest [d Decimal] -> i64                          ; the bits of the f64 that is closest to d; for two, the even one
+  (when (or (= (.len d.digits) 0) (< d.point -400)) (return 0))
+  (def INF 9218868437227405312)
+  (when (> d.point 400) (return INF))
+  (var lo 0) (var hi INF)                                  ; larger bits are a larger number, so this is a search in a sorted list
+  (while (> (- hi lo) 1)
+    (def mid (+ lo (/ (- hi lo) 2)))
+    (if (<= (compare (exact (mantissa mid) (exponent mid)) d) 0) (set! lo mid) (set! hi mid)))
+  (def c (compare d (exact (+ (* (mantissa lo) 2) 1) (- (exponent lo) 1)))) ; the middle between lo and the next one
+  (if (or (> c 0) (and (= c 0) (= (bit-and lo 1) 1))) (+ lo 1) lo))
+
+(defn- pow10 [n i64] -> f64 (var x 1.0) (for [i 0 n] (*= x 10.0)) x)
+(defn- decimal->f64 [d Decimal] -> f64
+  (def n (.len d.digits))
+  (def e (- d.point n))
+  (if (and (<= n 15) (<= e 22) (>= e -22))                 ; both parts are exact, so one operation gives the nearest f64
+      (if (< e 0) (/ (as f64 (str/to-i64 d.digits)) (pow10 (- e))) (* (as f64 (str/to-i64 d.digits)) (pow10 e)))
+      (raw/bits-f64 (nearest d))))
+(defn text->f64-exact [s str] -> f64                       ; s is a number of JSON
+  (def neg (= (str/byte-at s 0) \-))
+  (def sb (new StringBuilder))
+  (var i (if neg 1 0)) (var point -1)
+  (while (and (< i (.len s)) (!= (bit-or (at s i) 32) \e))
+    (if (= (at s i) \.) (set! point (.len sb)) (.push-byte sb (at s i)))
+    (inc! i))
+  (when (< point 0) (set! point (.len sb)))
+  (inc! i)
+  (def down (= (str/byte-at s i) \-))
+  (when (or down (= (str/byte-at s i) \+)) (inc! i))
+  (var e 0)
+  (while (< i (.len s)) (when (< e 100000000000) (set! e (+ (* e 10) (- (at s i) \0)))) (inc! i))
+  (def x (decimal->f64 (decimal (.finish sb) (if down (- point e) (+ point e)))))
+  (if neg (- x) x))
+
+(defn- round [d Decimal, n i64] -> Decimal                 ; to n digits; from the middle to the even one
+  (when (<= (.len d.digits) n) (return d))
+  (def c (core/str-compare (str/slice d.digits n (.len d.digits)) "5"))
+  (def odd (= (bit-and (str/byte-at d.digits (- n 1)) 1) 1))
+  (var i (- n 1))
+  (def up (or (> c 0) (and (= c 0) odd)))
+  (when up (while (and (>= i 0) (= (at d.digits i) \9)) (dec! i)))
+  (cond ((not up) (decimal (str/slice d.digits 0 n) d.point))
+        ((< i 0) (decimal "1" (+ d.point 1)))
+        (else (def sb (new StringBuilder))
+              (.push sb (str/slice d.digits 0 i))
+              (.push-byte sb (+ (str/byte-at d.digits i) 1))
+              (decimal (.finish sb) d.point))))
+(defn- zeros [n i64] -> str (def sb (new StringBuilder)) (for [i 0 n] (.push sb "0")) (.finish sb))
+(defn f64->text-exact [v f64] -> str                       ; the shortest text that gives the same f64; v is finite
+  (def bits (raw/f64-bits v))
+  (def sign (if (< bits 0) "-" ""))
+  (def pos (bit-and bits 9223372036854775807))
+  (when (= pos 0) (return (str sign "0.0")))
+  (def all (exact (mantissa pos) (exponent pos)))
+  (var p 15)
+  (while (and (< p 17) (!= (raw/f64-bits (decimal->f64 (round all p))) pos)) (inc! p))
+  (def d (round all p))
+  (def n (.len d.digits))
+  (def x (- d.point 1))
+  (cond ((or (< x -4) (>= x p))                            ; the forms of %g
+         (def far (if (< x 0) (- x) x))
+         (str sign (str/slice d.digits 0 1) (if (> n 1) "." "") (str/slice d.digits 1 n) (if (< x 0) "e-" "e+") (if (< far 10) "0" "") far))
+        ((<= d.point 0) (str sign "0." (zeros (- d.point)) d.digits))
+        ((>= d.point n) (str sign d.digits (zeros (- d.point n)) ".0"))
+        (else (str sign (str/slice d.digits 0 d.point) "." (str/slice d.digits d.point n)))))

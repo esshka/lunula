@@ -1,0 +1,213 @@
+;; derive.lun — what std/derive writes for structs and enums. It prints the same natively and as wasm.
+(use std/derive [derive])
+(use derive/cards)
+
+;; --- recursive types, and types that come after the derive that needs them ---------------------
+(defstruct User [name str, age i64, admin bool, score f64, tags (Vec str), boss (Option User), home Place, seen (Map i64 (Option str))])
+(derive User [= show copy json])
+(defenum Place Nowhere (Town str) (Spot f64 f64))
+(derive Place [= show copy json])
+(defenum (Tree T) Leaf (Fork (Tree T) T (Tree T)))
+(derive (Tree T) [json copy show =])
+(defstruct (Pair A B) [first A, second-one B])
+(derive (Pair A B) [= show copy json])
+(defstruct Empty [])
+(derive Empty [= show copy json])
+(derive cards/Card [= show copy json])
+(defstruct Card [reply cards/Reply])                       ; not the Card of the other module
+(derive Card [= show copy json])
+(defstruct Numbers [xs (Vec f64)])
+(derive Numbers [= copy json])
+(defstruct Job [copy bool, show i64, write-json str])      ; names of methods
+(derive Job [= show copy json])
+(defstruct (Box T) [copy T])
+(derive (Box T) [= show copy json])
+(defstruct Jobs [xs (Vec Job), one Job, box (Box Job)])
+(derive Jobs [= show copy json])
+(defstruct Deep [a (Option (Option (Option i64))), b (Vec (Vec (Map str (Vec Place)))), c (Vec (Option bool))])
+(derive Deep [= show copy json])
+
+;; --- a type with its own methods -----------------------------------------------------------------
+(defstruct Day [n i64])
+(impl Day
+  (defn = [self, o Day] -> bool (= (% self.n 7) (% o.n 7)))
+  (defn show [self] -> str (str "day-" self.n))
+  (defn write-json [self, out StringBuilder] (.push out (str "\"d" self.n "\"")))
+  (defn read-json [src str, i i64] -> (Result Day str)
+    (match (derive/read-str src i) ((Ok s) (Ok (Day (str/to-i64 (str/slice s 1 9))))) ((Err e) (Err e)))))
+(defstruct Week [days (Vec Day)])
+(derive Week [= show json])
+
+(defn user [name str, boss (Option User)] -> User
+  (def seen (new (Map i64 (Option str))))
+  (.put seen -9223372036854775808 None) (.put seen 9007199254740993 (Some "x"))
+  (User name 41 true 0.1 ["a" "b"] boss (Town "Köln") seen))
+
+(defn same [got str, want str]
+  (unless (= got want) (println "got  " got "\nwant " want) (assert false "a different text")))
+(defn text [r (Result str str)] -> str (match r ((Ok s) s) ((Err e) e)))
+
+;; the text, and the text of the value that comes back from it
+(defmacro both-ways [T x want]
+  `(let [x# ~x]
+     (same (.to-json x#) ~want)
+     (match (the (Result ~T str) (~(symbol (str (if (list? T) (first T) T) "/from-json")) ~want))
+       ((Ok y#) (assert (.= x# y#) "another value came back") (same (.to-json y#) ~want))
+       ((Err e#) (println e#) (assert false "it did not come back")))))
+(defmacro refused [T s want]
+  `(match (the (Result ~T str) (~(symbol (str (if (list? T) (first T) T) "/from-json")) ~s))
+     ((Ok x#) (println "a wrong value from " ~s) (assert false "this must be an error"))
+     ((Err e#) (same e# ~want))))
+
+(defn test-same []
+  (def a (user "ann" None)) (def b (user "bob" (Some a)))
+  (assert (.= a a)) (assert (.= b (user "bob" (Some (user "ann" None)))))
+  (assert (not (.= a b))) (assert (not (.= b (user "bob" (Some (user "eve" None))))))
+  (def c (user "ann" None)) (.push c.tags "c") (assert (not (.= a c)))
+  (def d (user "ann" None)) (.put d.seen 1 None) (assert (not (.= a d)))
+  (.put a.seen 2 None) (assert (not (.= a d)))             ; as many keys, but others
+  (.put a.seen 1 None) (.put d.seen 2 None) (assert (.= a d)) ; in another order
+  (.put d.seen 2 (Some "")) (assert (not (.= a d)))
+  (assert (and (.= Nowhere Nowhere) (.= (Spot 1.0 2.0) (Spot 1.0 2.0))))
+  (assert (not (or (.= Nowhere (Town "")) (.= (Town "") Nowhere) (.= (Spot 1.0 2.0) (Spot 1.0 3.0)))))
+  (assert (.= (Week [(Day 1) (Day 2)]) (Week [(Day 8) (Day 9)])))
+  (assert (not (.= (Week [(Day 1)]) (Week [(Day 2)]))))
+  (assert (.= (Empty) (Empty)))
+  (def nan (Numbers [(/ 0.0 0.0)]))                        ; as `=` for f64
+  (assert (not (.= nan nan))) (assert (.= (Numbers [0.0]) (Numbers [-0.0]))))
+
+(defn test-show []
+  (same (str (user "a\"b\\ \n" (Some (user "é" None))))
+        "(User :name \"a\\\"b\\\\ \\n\" :age 41 :admin true :score 0.1 :tags [\"a\" \"b\"] :boss (Some (User :name \"é\" :age 41 :admin true :score 0.1 :tags [\"a\" \"b\"] :boss None :home (Town \"Köln\") :seen {-9223372036854775808 None, 9007199254740993 (Some \"x\")})) :home (Town \"Köln\") :seen {-9223372036854775808 None, 9007199254740993 (Some \"x\")})")
+  (same (str (the (Tree i64) (Fork Leaf 1 (Fork Leaf 2 Leaf)))) "(Fork Leaf 1 (Fork Leaf 2 Leaf))")
+  (same (str (Pair 1.5 (Spot -1.0 2.0)) (Empty) (Week [(Day 3)])) "(Pair :first 1.5 :second-one (Spot -1.0 2.0))(Empty)(Week :days [day-3])")
+  (same (str [(Some 1) None]) "[(Some 1) None]"))
+
+(defn test-copy []
+  (def a (user "ann" (Some (user "bob" None))))
+  (def b (.copy a))
+  (assert (.= a b))
+  (def before (.show a))
+  (set! b.name "eve") (.push b.tags "new") (.put b.seen 5 None) (set! b.home Nowhere)
+  (match b.boss ((Some x) (set! x.age 0) (set! (at x.tags 0) "z") (.clear x.seen)) (None (assert false)))
+  (same (.show a) before)
+  (def deep [[(Numbers [1.0])]])
+  (def other (.copy deep))
+  (set! (at (.xs (at (at other 0) 0)) 0) 2.0)
+  (assert (= (at (.xs (at (at deep 0) 0)) 0) 1.0))
+  (def j (Job true 1 "x"))
+  (both-ways Jobs (.copy (Jobs [j] j (Box j))) (str "{\"xs\":[" (.to-json j) "],\"one\":" (.to-json j) ",\"box\":{\"copy\":" (.to-json j) "}}"))
+  (match (the (Tree (Vec i64)) (Fork (Fork Leaf [1] Leaf) [2] Leaf))
+    (Leaf (do))
+    ((Fork l x r)
+     (def t (Fork l x r)) (def u (.copy t))
+     (.push x 9)
+     (same (str u) "(Fork (Fork Leaf [1] Leaf) [2] Leaf)") (same (str t) "(Fork (Fork Leaf [1] Leaf) [2 9] Leaf)"))))
+
+(defn test-json []
+  (def MAX 9223372036854775807)
+  (both-ways User (user "ann" (Some (user "\"\\/\x08" None)))
+             "{\"name\":\"ann\",\"age\":41,\"admin\":true,\"score\":0.1,\"tags\":[\"a\",\"b\"],\"boss\":{\"name\":\"\\\"\\\\/\\u0008\",\"age\":41,\"admin\":true,\"score\":0.1,\"tags\":[\"a\",\"b\"],\"boss\":null,\"home\":{\"Town\":\"Köln\"},\"seen\":{\"-9223372036854775808\":null,\"9007199254740993\":\"x\"}},\"home\":{\"Town\":\"Köln\"},\"seen\":{\"-9223372036854775808\":null,\"9007199254740993\":\"x\"}}")
+  (both-ways (Vec i64) [0 -1 MAX -9223372036854775808 9007199254740993] "[0,-1,9223372036854775807,-9223372036854775808,9007199254740993]")
+  (both-ways (Vec str) ["" "Привет" "日本" "😀" "\x00\x1f" "\t\r\n"] "[\"\",\"Привет\",\"日本\",\"😀\",\"\\u0000\\u001f\",\"\\u0009\\u000d\\n\"]")
+  (both-ways (Tree str) (the (Tree str) (Fork (Fork Leaf "a" Leaf) "b" Leaf)) "{\"Fork\":[{\"Fork\":[\"Leaf\",\"a\",\"Leaf\"]},\"b\",\"Leaf\"]}")
+  (both-ways (Pair Place (Option Place)) (Pair Nowhere (Some (Spot 1.0 -0.5))) "{\"first\":\"Nowhere\",\"second-one\":{\"Spot\":[1.0,-0.5]}}")
+  (both-ways (Pair Empty (Vec (Vec bool))) (Pair (Empty) [(new (Vec bool)) [true false]]) "{\"first\":{},\"second-one\":[[],[true,false]]}")
+  (both-ways Week (Week [(Day 3) (Day 4)]) "{\"days\":[\"d3\",\"d4\"]}")
+  (def m (new (Map str (Vec Place)))) (.put m "a\"é" [(Town "x") Nowhere]) (.put m "" [])
+  (both-ways Deep (Deep None [[m]] [None (Some true)]) "{\"a\":null,\"b\":[[{\"a\\\"é\":[{\"Town\":\"x\"},\"Nowhere\"],\"\":[]}]],\"c\":[null,true]}")
+  (both-ways Deep (Deep (Some None) [] []) "{\"a\":[null],\"b\":[],\"c\":[]}") ; None and (Some None) are not the same
+  (both-ways Deep (Deep (Some (Some None)) [] []) "{\"a\":[[null]],\"b\":[],\"c\":[]}")
+  (both-ways Deep (Deep (Some (Some (Some 7))) [] []) "{\"a\":[[7]],\"b\":[],\"c\":[]}")
+  ;; other spaces, another order, more fields, escapes
+  (match (cards/Reply/from-json " { \"\\u004fk\" : -0 } ") ((Ok r) (same (str r) "(Ok 0)")) ((Err e) (assert false)))
+  (match ((inst Pair/from-json str i64) "\n{ \"new\" : {\"a\":[1,{}]} , \"second-one\" : 2 ,\"first\":\"\\ud83d\\ude00\\/\" } ")
+    ((Ok p) (same (str p) "(Pair :first \"😀/\" :second-one 2)"))
+    ((Err e) (assert false))))
+
+(defn test-other-module []
+  (def c (cards/card "t"))
+  (assert (.= c (.copy c)))
+  (same (str c) "(Card :title \"t\" :ink (Mix 1 2 3))")
+  (both-ways cards/Card c "{\"title\":\"t\",\"ink\":{\"Mix\":[1,2,3]}}")
+  (both-ways Card (Card (cards/Ok 3)) "{\"reply\":{\"Ok\":3}}")
+  (both-ways Card (Card (cards/Err "no")) "{\"reply\":{\"Err\":\"no\"}}")
+  (both-ways Card (Card cards/None) "{\"reply\":\"None\"}")
+  (assert (.= (.copy (Card cards/None)) (Card cards/None)))
+  (def m (new (Map str cards/Data))) (.put m "k" (cards/str "v"))
+  (both-ways cards/Data (cards/list [cards/null (cards/num 1.0) (cards/obj m)]) "{\"list\":[\"null\",{\"num\":1.0},{\"obj\":{\"k\":{\"str\":\"v\"}}}]}")
+  (same (str (.copy (cards/list [cards/null (cards/str "x")]))) "(list [null (str \"x\")])"))
+
+(defn test-refused []
+  (def BIG "\"score\":1,\"tags\":[],\"boss\":null,\"home\":\"Nowhere\",\"seen\":{}}")
+  (refused User "" "$: this is not JSON; the error is near byte 0")
+  (refused User "{} x" "$: this is not JSON; the error is near byte 3")
+  (refused User "[]" "$: expected an object, got an array")
+  (refused User "null" "$: expected an object, got null")
+  (refused User "{}" "$.name: this field is missing")
+  (refused User "{\"Name\":\"a\"}" "$.name: this field is missing")
+  (refused User "{\"name\":null}" "$.name: expected a string, got null")
+  (refused User "{\"name\":\"a\",\"age\":\"1\"}" "$.age: expected an integer, got a string")
+  (refused User "{\"name\":\"a\",\"age\":1.5}" "$.age: expected an integer that fits in i64, got 1.5")
+  (refused User "{\"name\":\"a\",\"age\":1,\"admin\":0}" "$.admin: expected true or false, got 0")
+  (refused User "{\"name\":\"a\",\"age\":1,\"admin\":true,\"score\":\"x\"}" "$.score: expected a number, got a string")
+  (refused User "{\"name\":\"a\",\"age\":1,\"admin\":true,\"score\":1e999}" "$.score: expected a number that fits in f64, got 1e999")
+  (refused User "{\"name\":\"a\",\"age\":1,\"admin\":true,\"score\":1,\"tags\":[\"a\",[]]}" "$.tags[1]: expected a string, got an array")
+  (refused User "{\"name\":\"a\",\"age\":1,\"admin\":true,\"score\":1,\"tags\":[]}" "$.boss: this field is missing")
+  (refused User (str "{\"name\":\"a\",\"age\":1,\"admin\":true,\"score\":1,\"tags\":[],\"boss\":{\"name\":1," BIG "}") "$.boss.name: expected a string, got 1")
+  (each [n ["9223372036854775808" "-9223372036854775809" "1e3" "1.0" "99999999999999999999"]]
+    (refused (Vec i64) (str "[7," n "]") (str "$[1]: expected an integer that fits in i64, got " n)))
+  (refused (Vec i64) (str "[1" (.show (the (Map i64 i64) (new (Map i64 i64)))) "]") "$: this is not JSON; the error is near byte 3")
+  (refused (Map i64 bool) "{\"1\":true,\"1.0\":true}" "$[\"1.0\"]: expected an integer as the key")
+  (refused (Map i64 bool) "{\"01\":true}" "$[\"01\"]: expected an integer as the key")
+  (refused (Map i64 bool) "{\"9223372036854775808\":true}" "$[\"9223372036854775808\"]: expected an integer as the key")
+  (refused (Map str bool) "{\"a\":true,\"\\u0061\":false}" "$[\"a\"]: this key is there twice")
+  (refused (Map str bool) "{\"a\":1}" "$[\"a\"]: expected true or false, got 1")
+  (refused (Vec Place) "[\"Nowhere\",\"Town\"]" "$[1]: `Town` with this kind of value is not a variant of main/Place")
+  (refused Place "{\"Nowhere\":1}" "$: `Nowhere` with this kind of value is not a variant of main/Place")
+  (refused Place "\"nowhere\"" "$: `nowhere` with this kind of value is not a variant of main/Place")
+  (refused Place "{\"Spot\":[1]}" "$.Spot: expected an array of 2, got 1")
+  (refused Place "{\"Spot\":[1,true]}" "$.Spot[1]: expected a number, got true")
+  (refused Place "{\"Spot\":[1,2],\"Town\":\"x\"}" "$: expected a string or an object with one name, got an object")
+  (refused Place "{}" "$: expected a string or an object with one name, got an object")
+  (refused Place "7" "$: expected a string or an object with one name, got 7")
+  (refused Deep "{\"a\":7,\"b\":[],\"c\":[]}" "$.a: expected an array of 1, got 7")
+  (refused Deep "{\"a\":null,\"b\":[[{\"k\":[3]}]],\"c\":[]}" "$.b[0][0][\"k\"][0]: expected a string or an object with one name, got 3")
+  (refused Week "{\"days\":[4]}" "$.days[0]: expected a string, got 4"))
+
+(defn test-f64 []
+  (def SMALL (raw/bits-f64 1)) (def LARGE 1.7976931348623157e308)
+  (def xs [0.0 -0.0 1.0 -2.5 0.1 (+ 0.1 0.2) 100000.0 123456789012345.0 1e15 1e21 1e22 1e23 0.0001 0.00001 -2.5e-7 3.141592653589793 (/ 1.0 3.0)
+           9007199254740993.0 SMALL LARGE 2.2250738585072014e-308 (/ 0.0 0.0) (/ 1.0 0.0) (/ -1.0 0.0)])
+  (def want "[0.0,-0.0,1.0,-2.5,0.1,0.30000000000000004,100000.0,123456789012345.0,1e+15,1e+21,1e+22,1e+23,0.0001,1e-05,-2.5e-07,3.141592653589793,0.3333333333333333,9007199254740992.0,4.94065645841247e-324,1.7976931348623157e+308,2.2250738585072014e-308,\"NaN\",\"Infinity\",\"-Infinity\"]")
+  (same (.to-json xs) want)
+  (match ((inst Vec/from-json f64) want)
+    ((Ok ys)
+     (assert= (.len ys) (.len xs))
+     (each [i y ys] (assert (or (= (raw/f64-bits y) (raw/f64-bits (at xs i))) (!= y y)))))
+    ((Err e) (println e) (assert false)))
+  (each [s ["1.7976931348623158e308" "1.7976931348623159e308" "4.9e-324" "2.4e-324" "2.5e-324"
+            "0.000000000000000000000000000000000000000000001e45" "1.00000000000000011102230246251565404236316680908203125" "1.000000000000000111022302462515654042363166809082031250001" "1e-400" "-1E+2" "0e999999999999999999999"]]
+    (print (.to-json (Numbers [(derive/text->f64 s) (derive/text->f64-exact s)])) " "))
+  (println "")
+  (if-target wasm32 (do)                                   ; the exact version, against the C library
+    (do
+      (var x 88172645463325252)
+      (for [i 0 3000]
+        (set! x (bit-xor x (<< x 13))) (set! x (bit-xor x (>>> x 7))) (set! x (bit-xor x (<< x 17)))
+        (def v (if (= (% i 3) 0) (/ (as f64 (>> x 30)) 1024.0) (raw/bits-f64 (if (= (% i 7) 1) (bit-and x 1125899906842623) x))))
+        (when (= (- v v) 0.0)
+          (def s (derive/f64->text-exact v))
+          (same s (core/f64->str v))
+          (assert= (raw/f64-bits (derive/text->f64-exact s)) (raw/f64-bits v))
+          (def short (str/slice s 0 9))                    ; most of these are between two f64
+          (unless (or (str/contains short "e") (= short "-"))
+            (assert= (raw/f64-bits (derive/text->f64-exact short)) (raw/f64-bits (str/to-f64 short)))))))))
+
+(defn pure-test [u User] -> bool :with [pure] (.= u (.copy u)))
+
+(defn main []
+  (test-same) (test-show) (test-copy) (test-json) (test-other-module) (test-refused) (test-f64)
+  (println (user "ann" None))
+  (println (.to-json (user "ann" (Some (user "bob" None)))))
+  (println "derive ok"))

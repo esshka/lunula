@@ -9,6 +9,7 @@
 (var ct-gensym 0)
 (var ct-depth 0)
 (var ct-steps 0)
+(var ct-open false)               ; `fields` met a type parameter without a type: only `lunula expand` does that
 (var ct-builtins (new (Map str i64)))
 (var g-macros (new (Map str Sexp)))
 
@@ -28,7 +29,7 @@
   (.push names "/") (.push names "%") (.push names "not") (.push names "error") (.push names "vector")
   (.push names "second") (.push names "last") (.push names "drop") (.push names "take-n")
   (.push names "range") (.push names "name") (.push names "read-file") (.push names "partition")
-  (.push names "starts-with?") (.push names "substr")
+  (.push names "starts-with?") (.push names "substr") (.push names "fields")
   (for [i 0 (.len names)] (.put ct-builtins (at names i) i)))
 
 (defn truthy [e Sexp] -> bool (not (or (is-sym e "false") (is-sym e "nil"))))
@@ -263,7 +264,7 @@
        (set! r (cond ((= id 27) (+ r y)) ((= id 28) (- r y)) ((= id 29) (* r y)) ((= id 30) (/ r y)) (else (% r y)))))
      (mk-int site r))
     ((= id 32) (ct-bool site (not (truthy a))))
-    ((= id 33) (err site "macro_error" (if (= (.tag a) S-STR) (.s a) (show a))) nil)
+    ((= id 33) (unless ct-open (err site "macro_error" (if (= (.tag a) S-STR) (.s a) (show a)))) nil)
     ((= id 35) (if (> (nkids a) 1) (kid a 1) nil))
     ((= id 36) (if (> (nkids a) 0) (kid a (- (nkids a) 1)) nil))
     ((or (= id 37) (= id 38))
@@ -290,6 +291,7 @@
      (mk-list site out))
     ((= id 43) (ct-bool site (str/starts-with (.s a) (.s b))))
     ((= id 44) (mk-str site (str/slice (.s a) (ct-int args 1 site) (if (> n 2) (ct-int args 2 site) (str/len (.s a))))))
+    ((= id 45) (ct-fields a site))
     (else nil)))
 
 (defn expand-macro [m Sexp, e Sexp] -> Sexp

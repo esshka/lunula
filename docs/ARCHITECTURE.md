@@ -113,6 +113,15 @@ The compiler has four small parts for effects, and [`std/effect.lun`](../std/eff
 A `handle` runs its body on a stack of its own. A continuation is a fiber number with the number of its uses, so an old
 one is found and refused. For the prover and the analysis of owners, an operation is a call of unknown code.
 
+## Types for macros
+
+A macro sees only the code that it gets. `(fields T)` is the one question that it can ask the compiler: `ct-fields` in `instance.lun`.
+[`std/derive.lun`](../std/derive.lun) is built on it.
+
+- A name in the answer keeps its definition (`n` in its `Sexp`, see `resolve`), so it means the same in each module.
+- Top-level macros run while the file is read, so they see only the types above them. A macro in a body runs when all types are known, and
+  one time for each set of type arguments. So `derive` writes methods with a macro as the body.
+
 ## Bootstrap
 
 ```
@@ -144,6 +153,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `octagon` | the fast closure against the textbook algorithm and known solutions |
 | `soundness` | programs that must be refused, must stop, or must print an exact result |
 | `effects` | generators, early exit, state, tasks and nested handlers, with both native backends |
+| `derive` | what `std/derive` writes, with each target; what it must refuse; `fields` in macros |
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
 | `loops` | a program for each pass of the optimizer; random loops, and random objects with several names, that must do the same as with LLVM |

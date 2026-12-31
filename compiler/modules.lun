@@ -9,6 +9,9 @@
 (var c-si (new (Vec i64)))
 (var c-sf (new (Vec i64)))
 (var c-loop 0)
+(var c-top false)                   ; declaring: only the names above this place are known
+(var c-early false)                 ; `fields` asks while c-top
+(var g-early (new (Map str bool)))  ; the names that it did not find in their own module
 (var c-lib "")                      ; directory holding std/
 (var g-special (new (Map str i64)))
 
@@ -24,6 +27,8 @@
 (defn base-of [p str] -> str (str/slice p (+ (str/last-index p 47) 1) (str/len p)))
 
 (defn add-def [kind i64, name str, m i64, sx Sexp, pub bool, tps (Vec str), own Sexp, x i64, y i64] -> i64
+  (when (.has g-early name)
+    (err sx "duplicate_definition" (str "`" name "` comes too late: a macro above asked for `fields` and got another type with this name. Put this definition above it")))
   (when (.has g-defkey name)
     (def old (.get-or g-defkey name 0))
     (when (and (!= kind D-VARIANT) (!= (.kind (at g-defs old)) D-VARIANT))
@@ -86,7 +91,12 @@
     (inc! i)))
 
 (defn declare-all [forms (Vec Sexp), m i64]
-  (for [i 0 (.len forms)] (declare (at forms i) m)))
+  (def sv (save-ctx)) (def top c-top)                      ; a module can load while another one is checked
+  (enter-ctx m (new (Vec str)) (new (Vec i64)) -1)
+  (set! c-top true)
+  (for [i 0 (.len forms)] (declare (at forms i) m))
+  (set! c-top top)
+  (load-ctx sv))
 
 (defn declare-cap [e Sexp, m i64, pre str]                 ; (defcap Name parts...): Name stands for all its parts
   (def nm (str pre (.s (kid e 1))))
@@ -202,6 +212,7 @@
 
 ;; definition index for a name, or -1
 (defn resolve [s str, m i64, site Sexp] -> i64
+  (when (and (= (.tag site) S-SYM) (> (.n site) 0)) (return (- (.n site) 1))) ; a name from `ct-fields` has its definition with it
   (def md (at g-mods m))
   (def sl (str/last-index s 47))
   (when (and (> sl 0) (> (str/len s) (+ sl 1)))
@@ -220,8 +231,9 @@
   (def own (.get-or g-defkey (str (.name md) "/" s) -1))
   (when (>= own 0) (return own))
   (def imp (.get-or (.names md) s ""))
-  (when (> (str/len imp) 0) (return (.get-or g-defkey imp -1)))
-  (.get-or g-defkey (str "core/" s) -1))
+  (def far (.get-or g-defkey (if (> (str/len imp) 0) imp (str "core/" s)) -1))
+  (when (and c-early (>= far 0)) (.put g-early (str (.name md) "/" s) true))
+  far)
 
 (defn is-drop [name str] -> bool (= (str/slice name (+ (str/last-index name 46) 1) (str/len name)) "drop"))
 
