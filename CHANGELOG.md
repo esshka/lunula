@@ -9,9 +9,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Added
 
 - `std/url` reads and joins URLs (RFC 3986), encodes and decodes percent sequences, and reads and builds queries.
+- `std/crypto` has `sha256-bytes`, `hmac-sha256`, `pbkdf2-sha256`, `random-bytes` from the operating system, and `equal?`, which compares secrets in constant time. `sha1-bytes` and `md5-bytes` are only for old protocols: they are not safe.
+- The capability `sys/Random`. A function `:with [pure]` cannot call `crypto/random-bytes`.
 
 ### Changed
 
+- A program can have 55 capabilities and operations of effects of its own. Before, it was 56.
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
 
 ## [0.5.0] - 2026-12-31

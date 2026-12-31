@@ -536,13 +536,7 @@ directly to that function.
 
 ### `too_many_effects`
 
-All `defcap` and `defeffect` forms of a program together can have 56 operations.
-
-```lisp
-(defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str "op" i))) (range n))))
-(many 57)
-(defn main [])
-```
+All `defcap` and `defeffect` forms of a program together can have 55 operations.
 
 ```lisp
 (defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str "op" i))) (range n))))
@@ -550,9 +544,15 @@ All `defcap` and `defeffect` forms of a program together can have 56 operations.
 (defn main [])
 ```
 
+```lisp
+(defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str "op" i))) (range n))))
+(many 55)
+(defn main [])
+```
+
 ### `unknown_capability`
 
-The names are `pure`, `fs/Read`, `fs/Write`, `sys/Exec`, `sys/Args`, `net/Connect` and `ffi/Raw`. Upper and lower case matter.
+The names are `pure`, `fs/Read`, `fs/Write`, `sys/Exec`, `sys/Args`, `sys/Random`, `net/Connect` and `ffi/Raw`. Upper and lower case matter.
 
 ```lisp
 (defn config [] -> str :with [fs/read] (fs/read-text "app.conf"))

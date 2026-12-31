@@ -1,4 +1,4 @@
-;; crypto — SHA-256 (FIPS 180-4), portable.
+;; crypto — SHA-256 (FIPS 180-4), HMAC (RFC 2104), PBKDF2 (RFC 8018), random bytes, a comparison for secrets.
 (def K [
         1116352408 1899447441 3049323471 3921009573 961987163 1508970993
         2453635748 2870763221 3624381080 310598401 607225278 1426881987
@@ -14,12 +14,12 @@
 
 (defmacro rotr [x n] `(bit-or (>>> ~x ~n) (<< ~x (- 32 ~n))))
 (defmacro m32 [x] `(bit-and ~x 4294967295))
+(defmacro be32 [p] `(bit-or (<< (raw/load8 ~p 0) 24) (<< (raw/load8 ~p 1) 16) (<< (raw/load8 ~p 2) 8) (raw/load8 ~p 3)))
 
 (defn- block [h Ptr, w Ptr, p Ptr]
   (for [i 0 16]
     (def q (raw/add p (* i 4)))
-    (raw/store w (* i 8) (bit-or (bit-or (<< (raw/load8 q 0) 24) (<< (raw/load8 q 1) 16))
-                                 (bit-or (<< (raw/load8 q 2) 8) (raw/load8 q 3)))))
+    (raw/store w (* i 8) (be32 q)))
   (for [i 16 64]
     (def a (raw/load i64 w (* 8 (- i 15))))
     (def b (raw/load i64 w (* 8 (- i 2))))
@@ -43,24 +43,91 @@
   (raw/store h 32 (m32 (+ (raw/load i64 h 32) e))) (raw/store h 40 (m32 (+ (raw/load i64 h 40) f)))
   (raw/store h 48 (m32 (+ (raw/load i64 h 48) g))) (raw/store h 56 (m32 (+ (raw/load i64 h 56) hh))))
 
-(defn sha256-raw [p Ptr, n i64] -> str                     ; lowercase hex digest
-  (def h [1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225])
-  (def w (Bytes/zeroed 512))
-  (var off 0)
-  (while (<= (+ off 64) n)
-    (block (.data h) (.data w) (raw/add p off))
-    (+= off 64))
-  (def tail (Bytes/zeroed 128))
-  (def rest (- n off))
-  (raw/copy (.data tail) (raw/add p off) rest)
-  (raw/store8 (.data tail) rest 128)
+(defn- last-blocks [p Ptr, n i64, before i64, big bool] -> Bytes ; the rest of the text with its padding; `before` bytes came first
+  (def rest (% n 64))
   (def total (if (< rest 56) 64 128))
-  (for [i 0 8] (raw/store8 (.data tail) (- total 1 i) (bit-and (>>> (* n 8) (* i 8)) 255)))
-  (block (.data h) (.data w) (.data tail))
-  (when (= total 128) (block (.data h) (.data w) (raw/add (.data tail) 64)))
-  (def sb (new StringBuilder 64))
-  (each [x h]
-    (for [i 0 8] (.push-byte sb (at "0123456789abcdef" (bit-and (>> x (- 28 (* i 4))) 15)))))
-  (.finish sb))
+  (def t (Bytes/zeroed total))
+  (raw/copy (.data t) (raw/add p (- n rest)) rest)
+  (raw/store8 (.data t) rest 128)
+  (def bits (* (+ before n) 8))
+  (for [i 0 8] (raw/store8 (.data t) (if big (- total 1 i) (+ (- total 8) i)) (bit-and (>>> bits (* i 8)) 255)))
+  t)
+(defn- put-be [h Ptr, words i64, out Ptr]
+  (for [i 0 words]
+    (def x (raw/load i64 h (* i 8)))
+    (for [j 0 4] (raw/store8 out (+ (* i 4) j) (bit-and (>> x (- 24 (* j 8))) 255)))))
+
+(defn- start [] -> (Vec i64) [1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225])
+(defn- finish [h (Vec i64), w Bytes, p Ptr, n i64, before i64] -> Bytes
+  (for [i 0 (/ n 64)] (block (.data h) (.data w) (raw/add p (* i 64))))
+  (def t (last-blocks p n before true))
+  (for [i 0 (/ (.len t) 64)] (block (.data h) (.data w) (raw/add (.data t) (* i 64))))
+  (def out (Bytes/zeroed 32))
+  (put-be (.data h) 8 (.data out))
+  out)
+
+(defn sha256-bytes [b Bytes] -> Bytes (finish (start) (Bytes/zeroed 512) (.data b) (.len b) 0))
+(defn sha256-raw [p Ptr, n i64] -> str (enc/hex (finish (start) (Bytes/zeroed 512) p n 0))) ; lowercase hex digest
 (defn sha256 [b Bytes] -> str (sha256-raw (.data b) (.len b)))
 (defn sha256-str [s str] -> str (sha256-raw (core/cstr s) (.len s)))
+
+(defn- after-key [key Bytes, pad i64, w Bytes] -> (Vec i64) ; SHA-256 after its first block, the key xor pad
+  (def short (if (> (.len key) 64) (sha256-bytes key) key))
+  (def k (Bytes/zeroed 64))
+  (raw/copy (.data k) (.data short) (.len short))
+  (for [i 0 64] (raw/store8 (.data k) i (bit-xor (raw/load8 (.data k) i) pad)))
+  (def h (start))
+  (block (.data h) (.data w) (.data k))
+  h)
+(defn hmac-sha256 [key Bytes, text Bytes] -> Bytes
+  (def w (Bytes/zeroed 512))
+  (def inner (finish (after-key key 54 w) w (.data text) (.len text) 64))
+  (finish (after-key key 92 w) w (.data inner) 32 64))
+
+(defn pbkdf2-sha256 [password Bytes, salt Bytes, rounds i64, n i64] -> Bytes ; n bytes
+  (when (< rounds 1) (panic "crypto/pbkdf2-sha256: it needs 1 round or more"))
+  (when (> n 137438953440) (panic "crypto/pbkdf2-sha256: the result is too long"))
+  (def w (Bytes/zeroed 512))
+  (def inner (after-key password 54 w))
+  (def outer (after-key password 92 w))
+  (def h (start))
+  (def out (Bytes/zeroed n))
+  (def text (.slice salt 0 (.len salt)))
+  (for [i 0 4] (.push text 0))
+  (def zero (Bytes/zeroed 32))
+  (def m (last-blocks (.data zero) 32 64 true))            ; the block for a hash, after 64 bytes of the key
+  (for [b 0 (/ (+ n 31) 32)]
+    (for [j 0 4] (raw/store8 (.data text) (+ (.len salt) j) (bit-and (>> (+ b 1) (- 24 (* j 8))) 255)))
+    (def u (hmac-sha256 password text))
+    (def sum (.slice u 0 32))
+    (raw/copy (.data m) (.data u) 32)
+    (for [r 1 rounds]
+      (raw/copy (.data h) (.data inner) 64)
+      (block (.data h) (.data w) (.data m))
+      (put-be (.data h) 8 (.data m))
+      (raw/copy (.data h) (.data outer) 64)
+      (block (.data h) (.data w) (.data m))
+      (put-be (.data h) 8 (.data m))
+      (for [j 0 32] (raw/store8 (.data sum) j (bit-xor (raw/load8 (.data sum) j) (raw/load8 (.data m) j)))))
+    (raw/copy (raw/add (.data out) (* b 32)) (.data sum) (min 32 (- n (* b 32)))))
+  out)
+
+(extern getentropy [Ptr i64] -> i32)
+(defn random-bytes [n i64] -> Bytes :performs [sys/Random] ; for keys: from the system, or the program stops
+  (def b (Bytes/zeroed n))
+  (var at 0)
+  (while (< at n)
+    (def part (min 256 (- n at)))                          ; the limit of getentropy
+    (when (!= (getentropy (raw/add (.data b) at) part) 0) (panic "crypto/random-bytes: the system gives no random bytes"))
+    (+= at part))
+  b)
+
+;; The time depends on the lengths only: different lengths return at once, equal lengths always read every byte.
+(defn equal? [a Bytes, b Bytes] -> bool
+  (when (!= (.len a) (.len b)) (return false))
+  (def p (.data a)) (def q (.data b))
+  (var diff 0)
+  (for [i 0 (.len a)] (set! diff (bit-or diff (bit-xor (raw/load8 p i) (raw/load8 q i)))))
+  (= diff 0))
+
+(include "crypto/old.lun")

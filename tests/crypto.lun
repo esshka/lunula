@@ -1,0 +1,93 @@
+;; crypto.lun — std/crypto against the test vectors of the RFCs. Runs natively and as wasm.
+
+(defn bytes [s str] -> Bytes (Bytes/from-str s))
+(defn times [x i64, n i64] -> Bytes (def b (Bytes/zeroed n)) (for [i 0 n] (set! (at b i) x)) b)
+(defn seq [n i64, first i64, step i64] -> Bytes
+  (def b (new Bytes n))
+  (for [i 0 n] (.push b (bit-and (+ first (* i step)) 255)))
+  b)
+(defn repeat [s str, n i64] -> Bytes (def b (new Bytes)) (for [i 0 n] (.append-str b s)) b)
+
+(defn hmac [key Bytes, text Bytes, want str]
+  (assert (str/starts-with (enc/hex (crypto/hmac-sha256 key text)) want)))
+(defn test-hmac []                                         ; RFC 4231, section 4; it cuts the fifth result
+  (hmac (times 11 20) (bytes "Hi There") "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+  (hmac (bytes "Jefe") (bytes "what do ya want for nothing?") "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+  (hmac (times 170 20) (times 221 50) "773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe")
+  (hmac (seq 25 1 1) (times 205 50) "82558a389a443c0ea4cc819899f2083a85f0faa3e578f8077a2e3ff46729665b")
+  (hmac (times 12 20) (bytes "Test With Truncation") "a3b6167473100ee06e0c796c2955552b")
+  (hmac (times 170 131) (bytes "Test Using Larger Than Block-Size Key - Hash Key First")
+        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+  (hmac (times 170 131)
+        (bytes (str "This is a test using a larger than block-size key and a larger than block-size data. "
+                    "The key needs to be hashed before being used by the HMAC algorithm."))
+        "9b09ffa71b942fcb27635fbcd5b0e944bfdc63644f0713938a7f51535c3a35e2"))
+
+(defn pbkdf2 [password Bytes, salt str, rounds i64, n i64, want str]
+  (assert= (enc/hex (crypto/pbkdf2-sha256 password (bytes salt) rounds n)) want))
+(defn test-pbkdf2 []                                       ; RFC 7914, section 11
+  (pbkdf2 (bytes "passwd") "salt" 1 64
+          (str "55ac046e56e3089fec1691c22544b605f94185216dde0465e68b9d57c20dacbc"
+               "49ca9cccf179b645991664b39d77ef317c71b845b1e30bd509112041d3a19783"))
+  (pbkdf2 (bytes "Password") "NaCl" 80000 64
+          (str "4ddcd8f60b98be21830cee5ef22701f9641a4418d04c0414aeff08876b34ab56"
+               "a1d425a1225833549adb841b51c9b3176a272bdebba1d078478f62b397f33c8d"))
+  ;; a long password, no salt, a cut block: from hashlib in Python
+  (pbkdf2 (times \k 100) "" 3 45 "593d3303be41b1ff04423a60798c560215814a1cccb915d2e480c61dd4cdfb35c1a4fbb23a9ce16afada401340")
+  (pbkdf2 (bytes "p") "s" 1 0 ""))
+
+(defn sha1 [b Bytes, want str] (assert= (enc/hex (crypto/sha1-bytes b)) want))
+(defn test-sha1 []                                         ; RFC 3174, section 7.3
+  (sha1 (bytes "abc") "a9993e364706816aba3e25717850c26c9cd0d89d")
+  (sha1 (bytes "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq") "84983e441c3bd26ebaae4aa1f95129e5e54670f1")
+  (sha1 (repeat "a" 1000000) "34aa973cd4c4daa4f61eeb2bdbad27316534016f")
+  (sha1 (repeat "01234567" 80) "dea356a2cddd90c7a7ecedc5ebb563934f460452"))
+
+(defn md5 [s str, want str] (assert= (enc/hex (crypto/md5-bytes (bytes s))) want))
+(defn test-md5 []                                          ; RFC 1321, appendix A.5
+  (md5 "" "d41d8cd98f00b204e9800998ecf8427e")
+  (md5 "a" "0cc175b9c0f1b6a831c399e269772661")
+  (md5 "abc" "900150983cd24fb0d6963f7d28e17f72")
+  (md5 "message digest" "f96b697d7cb7938d525a2f31aaf161d0")
+  (md5 "abcdefghijklmnopqrstuvwxyz" "c3fcd3d76192e4007dfb496cca67e13b")
+  (md5 "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789" "d174ab98d277d9f5a5611c2c9f419d9f")
+  (md5 "12345678901234567890123456789012345678901234567890123456789012345678901234567890" "57edf4a22be3c955ac49da2e2107b67a"))
+
+(defn test-lengths []                                      ; each length of the last block; the sum is from hashlib in Python
+  (def all (new Bytes))
+  (for [n 0 131]
+    (def b (seq n n 7))
+    (assert= (enc/hex (crypto/sha256-bytes b)) (crypto/sha256 b))
+    (.append all (crypto/sha256-bytes b))
+    (.append all (crypto/sha1-bytes b))
+    (.append all (crypto/md5-bytes b))
+    (.append all (crypto/hmac-sha256 b b)))
+  (assert= (crypto/sha256 all) "1708121c08dc5691943c45999318534b78b1094f9d589ed116feb5f292465d5c")
+  (assert= (crypto/sha256-str "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+
+(defn test-equal []
+  (for [n 0 70]
+    (def a (seq n 3 5))
+    (def b (seq n 3 5))
+    (assert (crypto/equal? a b))
+    (for [i 0 n]
+      (each [bit [1 128]]
+        (set! (at b i) (bit-xor (at b i) bit))
+        (assert (not (crypto/equal? a b)))
+        (set! (at b i) (at a i))))
+    (.push b 0)
+    (assert (not (crypto/equal? a b)))
+    (assert (not (crypto/equal? b a)))))
+
+(defn all-pure [b Bytes] -> bool :with [pure]              ; the result depends only on the arguments
+  (crypto/equal? (crypto/hmac-sha256 (crypto/sha1-bytes b) (crypto/md5-bytes b)) (crypto/pbkdf2-sha256 b b 1 32)))
+
+(defn main []
+  (test-hmac)
+  (test-pbkdf2)
+  (test-sha1)
+  (test-md5)
+  (test-lengths)
+  (test-equal)
+  (assert (not (all-pure (bytes "x"))))
+  (println "crypto ok"))

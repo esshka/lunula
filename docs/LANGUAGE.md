@@ -160,7 +160,7 @@ strict mode. Still checked while running: `assert`, `panic`, `(.pop heap)`, aren
 
 ## Capabilities
 
-`:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args net/Connect ffi/Raw` limits what a
+`:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args sys/Random net/Connect ffi/Raw` limits what a
 function may reach, including through everything it calls. Calling an unknown function
 value counts as unknown and is refused. A `drop` counts where a value is released, and each use of a
 `Ptr` needs `ffi/Raw`. Printing and reading the clock are always allowed. A
@@ -312,6 +312,27 @@ net ui lisp hot effect url`. Each file in `std/` is short and is its own referen
 - The parts stay encoded too. `/a%2Fb` is one segment with a `/` in it: use `str/split` first, then decode each segment.
 - A decoded text can have any byte, also `/`, a zero byte and line breaks.
 - To build a URL, encode each piece, connect them with `str`, and give the text to `url/parse`: it checks the result.
+
+### `crypto`
+
+All texts, keys and results are `Bytes`. `enc/hex` and `enc/base64-encode` turn a result into text.
+
+| Function | Result |
+|---|---|
+| `(crypto/sha256-bytes b)` | SHA-256, 32 bytes. `(crypto/sha256 b)` and `(crypto/sha256-str s)` give it as text in hex |
+| `(crypto/hmac-sha256 key b)` | HMAC-SHA-256, 32 bytes: only who knows the key can make it |
+| `(crypto/pbkdf2-sha256 password salt rounds n)` | a key of `n` bytes from a password. More rounds make it slower to guess the password |
+| `(crypto/random-bytes n)` | `n` random bytes for keys, salts and tokens. It needs the capability `sys/Random` |
+| `(crypto/equal? a b)` | are two secrets equal? In constant time |
+| `(crypto/sha1-bytes b)`, `(crypto/md5-bytes b)` | SHA-1, 20 bytes, and MD5, 16 bytes. **Not safe** |
+
+- `random-bytes` reads from the operating system (`getentropy`). If the system cannot give the bytes, the program stops. There is no
+  weaker source. A wasm module imports `env.getentropy`: `0` means that all bytes are there.
+- Use `equal?` for a password hash, a token or an HMAC. A comparison that stops at the first difference tells an attacker how many
+  bytes are right. The time of `equal?` depends on the lengths only: if they are different, it returns `false`
+  at once, so an attacker can learn the length, but never the content. wasm has no such promise, because its engine compiles the code again.
+- **SHA-1 and MD5 are not safe.** Anybody can make two texts with the same result. They are here only for old protocols and
+  file formats that need them, for example the handshake of WebSocket. Never use them for a signature, a password or a check against an attacker.
 
 ## Hot reload
 

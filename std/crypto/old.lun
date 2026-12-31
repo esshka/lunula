@@ -1,0 +1,72 @@
+;; old.lun — SHA-1 (RFC 3174) and MD5 (RFC 1321), a part of crypto.lun. NOT SAFE: anybody can make two texts with
+;; the same result. Use them only where an old protocol or file format needs them.
+(defmacro rotl [x n] `(rotr ~x (- 32 ~n)))
+
+(defn- sha1-block [h Ptr, w Ptr, p Ptr]
+  (for [i 0 16]
+    (def q (raw/add p (* i 4)))
+    (raw/store w (* i 8) (be32 q)))
+  (for [i 16 80]
+    (def x (bit-xor (raw/load i64 w (* 8 (- i 3))) (raw/load i64 w (* 8 (- i 8)))
+                    (raw/load i64 w (* 8 (- i 14))) (raw/load i64 w (* 8 (- i 16)))))
+    (raw/store w (* i 8) (m32 (rotl x 1))))
+  (var a (raw/load i64 h 0)) (var b (raw/load i64 h 8)) (var c (raw/load i64 h 16)) (var d (raw/load i64 h 24))
+  (var e (raw/load i64 h 32))
+  (for [i 0 80]
+    (def f (cond ((< i 20) (+ (bit-xor d (bit-and b (bit-xor c d))) 1518500249))
+                 ((< i 40) (+ (bit-xor b c d) 1859775393))
+                 ((< i 60) (+ (bit-or (bit-and b c) (bit-and d (bit-or b c))) 2400959708))
+                 (else (+ (bit-xor b c d) 3395469782))))
+    (def t (m32 (+ (m32 (rotl a 5)) f e (raw/load i64 w (* i 8)))))
+    (set! e d) (set! d c) (set! c (m32 (rotl b 30))) (set! b a) (set! a t))
+  (raw/store h 0 (m32 (+ (raw/load i64 h 0) a))) (raw/store h 8 (m32 (+ (raw/load i64 h 8) b)))
+  (raw/store h 16 (m32 (+ (raw/load i64 h 16) c))) (raw/store h 24 (m32 (+ (raw/load i64 h 24) d)))
+  (raw/store h 32 (m32 (+ (raw/load i64 h 32) e))))
+
+(defn sha1-bytes [b Bytes] -> Bytes
+  (def h [1732584193 4023233417 2562383102 271733878 3285377520])
+  (def w (Bytes/zeroed 640))
+  (for [i 0 (/ (.len b) 64)] (sha1-block (.data h) (.data w) (raw/add (.data b) (* i 64))))
+  (def t (last-blocks (.data b) (.len b) 0 true))
+  (for [i 0 (/ (.len t) 64)] (sha1-block (.data h) (.data w) (raw/add (.data t) (* i 64))))
+  (def out (Bytes/zeroed 20))
+  (put-be (.data h) 5 (.data out))
+  out)
+
+(def MD5-K [
+            3614090360 3905402710 606105819 3250441966 4118548399 1200080426
+            2821735955 4249261313 1770035416 2336552879 4294925233 2304563134
+            1804603682 4254626195 2792965006 1236535329 4129170786 3225465664
+            643717713 3921069994 3593408605 38016083 3634488961 3889429448
+            568446438 3275163606 4107603335 1163531501 2850285829 4243563512
+            1735328473 2368359562 4294588738 2272392833 1839030562 4259657740
+            2763975236 1272893353 4139469664 3200236656 681279174 3936430074
+            3572445317 76029189 3654602809 3873151461 530742520 3299628645
+            4096336452 1126891415 2878612391 4237533241 1700485571 2399980690
+            4293915773 2240044497 1873313359 4264355552 2734768916 1309151649
+            4149444226 3174756917 718787259 3951481745])
+(def MD5-TURN [7 12 17 22 5 9 14 20 4 11 16 23 6 10 15 21])
+
+(defn- md5-block [h Ptr, p Ptr]
+  (def k (.data MD5-K)) (def turn (.data MD5-TURN))
+  (var a (raw/load i64 h 0)) (var b (raw/load i64 h 8)) (var c (raw/load i64 h 16)) (var d (raw/load i64 h 24))
+  (for [i 0 64]
+    (def f (cond ((< i 16) (bit-xor d (bit-and b (bit-xor c d))))
+                 ((< i 32) (bit-xor c (bit-and d (bit-xor b c))))
+                 ((< i 48) (bit-xor b c d))
+                 (else (bit-xor c (bit-or b (bit-xor d 4294967295))))))
+    (def g (bit-and (cond ((< i 16) i) ((< i 32) (+ (* i 5) 1)) ((< i 48) (+ (* i 3) 5)) (else (* i 7))) 15))
+    (def x (m32 (+ a f (raw/load i64 k (* i 8)) (raw/load32 p (* g 4)))))
+    (def s (raw/load i64 turn (* 8 (+ (* (>> i 4) 4) (bit-and i 3)))))
+    (set! a d) (set! d c) (set! c b) (set! b (m32 (+ b (rotl x s)))))
+  (raw/store h 0 (m32 (+ (raw/load i64 h 0) a))) (raw/store h 8 (m32 (+ (raw/load i64 h 8) b)))
+  (raw/store h 16 (m32 (+ (raw/load i64 h 16) c))) (raw/store h 24 (m32 (+ (raw/load i64 h 24) d))))
+
+(defn md5-bytes [b Bytes] -> Bytes
+  (def h [1732584193 4023233417 2562383102 271733878])
+  (for [i 0 (/ (.len b) 64)] (md5-block (.data h) (raw/add (.data b) (* i 64))))
+  (def t (last-blocks (.data b) (.len b) 0 false))
+  (for [i 0 (/ (.len t) 64)] (md5-block (.data h) (raw/add (.data t) (* i 64))))
+  (def out (Bytes/zeroed 16))
+  (for [i 0 4] (raw/store32 (.data out) (* i 4) (at h i)))
+  out)

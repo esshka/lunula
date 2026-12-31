@@ -5,7 +5,7 @@ import { forms } from './syntax.js';
 const enc = new TextEncoder();
 class Exit extends Error { constructor(code) { super(`exit ${code}`); this.code = code; } }
 
-// What a module can import: the output, and the C functions behind std/fs, std/sys and std/time. Files live in a Map.
+// What a module can import: the output, and the C functions behind std/fs, std/sys, std/time and std/crypto. Files live in a Map.
 function system(files, write, dom) {
   let mem;
   const open = [null, null, null], text = [null, new TextDecoder(), new TextDecoder()];
@@ -39,6 +39,7 @@ function system(files, write, dom) {
     },
     fclose: () => 0n,
     unlink: p => files.delete(path(p)) ? 0n : -1n,
+    getentropy: (p, n) => { crypto.getRandomValues(bytes(p, n)); return 0n; },
     clock_gettime: (_, p) => {
       const ns = BigInt(Math.round(performance.now() * 1e6));
       new BigInt64Array(mem.buffer, Number(p), 2).set([ns / 1000000000n, ns % 1000000000n]);

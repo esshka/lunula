@@ -57,6 +57,7 @@ for (const [what, src] of Object.entries({
 })) { const how = what === 'test' ? 'test' : 'run'; same(here(src, how).out, native(src, how), `why it stops: ${what}`); }
 same(/too many calls/.test(here('(defn f [n i64] -> i64 (+ 1 (f (+ n 1)))) (defn main [] (println (f 0)))', 'run').out), true, 'recursion without an end');
 same(/needs `\w+` from the system/.test(here('(defn main [] (println (net/connect "localhost" 80)))', 'run').out), true, 'a program that needs the network');
+same(here('(defn main [] (def a (crypto/random-bytes 300)) (println (.len a) " " (crypto/equal? a (crypto/random-bytes 300))))', 'run').out, '300 false', 'random bytes');
 same(here('(defn main [] (fs/write-text "a.txt" "hi ") (println (fs/read-text "a.txt") (fs/exists "b.txt")) (sys/exit 3) (println "no"))', 'run').out, 'hi false', 'files and exit');
 same(here('(defn main [] (sys/exit 1)', 'run').out, native('(defn main [] (sys/exit 1)', 'run'), 'a bracket that is never closed');
 same(/no \(defn main/.test(here('(defn f [] 1)', 'run').out), true, 'a program without main');

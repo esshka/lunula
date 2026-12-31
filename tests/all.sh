@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net hot fuzz"
+ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net crypto hot fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -69,6 +69,15 @@ t_loops() {
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }
 t_net() { python3 tests/net.py; ok $? "std/net against a local server"; }
+t_crypto() {
+  for b in $OWN llvm; do
+    LUNULA_BACKEND=$b LUNULA_HEAP=check $L run tests/crypto.lun > /dev/null; ok $? "std/crypto with the vectors of the RFCs, with the backend $b"
+    LUNULA_BACKEND=$b $L test tests/secrets.lun > "$T/s" 2>&1; r=$?; [ $r = 0 ] || cat "$T/s"; ok $r "random bytes, and a comparison in constant time, with the backend $b"
+  done
+  $L build --target wasm32 tests/crypto.lun -o "$T/crypto.wasm" && node tests/run-wasm.mjs "$T/crypto.wasm" > /dev/null; ok $? "std/crypto as wasm"
+  tests/asan.sh tests/crypto.lun > "$T/ca" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ca"; ok $r "AddressSanitizer: crypto"
+  python3 tests/secrets.py; ok $? "random bytes come from the system, or the program stops"
+}
 t_hot() { python3 tests/hot.py; ok $? "hot reload"; }
 t_fuzz() { python3 tests/fuzz.py "${FUZZ:-200}"; ok $? "verifier fuzzing"; }
 

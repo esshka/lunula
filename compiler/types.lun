@@ -137,11 +137,11 @@
 
 ;; capability bits
 (def C-RAW 64) (def C-IND 128)
-(def C-USER -256)                                          ; the bits of (defcap ...): these a handler can give
+(def C-USER -512)                                          ; the bits of (defcap ...): these a handler can give
 (var g-capnames (new (Vec str)))
 (defn cap-bit [s str] -> i64
   (cond ((= s "fs/Read") 1) ((= s "fs/Write") 2) ((= s "sys/Exec") 4) ((= s "sys/Args") 8)
-        ((= s "net/Connect") 16) ((= s "ffi/Raw") C-RAW) ((= s "pure") 0) (else -1)))
+        ((= s "net/Connect") 16) ((= s "sys/Random") 256) ((= s "ffi/Raw") C-RAW) ((= s "pure") 0) (else -1)))
 (defn cap-names [bits i64] -> str
   (def sb (new StringBuilder))
   (var i 0)
@@ -150,7 +150,7 @@
       (when (> (.len sb) 0) (.push sb ", "))
       (.push sb (cond ((= i 0) "fs/Read") ((= i 1) "fs/Write") ((= i 2) "sys/Exec") ((= i 3) "sys/Args")
                       ((= i 4) "net/Connect") ((= i 6) "ffi/Raw") ((= i 7) "an indirect call")
-                      ((>= i 8) (at g-capnames (- i 8))) (else "?"))))
+                      ((= i 8) "sys/Random") ((>= i 9) (at g-capnames (- i 9))) (else "?"))))
     (inc! i))
   (if (= (.len sb) 0) "pure" (.finish sb)))
 

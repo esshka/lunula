@@ -94,8 +94,8 @@
   (var bits 0)
   (for [i (if (= (nkids e) 2) 1 2) (nkids e)]
     (def part (.s (kid e i)))
-    (when (>= (.len g-capnames) 56) (err e "too_many_effects" "a program can have 56 capabilities of its own") (return))
-    (def bit (<< 1 (+ (.len g-capnames) 8)))
+    (when (>= (.len g-capnames) 55) (err e "too_many_effects" "a program can have 55 capabilities of its own") (return))
+    (def bit (<< 1 (+ (.len g-capnames) 9)))
     (.push g-capnames (if (= i 1) part (str (.s (kid e 1)) "/" part)))
     (set! bits (bit-or bits bit))
     (when (> i 1) (add-def D-CAP (str nm "/" part) m e true tps g-nosx bit 0) (do)))
