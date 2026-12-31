@@ -1,0 +1,57 @@
+;; os — what fs, proc and term share: errors of the C library, and waiting for descriptors. Not on wasm32.
+(extern strerror [i32] -> Ptr)
+(extern __error [] -> Ptr)                                 ; the place of errno on macOS
+(extern __errno_location [] -> Ptr)                        ; and on Linux
+(extern (c-poll "poll") [Ptr i64 i32] -> i32)
+(extern fcntl [i32 i32 &] -> i32)
+(extern isatty [i32] -> i32)
+(extern (no-system "std/os (folders, programs, the terminal)") [&] -> Ptr) ; `&` makes a call an error on wasm32
+
+(def EINTR 4)
+(def EBADF 9)
+(def EINVAL 22)
+
+;; code: the errno of the C library. 2 = missing, 13 = not permitted, 17 = exists. Other numbers can depend on the system
+(defstruct Error [code i64, text str])
+(impl Error (defn show [self] -> str self.text))
+
+(defn- errno-at [] -> Ptr (if-target darwin (__error) (if-target linux (__errno_location) (no-system))))
+(defn- errno [] -> i64 (raw/load32 (errno-at) 0))
+(defn- error [code i64, what str] -> Error (Error code (str what ": " (sys/from-c (strerror code)))))
+;; C ends a text at its first byte 0, so such a path would name another file. "" is never a file: the call fails
+(defn- no-zero [s str] -> bool (= (core/find-byte (core/cstr s) 0 (.len s) 0) (.len s)))
+(defn- path [s str] -> Ptr (core/cstr (if (no-zero s) s "")))
+
+;; struct pollfd: [descriptor, 4 bytes][events we want, 2][events that came, 2]. The system leaves out a descriptor below 0
+(def READ 1)
+(def WRITE 4)
+(def INVALID 32)
+(defn- watch [set Bytes, i i64, fd i64, want i64]
+  (raw/store32 (.data set) (* i 8) fd)
+  (raw/store32 (.data set) (+ (* i 8) 4) want))
+(defn- came [set Bytes, i i64] -> i64 (>> (raw/load32 (.data set) (+ (* i 8) 4)) 16))
+;; macOS cannot poll devices. One such as /dev/null never makes a program wait, but /dev/tty can
+(defn- invalid [set Bytes, i i64, fd i64] -> bool
+  (and (!= (bit-and (came set i) INVALID) 0) (or (< (fcntl fd 1) 0) (= (isatty fd) 1)))) ; F_GETFD
+(defn- wait [set Bytes, n i64, ms i64] -> i64              ; how many are ready, or -1
+  (while true
+    (def r (c-poll (.data set) n (max -1 (min ms 2147483647))))
+    (when (or (>= r 0) (!= (errno) EINTR)) (return r)))
+  -1)
+
+(defstruct Ready [read (Vec i64), write (Vec i64)])
+;; Waits until one of these files or sockets can be read or written, or has ended, and gives the ones that are ready.
+;; ms: the longest time; below 0 there is no limit. After it, both lists are empty.
+(defn poll [read (Vec i64), write (Vec i64), ms i64] -> (Result Ready Error) :performs [fs/Read]
+  (def n (+ (.len read) (.len write)))
+  (def set (Bytes/zeroed (* n 8)))
+  (each [i fd read] (watch set i fd READ))
+  (each [i fd write] (watch set (+ i (.len read)) fd WRITE))
+  (when (< (wait set n ms) 0) (return (Err (error (errno) "cannot wait"))))
+  (def out (Ready (new (Vec i64)) (new (Vec i64))))
+  (for [i 0 n]
+    (def r (< i (.len read)))
+    (def fd (if r (at read i) (at write (- i (.len read)))))
+    (when (or (< fd 0) (invalid set i fd)) (return (Err (error EBADF (str "cannot wait for " fd)))))
+    (when (!= (came set i) 0) (.push (if r out.read out.write) fd)))
+  (Ok out))

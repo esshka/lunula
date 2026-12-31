@@ -118,6 +118,7 @@ python3 -m http.server -d build/web 8000      # then open http://localhost:8000
 | [`macros`](examples/macros.lun) | hygiene, and tables built at compile time |
 | [`structs`](examples/structs.lun) | methods, destructors, inline tests |
 | [`effects`](examples/effects.lun) | a generator, early exit, a false clock, tasks that take turns |
+| [`tree`](examples/tree.lun), [`programs`](examples/programs.lun) | a folder and all that is in it; other programs, their input and output |
 | [`vm`](examples/vm.lun) | a tiny machine: 50 million guaranteed tail calls in constant stack |
 | [`hot`](examples/hot.lun) | hot reload |
 | [`embed_lisp`](examples/embed_lisp.lun) | a compiled program with a dynamic Lisp inside it |

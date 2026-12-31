@@ -1,0 +1,20 @@
+;; Lists a folder and the folders in it. Run with: lunula run examples/tree.lun [folder]
+(defn walk [path str, indent str] -> (Result i64 os/Error) :with [fs/Read] ; gives the size of all files
+  (var total 0)
+  (each [name (try! (fs/list path))]
+    (def full (str path "/" name))
+    (def info (try! (fs/link-info full)))                  ; does not follow links, so a circle of links is no problem
+    (match info.kind
+      (fs/Folder (println indent name "/")
+                 (+= total (try! (walk full (str indent "  ")))))
+      (fs/Link (println indent name " -> " (try! (fs/read-link full))))
+      (_ (println indent name "  " info.size)
+         (+= total info.size))))
+  (Ok total))
+
+(defn main [] -> i64
+  (def root (if (> (sys/argc) 1) (sys/arg 1) "."))
+  (println root)
+  (match (walk root "  ")
+    ((Ok total) (println total " bytes") 0)
+    ((Err e) (eprintln e) 1)))

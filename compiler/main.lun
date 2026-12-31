@@ -440,6 +440,7 @@
   0)
 
 (defn main [] -> i64
+  (set! g-host (sys/host))
   (def argc (sys/argc))
   (def cmd (if (> argc 1) (sys/arg 1) "help"))
   (var a (sys/arg 2))

@@ -1,0 +1,74 @@
+;; term — the terminal: one key at a time, and the size of the window. Not on wasm32.
+(extern tcgetattr [i32 Ptr] -> i32)
+(extern tcsetattr [i32 i32 Ptr] -> i32)
+(extern ioctl [i32 i64 &] -> i32)
+(extern __cxa_atexit [Ptr Ptr Ptr] -> i32)
+(extern select [i32 Ptr Ptr Ptr Ptr] -> i32)
+(extern (c-read "read") [i32 Ptr i64] -> i64)
+
+(defstruct Size [cols i64, rows i64])
+(defn size [] -> (Result Size os/Error) :performs [fs/Read] ; of the window that shows the output, or gives the input
+  (def b (Bytes/zeroed 8))
+  (def ask (if-target darwin 1074295912 21523))            ; TIOCGWINSZ
+  (when (and (< (ioctl 1 ask (.data b)) 0) (< (ioctl 0 ask (.data b)) 0))
+    (return (Err (os/error (os/errno) "cannot find the size of the window"))))
+  (def both (raw/load32 (.data b) 0))
+  (Ok (Size :cols (>> both 16) :rows (bit-and both 65535))))
+
+(var before (new Bytes))                                   ; the mode of the terminal without any Keys
+(var open 0)                                               ; how many Keys there are
+(var hooked false)
+(defn- set-mode [mode Bytes] (tcsetattr 0 1 (.data mode)) (do)) ; 1: first show what was printed
+(defn- at-exit [] (when (> open 0) (set-mode before)))
+(defn- hook []                                             ; `drop` does not run after a panic or sys/exit
+  (def f at-exit)
+  (unless hooked (__cxa_atexit (raw/load Ptr (as Ptr f) 0) (as Ptr f) (raw/null))) ; a function value starts with its code
+  (set! hooked true))
+
+;; As long as this value lives, keys come at once and the terminal does not show them. Ctrl-C still stops the program
+(defstruct Keys [])
+(defn keys [] -> (Result Keys os/Error) :performs [fs/Read]
+  (def old (Bytes/zeroed 72))
+  (when (< (tcgetattr 0 (.data old)) 0) (return (Err (os/error (os/errno) "cannot read single keys"))))
+  (def new (.slice old 0 72))
+  (def p (.data new))
+  (def flags (if-target darwin 24 12))                     ; c_lflag, c_cc[VMIN] and c_cc[VTIME] of struct termios
+  (raw/store32 p flags (bit-and (raw/load32 p flags) (bit-not (if-target darwin 264 10)))) ; ICANON and ECHO
+  (raw/store8 p (if-target darwin 48 23) 1)
+  (raw/store8 p (if-target darwin 49 22) 0)
+  (core/flush-out)
+  (when (< (tcsetattr 0 1 p) 0) (return (Err (os/error (os/errno) "cannot read single keys"))))
+  (when (= open 0) (set! before old) (hook))
+  (inc! open)
+  (Ok (Keys)))
+
+;; The byte, which also goes to `to`; -1: nothing came in time; -2: an error. ms: below 0 there is no limit
+(defn- next-byte [to Bytes, ms i64] -> i64
+  (when (>= ms 0)
+    (def set (Bytes/zeroed 128))                           ; fd_set with descriptor 0. macOS cannot poll /dev/tty
+    (set! (at set 0) 1)
+    (def time (Bytes/zeroed 16))                           ; struct timeval
+    (raw/store (.data time) 8 (* ms 1000))
+    (when (<= (select 1 (.data set) (raw/null) (raw/null) (.data time)) 0) (return -1)))
+  (def b (Bytes/zeroed 1))
+  (def k (c-read 0 (.data b) 1))
+  (when (<= k 0) (return (- k 1)))
+  (.append to b)
+  (at b 0))
+(impl Keys
+  ;; Waits for a key and gives its bytes: a character, "\n", or a sequence such as "\e[A" for the arrow up. "" at the end of input
+  (defn read [self] -> (Result str os/Error) :performs [fs/Read]
+    (core/flush-out)
+    (def out (new Bytes 8))
+    (def c (next-byte out -1))
+    (when (= c -2) (return (Err (os/error (os/errno) "cannot read a key"))))
+    (if (= c 27)
+        (do                                                ; the key Esc is this byte alone, so look if more comes at once
+          (def d (next-byte out 25))
+          (cond ((= d \[) (while true (def e (next-byte out 25)) (when (or (< e 0) (>= e 64)) (break))))
+                ((= d \O) (next-byte out 25) (do))))
+        (for [i 0 (cond ((< c 192) 0) ((< c 224) 1) ((< c 240) 2) (else 3))] (next-byte out 25))) ; the rest of UTF-8
+    (Ok (.to-str out)))
+  (defn drop [self] :performs [fs/Read]
+    (dec! open)
+    (when (= open 0) (set-mode before))))

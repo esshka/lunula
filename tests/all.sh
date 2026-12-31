@@ -2,14 +2,14 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net crypto hot fuzz"
+ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net os crypto hot fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 ok() { if [ "$1" = 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; fail=1; fi; }
 
 t_examples() {
-  for e in hello inventory contracts structs effects vm macros embed_lisp strict; do
+  for e in hello inventory contracts structs effects vm macros embed_lisp strict tree programs; do
     $L run examples/$e.lun > "$T/$e.out" 2>&1; ok $? "example $e"
   done
   $L test examples/structs.lun > /dev/null; ok $? "lunula test"
@@ -78,6 +78,7 @@ t_crypto() {
   tests/asan.sh tests/crypto.lun > "$T/ca" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ca"; ok $r "AddressSanitizer: crypto"
   python3 tests/secrets.py; ok $? "random bytes come from the system, or the program stops"
 }
+t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"; }
 t_hot() { python3 tests/hot.py; ok $? "hot reload"; }
 t_fuzz() { python3 tests/fuzz.py "${FUZZ:-200}"; ok $? "verifier fuzzing"; }
 

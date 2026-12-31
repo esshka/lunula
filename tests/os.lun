@@ -1,0 +1,154 @@
+;; os.lun — folders, programs and waiting. tests/os.py runs it in an empty folder, with both backends.
+(defn (must T) [r (Result T os/Error)] -> T (match r ((Ok v) v) ((Err e) (panic e.text))))
+(defn (code T) [r (Result T os/Error)] -> i64 (match r ((Ok _) 0) ((Err e) e.code)))
+(defn (text T) [r (Result T os/Error)] -> str (match r ((Ok _) "no error") ((Err e) (str e))))
+(defn zero [] -> str (def b (Bytes/from-str "a?b")) (set! (at b 1) 0) (.to-str b))
+(defn open-files [] -> i64 (.len (must (fs/list "/dev/fd"))))
+(defn many [n i64] -> str (def b (new StringBuilder n)) (for [i 0 n] (.push-byte b (+ 97 (% i 26)))) (.finish b))
+
+(deftest "files, folders and links"
+  (must (fs/make-folder "d"))
+  (assert= (text (fs/make-folder "d")) "cannot make the folder d: File exists")
+  (assert= (.len (must (fs/list "d"))) 0)
+  (each [n ["b" "a b;$(x)'\"" "é" ".h"]] (assert (fs/write-text (str "d/" n) "12345")))
+  (assert= (str/join (must (fs/list "d")) "|") ".h|a b;$(x)'\"|b|é")
+  (assert= (code (fs/remove "d")) (if-target darwin 66 39)) ; ENOTEMPTY
+  (must (fs/rename "d/b" "d/c"))
+  (assert (and (fs/exists "d/c") (not (fs/exists "d/b"))))
+  (must (fs/link "c" "d/l"))
+  (assert= (must (fs/read-link "d/l")) "c")
+  (assert= (code (fs/read-link "d/c")) os/EINVAL)
+  (def long (many (if-target darwin 1023 4000)))           ; the longest one that macOS can have
+  (must (fs/link long "d/long"))
+  (assert= (must (fs/read-link "d/long")) long)
+  (must (fs/remove "d/long"))
+  (assert (= (.kind (must (fs/link-info "d/l"))) fs/Link))
+  (def i (must (fs/info "d/l")))
+  (assert (= i.kind fs/File))
+  (assert= i.size 5)
+  (assert= (sys/exec "touch -t 200109090146.40 d/c && TZ=UTC touch -t 200109090146.40 d/c") 0)
+  (assert= (.modified (must (fs/info "d/c"))) 1000000000000000000)
+  (assert= (sys/exec "touch -t 230001010000 d/c") 0)
+  (assert (> (.modified (must (fs/info "d/c"))) 1000000000000000000)) ; the largest number, and not a negative one
+  (assert (= (.kind (must (fs/info "d"))) fs/Folder))
+  (assert (= (.kind (must (fs/info "/dev/null"))) fs/Other))
+  (def was (must (fs/cwd)))
+  (must (fs/set-cwd "d"))
+  (assert= (must (fs/cwd)) (str was "/d"))
+  (each [n (must (fs/list "."))] (must (fs/remove n)))
+  (must (fs/set-cwd ".."))
+  (must (fs/remove "d")))
+
+(deftest "errors of files"
+  (assert= (text (fs/list "gone")) "cannot list gone: No such file or directory")
+  (each [c [(code (fs/list "gone")) (code (fs/info "gone")) (code (fs/link-info "gone")) (code (fs/remove "gone")) (code (fs/rename "gone" "x"))
+            (code (fs/make-folder "gone/x")) (code (fs/link "x" "gone/x")) (code (fs/read-link "gone")) (code (fs/set-cwd "gone"))]]
+    (assert= c 2))
+  (assert (fs/write-text "a" "x"))
+  (assert= (code (fs/list "a")) 20)                        ; ENOTDIR
+  (each [c [(code (fs/remove (zero))) (code (fs/info (zero))) (code (fs/make-folder (zero))) (code (fs/remove ""))]] (assert= c 2)) ; not the file a
+  (assert (fs/exists "a"))
+  (must (fs/link "nothing" "l"))
+  (assert= (code (fs/info "l")) 2)
+  (assert (= (.kind (must (fs/link-info "l"))) fs/Link))
+  (must (fs/remove "l")) (must (fs/remove "a")))
+
+(deftest "a program gets its arguments as they are"
+  (def names ["a b" "" "\"q\" 'q'" "; touch bad" "$(touch bad)" "`touch bad`" "*" "-x\\" "$HOME" "a\nb" "é"])
+  (def args ["printf" "<%s>"])
+  (each [n names] (.push args n))
+  (def o (must (proc/run args "")))
+  (assert= o.status 0)
+  (assert= o.out (str "<" (str/join names "><") ">"))
+  (assert (not (fs/exists "bad")))
+  (def odd "a program; touch bad")                         ; also in the name of the program
+  (assert (fs/write-text odd "#!/bin/sh\necho \"$#:$1\"\n"))
+  (assert= (sys/exec (str "chmod +x '" odd "'")) 0)
+  (assert= (.out (must (proc/run [(str "./" odd) "x y"] ""))) "1:x y\n")
+  (must (fs/remove odd))
+  (assert (not (fs/exists "bad"))))
+
+(deftest "a program that cannot start"
+  (assert= (text (proc/run ["no-such-program"] "")) "cannot start no-such-program: No such file or directory")
+  (assert= (code (proc/exec ["/"])) 13)
+  (assert= (code (proc/start (new (Vec str)))) os/EINVAL)
+  (assert= (code (proc/start ["echo" (zero)])) os/EINVAL))
+
+(deftest "status, output and errors"
+  (def o (must (proc/run ["sh" "-c" "cat; echo no >&2; exit 7"] "input")))
+  (assert (and (= o.status 7) (= o.out "input") (= o.err "no\n")))
+  (assert= (.status (must (proc/run ["sh" "-c" "kill -9 $$"] ""))) 137)
+  (assert= (must (proc/exec ["sh" "-c" "exit 3"])) 3))
+
+(deftest "more than a pipe holds, in both directions"
+  (def big (many 3000000))
+  (assert (= (.out (must (proc/run ["cat"] big))) big))
+  (def o (must (proc/run ["sh" "-c" "tee /dev/stderr"] big)))
+  (assert (and (= o.out big) (= o.err big)))
+  (def p (must (proc/start ["cat"])))                      ; the same with one step after the other
+  (assert= (must (.write p big)) 3000000)
+  (assert= (must (.write p big)) 3000000)
+  (.end-input p)
+  (def b (new StringBuilder))
+  (while true (def s (must (.read p))) (when (= s "") (break)) (.push b s))
+  (assert (= (.finish b) (str big big)))
+  (assert= (must (.wait p)) 0)
+  (def q (must (proc/start ["sh" "-c" "cat >&2"])))        ; wait takes the output too
+  (must (.write q big))
+  (assert= (must (.wait q)) 0)
+  (assert (and (= (.errors q) big) (= (must (.read q)) ""))))
+
+(deftest "a program that does not read its input"
+  (def o (must (proc/run ["sh" "-c" "exec <&-; echo done"] (many 3000000))))
+  (assert (and (= o.status 0) (= o.out "done\n")))
+  (def p (must (proc/start ["true"])))
+  (must (.wait p))
+  (assert= (code (.write p "x")) os/EBADF)
+  (def q (must (proc/start ["sh" "-c" "exec <&-; echo x; exec sleep 9"])))
+  (assert= (must (.read q)) "x\n")
+  (assert= (code (.write q "x")) proc/EPIPE)
+  (must (.kill q)) (assert= (must (.wait q)) 137))
+
+(defn lose [] -> i64 (def p (must (proc/start ["sleep" "60"]))) p.pid)
+(deftest "stop, and programs that nobody waits for"
+  (def t0 (time/now-ns))
+  (def p (must (proc/start ["sleep" "60"])))
+  (must (.stop p))
+  (assert= (must (.wait p)) 143)
+  (assert= (must (.wait p)) 143)
+  (must (.stop p))                                         ; no effect, and no error
+  (def lost (lose))
+  (assert (!= (sys/exec (str "kill -0 " lost " 2> /dev/null")) 0) "it still runs, or is a zombie")
+  (def o (must (proc/run ["sh" "-c" "sleep 60 & echo $!"] ""))) ; does not wait for what the program leaves behind
+  (must (proc/exec ["kill" (str/trim o.out)]))
+  (assert (< (time/ms-since t0) 20000.0)))
+
+(deftest "no descriptor stays open, and a program gets only its own"
+  (def before (open-files))
+  (def p (must (proc/start ["cat"])))
+  (def look "for i in 3 4 5 6 7 8 9; do (: <&$i || : >&$i) 2> /dev/null && echo $i; done; echo end")
+  (def q (must (proc/start ["sh" "-c" look])))
+  (assert= (must (.read q)) "end\n")
+  (must (.wait p))
+  (ignore (proc/run ["no-such-program"] ""))
+  (each [i _ (.slice (Bytes/zeroed 20) 0 20)] (must (proc/run ["true"] "")) (ignore (proc/start ["cat"])) (ignore (fs/list "/")) (ignore (fs/list "gone")))
+  (must (.wait q))
+  (assert= (open-files) before))
+
+(deftest "wait for the first of two programs"
+  (def a (must (proc/start ["sh" "-c" "read x; echo a"])))
+  (def b (must (proc/start ["sh" "-c" "echo b; read x"])))
+  (must (os/poll [b.out] (new (Vec i64)) 10000))
+  (def r (must (os/poll [a.out b.out] [a.in] 10000)))
+  (assert (and (= (.len r.read) 1) (= (at r.read 0) b.out) (= (.len r.write) 1) (= (at r.write 0) a.in)))
+  (assert= (must (.read b)) "b\n")
+  (def none (must (os/poll [a.out b.out] (new (Vec i64)) 30)))
+  (assert= (+ (.len none.read) (.len none.write)) 0)
+  (must (.write a "\n"))
+  (assert= (at (.read (must (os/poll [a.out] (new (Vec i64)) 10000))) 0) a.out)
+  (def c (must (proc/start ["sh" "-c" "sleep 0.2; echo c"])))
+  (assert= (.len (.read (must (os/poll [c.out] (new (Vec i64)) -4294967296)))) 1) ; no limit
+  (assert= (must (.wait a)) 0)
+  (assert= (code (os/poll [999] (new (Vec i64)) 0)) os/EBADF)
+  (assert= (code (os/poll [-1] (new (Vec i64)) 0)) os/EBADF)
+  (assert= (at (.read (must (os/poll [0] (new (Vec i64)) 0))) 0) 0)) ; tests/os.py gives /dev/null as the input

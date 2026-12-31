@@ -11,6 +11,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `std/url` reads and joins URLs (RFC 3986), encodes and decodes percent sequences, and reads and builds queries.
 - `std/crypto` has `sha256-bytes`, `hmac-sha256`, `pbkdf2-sha256`, `random-bytes` from the operating system, and `equal?`, which compares secrets in constant time. `sha1-bytes` and `md5-bytes` are only for old protocols: they are not safe.
 - The capability `sys/Random`. A function `:with [pure]` cannot call `crypto/random-bytes`.
+- `std/fs` lists, makes, removes and renames files and folders, tells their size and time, and knows links and the current folder.
+- `std/proc` starts a program from a list of arguments with no shell, writes its input, reads its output, waits for it and stops it.
+- `std/term` reads one key at a time and tells the size of the window. `os/poll` waits for more than one file or socket.
+- These functions give a `Result` with an `os/Error`, which has the reason. They work on macOS and Linux, and are a compile error on wasm32.
+- `if-target` also knows `darwin` and `linux`.
 
 ### Changed
 

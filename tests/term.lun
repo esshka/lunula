@@ -1,0 +1,17 @@
+;; term.lun — tests/os.py runs it in a terminal of its own. The argument tells how it ends.
+(defn show [t term/Keys] -> (Result i64 os/Error) :with [fs/Read]
+  (while true
+    (def k (try! (.read t)))
+    (println "<" (enc/hex (Bytes/from-str k)) ">")
+    (when (or (= k "q") (= k "")) (return (Ok 1)))))
+(defn ask [end str] -> (Result i64 os/Error)
+  (def both [(try! (term/keys)) (try! (term/keys))])       ; the first one goes away before the second one
+  (println "ready")
+  (try! (show (at both 1)))
+  (when (= end "panic") (panic "stop"))
+  (when (= end "exit") (sys/exit 5))
+  (when (= end "early") (try! (fs/list "/no/such/folder")))
+  (Ok 0))
+(defn main []
+  (match (term/size) ((Ok s) (println "size " s.cols "x" s.rows)) ((Err e) (println e)))
+  (match (ask (sys/arg 1)) ((Ok _) (println "end")) ((Err e) (println "error: " e))))

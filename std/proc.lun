@@ -1,0 +1,168 @@
+;; proc — programs, started from a list of arguments. No shell reads them, so a name with spaces or `;` is safe. Not on wasm32.
+;;
+;; `write`, `read` and `wait` all take what the program prints while they wait, so a full pipe never stops both sides.
+(extern fork [] -> i32)
+(extern execvp [Ptr Ptr] -> i32)
+(extern _exit [i32])
+(extern pipe [Ptr] -> i32)
+(extern dup2 [i32 i32] -> i32)
+(extern fcntl [i32 i32 &] -> i32)
+(extern waitpid [i32 Ptr i32] -> i32)
+(extern (c-kill "kill") [i32 i32] -> i32)
+(extern (c-signal "signal") [i32 i64] -> i64)
+(extern (c-read "read") [i32 Ptr i64] -> i64)
+(extern (c-write "write") [i32 Ptr i64] -> i64)
+(extern (c-close "close") [i32] -> i32)
+
+(def EPIPE 32)
+(def SIGPIPE 13)
+(def PIECE 65536)
+
+;; in, out, err: our ends of the pipes, or -1. status: -1 while it runs.
+;; got, got-err: output that nobody asked for yet. Look at `got` before you wait for `out` with os/poll
+(defstruct Proc [pid i64, in i64, out i64, err i64, got Bytes, got-err Bytes, status i64])
+(defstruct Output [status i64, out str, err str])
+
+(defn- close-all [fds (Vec i64)] (each [fd fds] (c-close fd)))
+;; Pushes a read end and a write end. They are above 2, so `dup2` cannot hit them if this program has no input or output,
+;; and no other program that we start gets them: it would keep the pipe open.
+(defn- add-pipe [fds (Vec i64)] -> i64                     ; 0, or errno
+  (def p (Bytes/zeroed 8))
+  (when (< (pipe (.data p)) 0) (return (os/errno)))
+  (var code 0)
+  (for [i 0 2]
+    (def low (raw/load32 (.data p) (* i 4)))
+    (def fd (fcntl low (if-target darwin 67 1030) (as i32 3))) ; F_DUPFD_CLOEXEC
+    (if (< fd 0) (set! code (os/errno)) (.push fds fd))
+    (c-close low))
+  code)
+(defn- read-some [fd i64, to Bytes] -> i64                 ; how many bytes came; 0 at the end, -1 after an error
+  (.reserve to PIECE)
+  (while true
+    (def n (c-read fd (raw/add (.data to) (.len to)) PIECE))
+    (when (> n 0) (set! (.len to) (+ (.len to) n)))
+    (when (or (>= n 0) (!= (os/errno) os/EINTR)) (return n)))
+  -1)
+(defn- reap [pid i64, flags i64] -> i64                    ; the exit status, or 128 + signal; -1: still running; -2: an error
+  (def b (Bytes/zeroed 8))
+  (while true
+    (def r (waitpid pid (.data b) flags))
+    (when (= r 0) (return -1))
+    (when (> r 0)
+      (def s (raw/load32 (.data b) 0))
+      (return (if (= (bit-and s 127) 0) (bit-and (>> s 8) 255) (+ 128 (bit-and s 127)))))
+    (when (!= (os/errno) os/EINTR) (return -2)))
+  -2)
+
+(defn- become-program [argv Ptr, fds (Vec i64)]            ; in the new process. Comes back only through `fds`
+  (when (> (.len fds) 2) (dup2 (at fds 2) 0) (dup2 (at fds 5) 1) (dup2 (at fds 7) 2))
+  (execvp (raw/load Ptr argv 0) argv)
+  (def b (Bytes/zeroed 8))
+  (raw/store32 (.data b) 0 (os/errno))
+  (c-write (at fds 1) (.data b) 4)
+  (_exit 127))
+
+(defn- spawn [args (Vec str), piped bool] -> (Result Proc os/Error)
+  (when (= (.len args) 0) (return (Err (os/error os/EINVAL "cannot start a program without a name"))))
+  (def what (str "cannot start " (at args 0)))
+  (def argv (Bytes/zeroed (* 8 (+ (.len args) 1))))
+  (each [i a args]
+    (unless (os/no-zero a) (return (Err (os/error os/EINVAL (str what ", an argument has a byte 0")))))
+    (raw/store (.data argv) (* i 8) (as i64 (core/cstr a)))) ; a stored Ptr would keep `args` for ever
+  (def fds (new (Vec i64)))                                ; read and write end: of the error of execvp, of input, output, errors
+  (var code 0)
+  (for [i 0 (if piped 4 1)] (when (= code 0) (set! code (add-pipe fds))))
+  (when (!= code 0) (close-all fds) (return (Err (os/error code what))))
+  (core/flush-out)
+  (def pid (fork))
+  (when (< pid 0) (set! code (os/errno)) (close-all fds) (return (Err (os/error code what))))
+  (when (= pid 0) (become-program (.data argv) fds))
+  (c-close (at fds 1))                                     ; so the pipe ends when execvp closes the other copy
+  (def b (new Bytes 0))
+  (def n (read-some (at fds 0) b))
+  (c-close (at fds 0))
+  (when piped (c-close (at fds 2)) (c-close (at fds 5)) (c-close (at fds 7)))
+  (when (!= n 0)
+    (when piped (c-close (at fds 3)) (c-close (at fds 4)) (c-close (at fds 6)))
+    (reap pid 0)
+    (return (Err (os/error (if (>= n 4) (raw/load32 (.data b) 0) 5) what))))
+  (when piped (fcntl (at fds 3) 4 (as i32 (if-target darwin 4 2048)))) ; F_SETFL O_NONBLOCK
+  (Ok (Proc :pid pid :in (if piped (at fds 3) -1) :out (if piped (at fds 4) -1) :err (if piped (at fds 6) -1)
+            :got (new Bytes) :got-err (new Bytes) :status -1)))
+
+;; args: the program, which is searched in PATH, then its arguments
+(defn start [args (Vec str)] -> (Result Proc os/Error) :performs [sys/Exec] (spawn args true))
+(defn run [args (Vec str), input str] -> (Result Output os/Error) :performs [sys/Exec]
+  (def p (try! (start args)))
+  (match (.write p input)
+    ((Ok _) (do))
+    ((Err e) (when (!= e.code EPIPE) (return (Err e)))))   ; a program does not have to read all of its input
+  (def status (try! (.wait p)))
+  (Ok (Output status (.to-str p.got) (.to-str p.got-err))))
+;; It uses the input and output of this program, as sys/exec does. Gives the exit status, or 128 + signal
+(defn exec [args (Vec str)] -> (Result i64 os/Error) :performs [sys/Exec]
+  (def p (try! (spawn args false)))
+  (.wait p))
+
+(impl Proc
+  ;; Waits until something can happen, and takes what the program printed. more: also wait until it can get input
+  (defn- step [self, more bool, ms i64] -> i64             ; how many pipes were ready, or -1
+    (def set (Bytes/zeroed 24))
+    (os/watch set 0 self.out os/READ)
+    (os/watch set 1 self.err os/READ)
+    (os/watch set 2 (if more self.in -1) os/WRITE)
+    (def n (os/wait set 3 ms))
+    (when (< n 0) (return -1))
+    (when (!= (os/came set 0) 0)
+      (def k (read-some self.out self.got))
+      (when (< k 0) (return -1))
+      (when (= k 0) (c-close self.out) (set! self.out -1)))
+    (when (!= (os/came set 1) 0)
+      (def k (read-some self.err self.got-err))
+      (when (< k 0) (return -1))
+      (when (= k 0) (c-close self.err) (set! self.err -1)))
+    n)
+  (defn write [self, s str] -> (Result i64 os/Error) :performs [sys/Exec] ; all of s
+    (when (< self.in 0) (return (Err (os/error os/EBADF "cannot write to the program"))))
+    (def old (c-signal SIGPIPE 1))                         ; ignore it: a program that has ended gives an error and does not stop us
+    (var off 0) (var code 0)
+    (while (and (= code 0) (< off (.len s)))
+      (def k (c-write self.in (raw/add (core/cstr s) off) (- (.len s) off)))
+      (def e (if (< k 0) (os/errno) 0))
+      (cond ((>= k 0) (+= off k))
+            ((= e (if-target darwin 35 11)) (when (< (.step self true -1) 0) (set! code (os/errno)))) ; EAGAIN: the pipe is full
+            ((!= e os/EINTR) (set! code e))))
+    (c-signal SIGPIPE old)
+    (if (= code 0) (Ok off) (Err (os/error code "cannot write to the program"))))
+  (defn end-input [self] :performs [sys/Exec]              ; the program sees the end of its input
+    (when (>= self.in 0) (c-close self.in) (set! self.in -1)))
+  (defn read [self] -> (Result str os/Error) :performs [sys/Exec] ; the next piece of output; "" at its end
+    (while (and (= (.len self.got) 0) (>= self.out 0))
+      (when (< (.step self false -1) 0) (return (Err (os/error (os/errno) "cannot read from the program")))))
+    (def s (.to-str self.got))
+    (.clear self.got)
+    (Ok s))
+  (defn errors [self] -> str :performs [sys/Exec]          ; what came from its stderr since the last call; does not wait
+    (def s (.to-str self.got-err))
+    (.clear self.got-err)
+    s)
+  ;; Ends its input, then waits until it stops. `read` and `errors` still give what it printed
+  (defn wait [self] -> (Result i64 os/Error) :performs [sys/Exec]
+    (def what "cannot wait for the program")
+    (.end-input self)
+    (while (= self.status -1)
+      (def open (or (>= self.out 0) (>= self.err 0)))
+      (def s (reap self.pid (if open 1 0)))                ; WNOHANG
+      (when (= s -2) (return (Err (os/error (os/errno) what))))
+      (set! self.status s)
+      ;; not only until the pipes end: a program that it left behind can keep them open
+      (when (< (.step self false (if (= s -1) 20 0)) 0) (return (Err (os/error (os/errno) what)))))
+    (for [i 0 16] (when (<= (.step self false 0) 0) (break))) ; what is left in the pipes, but not the output of others for ever
+    (Ok self.status))
+  (defn- signal [self, n i64] -> (Result bool os/Error)
+    (if (and (= self.status -1) (< (c-kill self.pid n) 0)) (Err (os/error (os/errno) "cannot stop the program")) (Ok true)))
+  (defn stop [self] -> (Result bool os/Error) :performs [sys/Exec] (.signal self 15)) ; asks it to stop: SIGTERM. Then `wait`
+  (defn kill [self] -> (Result bool os/Error) :performs [sys/Exec] (.signal self 9))
+  (defn drop [self] :performs [sys/Exec]                   ; a program that still runs is stopped, so nothing is left behind
+    (each [fd [self.in self.out self.err]] (when (>= fd 0) (c-close fd) (do)))
+    (when (= self.status -1) (c-kill self.pid 9) (reap self.pid 0) (do))))

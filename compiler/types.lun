@@ -132,6 +132,7 @@
 (defstruct Test [name str, fun i64])
 (var g-tests (new (Vec Test)))
 (var g-target "native")
+(var g-host "")                     ; the system of a native build, such as linux-x86_64
 (var g-hot false)                   ; build a library whose functions can be replaced while it runs
 (var g-strict false)                ; --strict: every check must be proved
 

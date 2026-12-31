@@ -1,0 +1,20 @@
+;; Starts other programs and reads their output. Run with: lunula run examples/programs.lun
+(defn sorted [lines str] -> (Result str os/Error) :with [sys/Exec]
+  (def o (try! (proc/run ["sort" "-r"] lines)))            ; no shell: each text is one argument, also with spaces or `;`
+  (Ok o.out))
+
+(defn follow [] -> (Result i64 os/Error) :with [sys/Exec]  ; the output piece by piece, while the program runs
+  (def p (try! (proc/start ["sh" "-c" "echo one; echo two; echo oops >&2; exit 3"])))
+  (while true
+    (def piece (try! (.read p)))
+    (when (= piece "") (break))
+    (print piece))
+  (def status (try! (.wait p)))
+  (print "its errors: " (.errors p))
+  (Ok status))
+
+(defn main [] -> i64
+  (match (sorted "pear\napple\nplum\n") ((Ok s) (print s)) ((Err e) (eprintln e) (return 1)))
+  (match (follow) ((Ok status) (println "status " status)) ((Err e) (eprintln e) (return 1)))
+  (match (proc/run ["no-such-program"] "") ((Ok _) (do)) ((Err e) (println e)))
+  0)

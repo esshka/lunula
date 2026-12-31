@@ -50,6 +50,8 @@
 (def X-SIZE 35)
 
 (defn sp [name str, id i64] (.put g-special name id))
+(defn on-target [s str] -> bool                            ; darwin and linux are native targets
+  (or (= s g-target) (and (= g-target "native") (or (= s "darwin") (= s "linux")) (str/starts-with g-host s))))
 (defn check-init []
   (sp "do" X-DO) (sp "let" X-LET) (sp "if" X-IF) (sp "while" X-WHILE) (sp "for" X-FOR) (sp "loop" X-LOOP)
   (sp "break" X-BREAK) (sp "continue" X-CONT) (sp "return" X-RET) (sp "become" X-BECOME) (sp "set!" X-SET)
@@ -205,7 +207,7 @@
     ((= id X-QUOTE) (fail e "syntax" "quoted code exists only at compile time, inside macros"))
     ((= id X-TARGET)
      (unless (need-args e 3 3) (return bad))
-     (check-raw (kid e (if (= (.s (kid e 1)) g-target) 2 3)) want))
+     (check-raw (kid e (if (on-target (.s (kid e 1))) 2 3)) want))
     ((= id X-ARITH) (check-arith e want))
     ((= id X-BIT)
      (unless (need-args e 2 64) (return bad))

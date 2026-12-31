@@ -283,7 +283,7 @@ range partition take-n drop symbol gensym str name = < + - * / % not error read-
 (use ops [twice])            ; twice, unprefixed; macros too
 ```
 
-Standard modules load on first use, no `use` needed: `str fs sys time math json sort hash crypto enc
+Standard modules load on first use, no `use` needed: `str fs os proc term sys time math json sort hash crypto enc
 net ui lisp hot effect url`. Each file in `std/` is short and is its own reference.
 
 ### URLs
@@ -334,6 +334,49 @@ All texts, keys and results are `Bytes`. `enc/hex` and `enc/base64-encode` turn 
 - **SHA-1 and MD5 are not safe.** Anybody can make two texts with the same result. They are here only for old protocols and
   file formats that need them, for example the handshake of WebSocket. Never use them for a signature, a password or a check against an attacker.
 
+## Files, programs and the terminal
+
+These functions give a `Result` with an `os/Error`: `e.code` is the number of the C library, and `(str e)` a text such as
+`cannot list x: No such file or directory`. A function without a value gives `(Ok true)`. They work on macOS and Linux. On wasm32, a
+program that uses one does not compile.
+
+| Function | Result | Needs |
+|---|---|---|
+| `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
+| `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
+| `(fs/cwd)`, `(fs/read-link path)` | the current folder; the target of a link | `fs/Read` |
+| `(fs/make-folder path)`, `(fs/remove path)`, `(fs/rename from to)` | `remove` takes a file, a link or an empty folder; `rename` replaces a file `to` | `fs/Write` |
+| `(fs/link target path)`, `(fs/set-cwd path)` | makes a symbolic link; changes the current folder | `fs/Write` |
+| `(proc/run args input)` | runs a program to its end: `status`, `out`, `err` | `sys/Exec` |
+| `(proc/exec args)` | the same with the input and output of this program; gives the status | `sys/Exec` |
+| `(proc/start args)` | a `Proc` that runs at the same time, see below | `sys/Exec` |
+| `(term/keys)`, `(term/size)` | one key at a time, see below; `cols` and `rows` of the window | `fs/Read` |
+| `(os/poll read write ms)` | waits until one of these files or sockets can be read or written: the lists `read` and `write` of the ready ones. Both are empty after `ms` milliseconds; below 0 there is no limit | `fs/Read` |
+
+```lisp
+(match (proc/run ["grep" "-c" word file] "")          ; a list of arguments and no shell: any file name is safe
+  ((Ok o) (println o.out))
+  ((Err e) (println e)))                              ; it did not start
+
+(def p (try! (proc/start ["sort"])))
+(try! (.write p "b\na\n"))
+(.end-input p)                                        ; sort sees the end of its input
+(println (try! (.read p)))                            ; the next piece of output; "" at the end
+(println (try! (.wait p)))                            ; the exit status, or 128 + signal
+```
+
+- The program is searched in `PATH`. `(.stop p)` asks it to stop, `(.kill p)` stops it, and `(.errors p)` gives what it wrote to stderr.
+- `write` and `wait` keep the output that comes in the meantime for `read`, so a full pipe never blocks both programs. If you use
+  `os/poll` with `p.out`, first look at `p.got`: it holds this output.
+- When a `Proc` goes away, its pipes are closed. A program that still runs then is killed.
+
+```lisp
+(def t (try! (term/keys)))                            ; from now on, keys come without Enter and are not shown
+(def k (try! (.read t)))                              ; "a", "\n", "é", or "\x1b[A" for the arrow up; "" at the end of input
+```
+
+When `t` goes away, also after an early `return`, and when the program ends or panics, the terminal gets its old mode back.
+
 ## Hot reload
 
 `lunula watch app.lun` compiles the program, runs it, and swaps new code into the running process each
@@ -373,5 +416,8 @@ are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `
 `extern` that it calls. A failure prints its message and then traps. Floats print with up to 9 decimals.
 `web/host.js` is a ready browser host, and `web/app.html` is a page for it.
 
-`fs`, `sys` and `net` call C functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in
+`(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin` and `linux` name
+the system of a native build.
+
+The functions of `fs`, `sys` and `net` that are not in the table above call C functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in
 memory. The [tutorial](TUTORIAL.md) uses it to run programs, and the compiler itself, in a browser.
