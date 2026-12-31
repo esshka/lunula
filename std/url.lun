@@ -1,0 +1,205 @@
+;; url — read, build and join URLs (RFC 3986, strict). The parts of a Url stay percent-encoded, so an encoded
+;; delimiter never becomes a real one: split a path or a query first, then decode its parts.
+
+;; `scheme` is "" in a relative URL. None is not (Some ""): "a?" has a query, and "a" has none.
+(defstruct Url [scheme str, authority (Option str), path str, query (Option str), fragment (Option str)])
+(defstruct Param [name str, value str])
+(impl Param (defn new [name str, value str] -> Param (Param name value)))
+
+(defn- digit? [c i64] -> bool (and (>= c \0) (<= c \9)))
+(defn- letter? [c i64] -> bool (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+(defn- has? [set str, c i64] -> bool (>= (str/last-index set c) 0))
+(defn- unreserved? [c i64] -> bool (or (letter? c) (digit? c) (has? "-._~" c)))
+(defn- hex-digit [c i64] -> i64                            ; its value, or -1
+  (cond ((digit? c) (- c \0)) ((and (>= c \a) (<= c \f)) (- c 87)) ((and (>= c \A) (<= c \F)) (- c 55)) (else -1)))
+(defn- escape-at [s str, i i64] -> i64                     ; the byte that the % at i stands for, or -1
+  (def hi (hex-digit (str/byte-at s (+ i 1)))) (def lo (hex-digit (str/byte-at s (+ i 2))))
+  (if (or (< hi 0) (< lo 0)) -1 (+ (* hi 16) lo)))
+(defn- find-any [s str, from i64, set str] -> i64          ; the first place of a byte of `set`, or the length
+  (var i from)
+  (while (and (< i (.len s)) (not (has? set (str/byte-at s i)))) (inc! i))
+  i)
+(defn- rest-of [s str, from i64] -> str (str/slice s from (.len s)))
+
+;; ----------------------------------------------------------------------------
+;; Percent encoding. A str can have any bytes, so these work without UTF-8 too.
+;; ----------------------------------------------------------------------------
+
+(defn encode [s str] -> str                                ; all but letters, digits and - . _ ~
+  (def sb (new StringBuilder (.len s)))
+  (for [i 0 (.len s)]
+    (def c (at s i))
+    (if (unreserved? c)
+        (.push-byte sb c)
+        (do (.push-byte sb \%)
+            (.push-byte sb (at "0123456789ABCDEF" (>> c 4)))
+            (.push-byte sb (at "0123456789ABCDEF" (bit-and c 15))))))
+  (.finish sb))
+(defn- unescape [s str, space i64] -> (Option str)         ; `space` is the byte that means a space
+  (def sb (new StringBuilder (.len s)))
+  (var i 0)
+  (while (< i (.len s))
+    (def c (str/byte-at s i))
+    (if (= c \%)
+        (do (def b (escape-at s i))
+            (when (< b 0) (return None))
+            (.push-byte sb b)
+            (+= i 3))
+        (do (.push-byte sb (if (= c space) 32 c)) (inc! i))))
+  (Some (.finish sb)))
+(defn decode [s str] -> (Option str) (unescape s 32))      ; None if a % has no two hex digits after it
+
+(defn parse-query [q str] -> (Option (Vec Param))          ; in order; + is a space, as in HTML forms
+  (def out (new (Vec Param)))
+  (each [part (str/split q \&)]
+    (when (> (.len part) 0)
+      (def e (find-any part 0 "="))
+      (.push out (Param (some! (unescape (str/slice part 0 e) \+)) (some! (unescape (rest-of part (+ e 1)) \+))))))
+  (Some out))
+(defn build-query [params (Vec Param)] -> str
+  (def out (new (Vec str)))
+  (each [p params] (.push out (str (encode p.name) "=" (encode p.value))))
+  (str/join out "&"))
+
+;; ----------------------------------------------------------------------------
+;; Hosts
+;; ----------------------------------------------------------------------------
+
+(defn- number [s str, limit i64] -> i64                    ; the decimal number s, or -1 if it is none or above the limit
+  (var v 0)
+  (for [i 0 (.len s)]
+    (unless (digit? (at s i)) (return -1))
+    (set! v (+ (* v 10) (- (at s i) \0)))
+    (when (> v limit) (return -1)))
+  (if (= (.len s) 0) -1 v))
+(defn- ipv4? [s str] -> bool
+  (def parts (str/split s \.))
+  (each [p parts]
+    (when (or (< (number p 255) 0) (and (> (.len p) 1) (= (str/byte-at p 0) \0))) (return false)))
+  (= (.len parts) 4))
+(defn- ipv6? [s str] -> bool
+  (def n (.len s))
+  (var gap (str/starts-with s "::"))
+  (var i (if gap 2 0)) (var groups 0)
+  (while (< i n)
+    (def j (find-any s i ":"))
+    (def g (str/slice s i j))
+    (if (and (= j n) (str/contains g "."))
+        (do (unless (ipv4? g) (return false)) (+= groups 2))
+        (do (when (or (= (.len g) 0) (> (.len g) 4)) (return false))
+            (for [k 0 (.len g)] (when (< (hex-digit (at g k)) 0) (return false)))
+            (inc! groups)))
+    (set! i (+ j 1))
+    (when (= i n) (return false))                          ; one : at the end
+    (when (= (str/byte-at s i) \:)
+      (when gap (return false))
+      (set! gap true)
+      (inc! i)))
+  (if gap (<= groups 7) (= groups 8)))
+
+(defn- host-start [a str] -> i64 (+ (str/last-index a \@) 1))
+(defn- host-end [a str] -> i64
+  (def from (host-start a))
+  (if (= (str/byte-at a from) \[) (+ (find-any a from "]") 1) (find-any a from ":")))
+(defn- authority-fault [a str] -> str                      ; what is wrong, or ""
+  (def from (host-start a)) (def end (host-end a))
+  (def host (str/slice a from end)) (def port (rest-of a (+ end 1)))
+  (cond ((< (find-any a 0 "@[]") (- from 1)) "write @, [ and ] in a user name as %40, %5B and %5D")
+        ((> end (.len a)) "the [ of an IPv6 address has no ]")
+        ((and (= (str/byte-at host 0) \[) (not (ipv6? (str/slice host 1 (- (.len host) 1))))) "this is no IPv6 address in [ ]")
+        ((and (!= (str/byte-at host 0) \[) (< (find-any host 0 "[]") (.len host))) "a host can have [ and ] only around an IPv6 address")
+        ((and (< end (.len a)) (!= (str/byte-at a end) \:)) "only a port can follow the ] of an IPv6 address")
+        ((and (> (.len port) 0) (< (number port 65535) 0)) "the port must be a number up to 65535, and an IPv6 address needs [ ]")
+        (else "")))
+
+(impl Url
+  (defn host [self] -> str                                 ; as net/connect wants it: IPv6 without [ ]. "" if there is none
+    (def a (.or-else self.authority ""))
+    (def from (host-start a)) (def end (host-end a))
+    (if (= (str/byte-at a from) \[) (str/slice a (+ from 1) (- end 1)) (str/slice a from end)))
+  (defn port [self, d i64] -> i64                          ; d if there is none
+    (def a (.or-else self.authority ""))
+    (def p (number (rest-of a (+ (host-end a) 1)) 65535))
+    (if (< p 0) d p))
+  (defn show [self] -> str
+    (str self.scheme (if (= self.scheme "") "" ":")
+         (match self.authority ((Some a) (str "//" a)) (None ""))
+         self.path
+         (match self.query ((Some q) (str "?" q)) (None ""))
+         (match self.fragment ((Some f) (str "#" f)) (None "")))))
+
+;; ----------------------------------------------------------------------------
+;; Parse and join
+;; ----------------------------------------------------------------------------
+
+(defn- bytes-fault [s str] -> str                          ; a byte that no part of a URL can have, or ""
+  (for [i 0 (.len s)]
+    (def c (at s i))
+    (when (and (= c \%) (< (escape-at s i) 0)) (return (str "byte " i ": a % needs two hex digits after it")))
+    (unless (or (unreserved? c) (has? "%:/?#[]@!$&'()*+,;=" c))
+      (return (str "byte " i ": a URL cannot have this character; use url/encode"))))
+  "")
+(defn- scheme? [s str] -> bool
+  (for [i 0 (.len s)] (unless (or (letter? (at s i)) (digit? (at s i)) (has? "+-." (at s i))) (return false)))
+  (letter? (str/byte-at s 0)))
+
+(defn parse [s str] -> (Result Url str)                    ; absolute or relative
+  (def bad (bytes-fault s))
+  (when (!= bad "") (return (Err bad)))
+  (def u (Url "" None "" None None))
+  (var i 0)
+  (def colon (find-any s 0 ":/?#"))
+  (when (= (str/byte-at s colon) \:)
+    (set! u.scheme (str/slice s 0 colon))
+    (unless (scheme? u.scheme) (return (Err "the text before the first : is no scheme; begin a relative path that has a : with ./")))
+    (set! i (+ colon 1)))
+  (when (and (= (str/byte-at s i) \/) (= (str/byte-at s (+ i 1)) \/))
+    (def end (find-any s (+ i 2) "/?#"))
+    (def a (str/slice s (+ i 2) end))
+    (def wrong (authority-fault a))
+    (when (!= wrong "") (return (Err wrong)))
+    (set! u.authority (Some a))
+    (set! i end))
+  (when (< (find-any s i "[]") (.len s)) (return (Err "write [ and ] after the host as %5B and %5D")))
+  (def q (find-any s i "?#"))
+  (def f (find-any s q "#"))
+  (when (< (find-any s (+ f 1) "#") (.len s)) (return (Err "write a # in the fragment as %23")))
+  (set! u.path (str/slice s i q))
+  (when (< q f) (set! u.query (Some (str/slice s (+ q 1) f))))
+  (when (< f (.len s)) (set! u.fragment (Some (rest-of s (+ f 1)))))
+  (Ok u))
+
+(defn- remove-dots [p str] -> str                          ; section 5.2.4
+  (def out (new (Vec str)))                                ; segments, each with the / before it
+  (def n (.len p))
+  (var i 0)
+  (while (< i n)
+    (def slash (= (str/byte-at p i) \/))
+    (def from (if slash (+ i 1) i))
+    (def end (find-any p from "/"))
+    (def seg (str/slice p from end))
+    (cond ((not (or (= seg ".") (= seg ".."))) (.push out (str/slice p i end)) (set! i end))
+          (else
+           (when (and (= seg "..") (> (.len out) 0)) (ignore (.pop out)))
+           (when (and slash (= end n)) (.push out "/"))
+           (set! i (if slash end (+ end 1))))))
+  (str/join out ""))
+
+(defn join [base Url, ref str] -> (Result Url str)         ; section 5.2.2: what the link `ref` on the page `base` means
+  (when (= base.scheme "") (return (Err "the base URL needs a scheme")))
+  (def u (try! (parse ref)))
+  (when (= u.scheme "")
+    (set! u.scheme base.scheme)
+    (unless (.some? u.authority)
+      (set! u.authority base.authority)
+      (when (= u.path "")
+        (set! u.path base.path)
+        (unless (.some? u.query) (set! u.query base.query))
+        (return (Ok u)))
+      (unless (str/starts-with u.path "/")
+        (def folder (str/slice base.path 0 (+ (str/last-index base.path \/) 1)))
+        (set! u.path (str (if (and (= base.path "") (.some? base.authority)) "/" folder) u.path)))))
+  (set! u.path (remove-dots u.path))
+  (when (and (not (.some? u.authority)) (str/starts-with u.path "//")) ; x would be read as a host
+    (set! u.path (str "/." u.path)))
+  (Ok u))

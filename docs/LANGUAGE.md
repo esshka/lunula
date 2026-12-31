@@ -284,7 +284,34 @@ range partition take-n drop symbol gensym str name = < + - * / % not error read-
 ```
 
 Standard modules load on first use, no `use` needed: `str fs sys time math json sort hash crypto enc
-net ui lisp hot effect`. Each file in `std/` is short and is its own reference.
+net ui lisp hot effect url`. Each file in `std/` is short and is its own reference.
+
+### URLs
+
+`url` follows RFC 3986 strictly. All of it is `:with [pure]` and works on wasm32.
+
+```lisp
+(defn fetch-from [text str] -> (Result str str)
+  (def u (try! (url/parse text)))           ; (Err message) for a bad URL
+  (when (!= u.scheme "https") (return (Err "https only")))
+  (println (.host u) " " (.port u 443))     ; 443 if the URL has no port. An IPv6 host comes without [ ]
+  (def next (try! (url/join u "../b?x=1"))) ; what this link means on the page u
+  (Ok (str next)))                          ; and back to text
+```
+
+| | |
+|---|---|
+| `u.scheme` `u.path` | `str`. The scheme is `""` in a relative URL |
+| `u.authority` `u.query` `u.fragment` | `(Option str)`: `None` if the URL has no `//`, `?` or `#`. `authority` is the user, the host and the port |
+| `(url/encode s)` `(url/decode s)` | percent encoding for any bytes. `decode` gives `None` if a `%` has no two hex digits after it |
+| `(url/parse-query q)` | `(Option (Vec url/Param))`, in order, each with `name` and `value`. `+` is a space |
+| `(url/build-query [(new url/Param "q" "a&b") ...])` | `q=a%26b&...` |
+
+- The parts stay as they were written, so `(str u)` is the text that you parsed. The scheme and the host keep their letters: use `str/lower`
+  before you compare them.
+- The parts stay encoded too. `/a%2Fb` is one segment with a `/` in it: use `str/split` first, then decode each segment.
+- A decoded text can have any byte, also `/`, a zero byte and line breaks.
+- To build a URL, encode each piece, connect them with `str`, and give the text to `url/parse`: it checks the result.
 
 ## Hot reload
 

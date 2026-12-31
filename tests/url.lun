@@ -1,0 +1,141 @@
+;; url.lun — std/url. It prints nothing that depends on the system, so that native and wasm can be compared.
+(defn text [r (Result url/Url str)] -> str :with [pure] (match r ((Ok u) (str u)) ((Err _) "error")))
+(defn parsed [s str] -> url/Url :with [pure] (match (url/parse s) ((Ok u) u) ((Err e) (panic (str s ": " e)))))
+(defn part [p (Option str)] -> str :with [pure] (match p ((Some s) (str "<" s ">")) (None "none")))
+
+(defn check-parts [s str, scheme str, host str, port i64, path str, query str, fragment str] :with [pure]
+  (def u (parsed s))
+  (assert= u.scheme scheme)
+  (assert= (.host u) host)
+  (assert= (.port u -1) port)
+  (assert= u.path path)
+  (assert= (part u.query) query)
+  (assert= (part u.fragment) fragment)
+  (assert= (str u) s))
+(defn test-parts [] :with [pure]
+  (check-parts "https://example.com:8080/a/b?x=1#top" "https" "example.com" 8080 "/a/b" "<x=1>" "<top>")
+  (check-parts "http://me:pw@h" "http" "h" -1 "" "none" "none")
+  (check-parts "http://me:80@h:81/" "http" "h" 81 "/" "none" "none")
+  (check-parts "http://[2001:db8::7]:443/" "http" "2001:db8::7" 443 "/" "none" "none")
+  (check-parts "http://me@[::1]" "http" "::1" -1 "" "none" "none")
+  (check-parts "http://h?q/?:@" "http" "h" -1 "" "<q/?:@>" "none")
+  (check-parts "http://h#f?g/" "http" "h" -1 "" "none" "<f?g/>")
+  (check-parts "file:///etc/hosts" "file" "" -1 "/etc/hosts" "none" "none")
+  (check-parts "mailto:a@b.c" "mailto" "" -1 "a@b.c" "none" "none")
+  (check-parts "urn:isbn:0-1" "urn" "" -1 "isbn:0-1" "none" "none")
+  (check-parts "//h:0/x" "" "h" 0 "/x" "none" "none")
+  (check-parts "a/b:c?" "" "" -1 "a/b:c" "<>" "none")
+  (check-parts "#" "" "" -1 "" "none" "<>")
+  (check-parts "" "" "" -1 "" "none" "none")
+  (check-parts "HTTP://Ex.COM:/%7e%2F?%26#%23" "HTTP" "Ex.COM" -1 "/%7e%2F" "<%26>" "<%23>") ; nothing is changed
+  (check-parts "http://h:065535/" "http" "h" 65535 "/" "none" "none")
+  (assert= (.port (parsed "http://h/") 80) 80))
+
+(defn test-bad [] :with [pure]
+  (each [s ["%" "a%4" "a%4g" "a?%" "a#%zz" "http://%/"
+            "http://h:x/" "http://h:65536/" "http://h:99999999999999999999/" "http://h:-1/" "http://h:+1/" "http://h:8 0/" "http://h:1:2/"
+            "http://[::1/" "http://[::1" "http://[" "http://::1/" "http://[::1]8/" "http://[::1]]/" "http://a[::1]/" "http://a]/"
+            "http://[]/" "http://[1.2.3.4]/" "http://[fe80::1%25en0]/"
+            "http://a@b@c/" "http://[a]@h/" "http://h\\@evil/"
+            "a\nb" "a\rb" "\ta" "http://h\r\nX: 1/" "a\x7f" "a\x00" "a b" " http://h/" "a\"" "a<" "a>" "a|b" "a^" "a`" "{a}" "é"
+            "a[0]" "?a[]=1" "#[" "#a#b" ":" ":a" "1a:b" "a_b:c" "%41:b" "://h"]]
+    (match (url/parse s)
+      ((Ok _) (panic (str "accepted: " s)))
+      ((Err e) (assert (> (.len e) 0))))))
+(defn test-ipv6 [] :with [pure]
+  (each [a ["::" "::1" "1::" "1:2:3:4:5:6:7:8" "1:2:3:4:5:6:7::" "::2:3:4:5:6:7:8" "1::8" "ABCD:ef01::" "::1.2.3.4" "::ffff:255.255.255.0"
+            "1:2:3:4:5:6:1.2.3.4" "1:2:3:4:5::1.2.3.4"]]
+    (assert= (.host (parsed (str "x://[" a "]"))) a))
+  (each [a ["" ":" ":::" "1" "1:" ":1" "1:2:3:4:5:6:7" "1:2:3:4:5:6:7:8:9" "1:2:3:4:5:6:7:8::" "1::2::3" "1:::2" "12345::" "g::" "::1:"
+            "::1.2.3" "::1.2.3.4.5" "::256.1.1.1" "::01.2.3.4" "::1.2.3.4:5" "1:2:3:4:5:6:7:1.2.3.4" "::1..2.3" "v1.a"]]
+    (assert (not (.ok? (url/parse (str "x://[" a "]")))) a)))
+
+(defn check-join [base str, ref str, want str] :with [pure]
+  (def got (text (url/join (parsed base) ref)))
+  (assert (= got want) (str base " + " ref " is " got ", want " want))
+  (assert= (text (url/parse got)) got))
+(defn test-join [] :with [pure]
+  (def rfc ["g:h" "g:h" "g" "http://a/b/c/g" "./g" "http://a/b/c/g" "g/" "http://a/b/c/g/" "/g" "http://a/g" "//g" "http://g"
+            "?y" "http://a/b/c/d;p?y" "g?y" "http://a/b/c/g?y" "#s" "http://a/b/c/d;p?q#s" "g#s" "http://a/b/c/g#s"
+            "g?y#s" "http://a/b/c/g?y#s" ";x" "http://a/b/c/;x" "g;x" "http://a/b/c/g;x" "g;x?y#s" "http://a/b/c/g;x?y#s"
+            "" "http://a/b/c/d;p?q" "." "http://a/b/c/" "./" "http://a/b/c/" ".." "http://a/b/" "../" "http://a/b/"
+            "../g" "http://a/b/g" "../.." "http://a/" "../../" "http://a/" "../../g" "http://a/g"    ; 5.4.1, then 5.4.2
+            "../../../g" "http://a/g" "../../../../g" "http://a/g" "/./g" "http://a/g" "/../g" "http://a/g"
+            "g." "http://a/b/c/g." ".g" "http://a/b/c/.g" "g.." "http://a/b/c/g.." "..g" "http://a/b/c/..g"
+            "./../g" "http://a/b/g" "./g/." "http://a/b/c/g/" "g/./h" "http://a/b/c/g/h" "g/../h" "http://a/b/c/h"
+            "g;x=1/./y" "http://a/b/c/g;x=1/y" "g;x=1/../y" "http://a/b/c/y"
+            "g?y/./x" "http://a/b/c/g?y/./x" "g?y/../x" "http://a/b/c/g?y/../x"
+            "g#s/./x" "http://a/b/c/g#s/./x" "g#s/../x" "http://a/b/c/g#s/../x" "http:g" "http:g"])
+  (assert= (.len rfc) 84)                                  ; 23 normal and 19 abnormal examples
+  (for [i 0 (/ (.len rfc) 2)] (check-join "http://a/b/c/d;p?q" (at rfc (* i 2)) (at rfc (+ (* i 2) 1))))
+  (check-join "http://a" "g" "http://a/g")
+  (check-join "http://a?q" "" "http://a?q")
+  (check-join "http://a?q#f" "?" "http://a?")
+  (check-join "http://me@a:81/b" "../c" "http://me@a:81/c")
+  (check-join "http://a/b/" "%2e%2E%2Fc" "http://a/b/%2e%2E%2Fc")
+  (check-join "http://a/b//c" "../d" "http://a/b/d")
+  (check-join "mailto:a@b" "c" "mailto:c")
+  (check-join "a:b" "../c" "a:c")
+  (check-join "a:/b" "/..//h" "a:/.//h")                   ; not the host h
+  (check-join "a:/b" "x:/.//h" "x:/.//h")
+  (check-join "a://h/b" "/..//c" "a://h//c")
+  (assert (not (.ok? (url/join (parsed "/a") "b"))))
+  (assert (not (.ok? (url/join (parsed "http://a/") "b\n")))))
+
+(defn test-codec [] :with [pure]
+  (def sb (new StringBuilder))
+  (for [i 0 256] (.push-byte sb i))
+  (def all (.finish sb))
+  (def e (url/encode all))
+  (assert= (.len e) (+ 66 (* 3 190)))
+  (assert= (part (url/decode e)) (str "<" all ">"))
+  (assert= (url/encode "a b/\xff\xc3é~") "a%20b%2F%FF%C3%C3%A9~")
+  (assert= (part (url/decode "%fF%00+%2f")) "<\xff\x00+/>")
+  (each [s ["%" "%4" "a%4" "%g0" "%0g" "%%41"]] (assert= (part (url/decode s)) "none")))
+
+(defn pairs [q str] -> str :with [pure]
+  (def out (new (Vec str)))
+  (each [p (match (url/parse-query q) ((Some ps) ps) (None (return "none")))] (.push out (str p.name "=" p.value)))
+  (str/join out "|"))
+(defn test-query [] :with [pure]
+  (assert= (pairs "a=1&b=x+y%20z&a=2&c&=d&&e=f=g") "a=1|b=x y z|a=2|c=|=d|e=f=g")
+  (assert= (pairs "") "")
+  (assert= (pairs "a%26b=c%3Dd%2B") "a&b=c=d+")            ; encoded delimiters are data
+  (assert= (pairs "a=%") "none") (assert= (pairs "%zz=1") "none")
+  (def q (url/build-query [(new url/Param "a&b" "c=d+e #\xff") (new url/Param "" "") (new url/Param "é" "1")]))
+  (assert= q "a%26b=c%3Dd%2Be%20%23%FF&=&%C3%A9=1")
+  (assert= (pairs q) "a&b=c=d+e #\xff|=|é=1")
+  (def u (parsed "http://h/a%2Fb/c?x#f"))
+  (assert= u.path "/a%2Fb/c")
+  (assert= (part (url/decode (at (str/split u.path \/) 1))) "<a/b>")
+  (assert= (part (.query (parsed (str "http://h/" (url/encode "a/b?") "?" q)))) (str "<" q ">")))
+
+(var seed 7)
+(defn rnd [n i64] -> i64 (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647)) (% (>> seed 7) n))
+(defn random-url [] -> str
+  (def bits ["a" "b" "1" ":" "/" "/" "//" "." ".." "/../" "?" "#" "@" "[" "]" "::1" "[::1]" "%2F" "%" "x:" "http://h" "\n" "&=" ""])
+  (def sb (new StringBuilder))
+  (for [i 0 (+ 1 (rnd 8))] (.push sb (at bits (rnd (.len bits)))))
+  (.finish sb))
+(defn test-random [] :with [pure]                          ; what is accepted comes back, also after a join
+  (var good 0) (var joined 0)
+  (for [i 0 20000]
+    (def s (str (at ["" "x:" "x://h"] (rnd 3)) (random-url))) (def ref (random-url))
+    (match (url/parse s)
+      ((Err _) (do))
+      ((Ok u)
+       (inc! good)
+       (assert (= (str u) s) s)
+       (match (url/join u ref)
+         ((Err _) (do))
+         ((Ok j)
+          (inc! joined)
+          (def again (parsed (str j)))
+          (assert (and (= again.path j.path) (= (part again.authority) (part j.authority)) (= (str again) (str j))) (str s " + " ref)))))))
+  (println good " random URLs, " joined " joins"))
+
+(defn main []
+  (test-parts) (test-bad) (test-ipv6) (test-join) (test-codec) (test-query) (test-random)
+  (def bad ["a%4" "a b" "http://h:x" "http://[::1/" "http://[1]" "http://[::1]x" "http://a@b@c" "a[0]" "#a#" "1:"])
+  (each [s bad] (match (url/parse s) ((Err e) (println s ": " e)) (_ (panic s))))
+  (println "url: all ok"))

@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners lisp octagon soundness effects arm64 backends loops net hot fuzz"
+ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects arm64 backends loops net hot fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -52,6 +52,12 @@ t_memory() {  # nothing is released too early, twice or never
 }
 t_owners() { LUNULA_HOME=. $L run tests/owncheck.lun; ok $? "the compiler sees releases that are wrong"; }
 t_lisp() { $L run tests/lisp.lun; ok $? "std/lisp (every case also with constant garbage collection)"; }
+t_url() {  # natively, as wasm, with a heap that finds leaks, and with AddressSanitizer
+  $L run tests/url.lun > "$T/url"; ok $? "std/url: the examples of RFC 3986, bad URLs, random URLs"
+  $L build --target wasm32 tests/url.lun -o "$T/url.wasm" && node tests/run-wasm.mjs "$T/url.wasm" > "$T/url.w" && cmp "$T/url" "$T/url.w"; ok $? "native == wasm: tests/url"
+  [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/url.lun > /dev/null; ok $? "no leak: tests/url"
+  tests/asan.sh tests/url.lun > /dev/null; ok $? "AddressSanitizer: tests/url"
+}
 t_octagon() { $L run tests/octagon.lun; ok $? "octagon closure vs textbook"; }
 t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
 t_effects() { for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/effects.lun > /dev/null; ok $? "effects with the backend $b"; done; }
