@@ -23,6 +23,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 10 | `places.lun`, `packs.lun`, `explain.lun` | the fields that the prover can follow, and who changes them; which variables each run gets; the text of a failed proof |
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |
 | 12 | `lower.lun`, `lower-program.lun` | typed AST to MIR: expressions and checks; whole programs and hot builds |
+| 12 | `libraries.lun` | `extern` with `:from`: the lookup at the first call, and the list for `lunula audit` |
 | 12 | `release.lun` | the code that counts owners and releases values |
 | 12 | `owncheck.lun` | a second look at the releases: see [Memory](#memory) |
 | 13 | `opt.lun` and the files in [The optimizer](#the-optimizer) | faster MIR |
@@ -147,6 +148,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `loops` | a program for each pass of the optimizer; random loops, and random objects with several names, that must do the same as with LLVM |
 | `net` | `std/net` against a local server |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |
+| `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
 | `hot` | edits to a running program |
 | `fuzz` | random programs with `--paranoid`: a check that was "proved" must never fire |
 

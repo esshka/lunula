@@ -79,6 +79,7 @@
         q)))
 
 (include "core/heap.lun")
+(include "core/library.lun")
 
 ;; ============================================================================
 ;; Strings: [length, 4 bytes][number of owners, 4 bytes][bytes][NUL]

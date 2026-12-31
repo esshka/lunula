@@ -164,7 +164,8 @@
 
 (defn lext [i Ins]
   (def x (at g-exts (.n i)))
-  (ext-decl (.n i))
+  (def by-reg (>= (.a i) 0))
+  (unless by-reg (ext-decl (.n i)))
   (def ab (new StringBuilder))
   (for [k 0 (.len (.args i))]
     (when (> k 0) (.push ab ", "))
@@ -178,7 +179,7 @@
     (.push sb "(")
     (for [k 0 (.len (.args x))] (.push sb (ll (at (.args x) k))) (.push sb ", "))
     (.push sb "...) "))
-  (.push sb (str "@" (.name x) "(" (.finish ab) ")"))
+  (.push sb (str (if by-reg (lv (.a i)) (str "@" (.name x))) "(" (.finish ab) ")"))
   (def text (.finish sb))
   (cond ((< (.d i) 0) (o (str "  " text "\n")))
         ((= (.ret x) TY-I32) (def r (op1 text)) (lset (.d i) (op1 (str "sext i32 " r " to i64"))))

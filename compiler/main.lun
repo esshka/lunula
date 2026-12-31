@@ -22,6 +22,7 @@
 (include "vops.lun")
 (include "release.lun")
 (include "lower.lun")
+(include "libraries.lun")
 (include "lower-program.lun")
 (include "owncheck.lun")
 (include "llvm.lun")
@@ -94,7 +95,7 @@
   (println "  lunula fmt [--check] <file or folder>...  format the source, or only name the files that differ")
   (println "  lunula check [--strict] <file.lun>  type-check and verify contracts")
   (println "  lunula verify <file.lun>            also print proof counts")
-  (println "  lunula audit <file.lun>             list declared and actual capabilities")
+  (println "  lunula audit <file.lun>             list declared and actual capabilities, and shared libraries")
   (println "  lunula expand <file.lun>            print the program after macro expansion")
   (println "  lunula emit-llvm <in> <out.ll>      write LLVM IR")
   (println "  lunula repl                         interactive session")
@@ -348,6 +349,7 @@
                " -> " (cap-names (.eff f))))
     (unless (.std f) (set! total (bit-or total (.eff f)))))
   (println "whole program: " (cap-names total))
+  (show-libraries)
   0)
 
 (defn expand-deep [e Sexp] -> Sexp

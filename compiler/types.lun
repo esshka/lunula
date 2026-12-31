@@ -126,7 +126,7 @@
 (var g-globals (new (Vec Global)))
 (var g-globorder (new (Vec i64)))
 
-(defstruct Ext [name str, args (Vec i64), ret i64, variadic bool, std bool])
+(defstruct Ext [name str, args (Vec i64), ret i64, variadic bool, std bool, lib str]) ; lib: see libraries.lun
 (var g-exts (new (Vec Ext)))
 
 (defstruct Test [name str, fun i64])

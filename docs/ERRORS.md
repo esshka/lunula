@@ -581,8 +581,8 @@ called `error`. In a template, `~x` needs a parameter `x`.
 
 ### `wasm_unsupported`
 
-The program uses something that does not exist in WebAssembly: an effect, a function for folders,
-programs or the terminal, or a C function with a variable number of arguments.
+The program uses something that does not exist in WebAssembly: an effect, a function for folders, programs or the
+terminal, a C function with a variable number of arguments, or a function from a shared library (`extern` with `:from`).
 Give the function that asks a closure for the answer, or let the host do the work.
 
 ```lisp

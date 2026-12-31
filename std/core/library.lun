@@ -1,0 +1,13 @@
+;; library.lun — finds the functions of (extern ... :from "library"). The compiler adds a call before the first use of each.
+
+(extern dlopen [Ptr i32] -> Ptr)
+(extern dlsym [Ptr Ptr] -> Ptr)
+(extern dlerror [] -> Ptr)
+
+(defn library-function [file str, name str, where str] -> Ptr
+  (def lib (dlopen (cstr file) 2))                         ; RTLD_NOW
+  (when (= lib (raw/null)) (library-fail (str where ": cannot load the library `" file "` for the function `" name "`")))
+  (def f (dlsym lib (cstr name)))
+  (when (= f (raw/null)) (library-fail (str where ": the library `" file "` has no function `" name "`")))
+  f)
+(defn library-fail [msg str] (eprintln-str (str msg "\n  " (sys/from-c (dlerror)))) (fail-exit))

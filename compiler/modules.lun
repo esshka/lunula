@@ -114,7 +114,7 @@
   (cond
     ((= h "comptime") (ct-toplevel e))
     ((= h "do") (for [i 1 n] (declare (kid e i) m)))
-    ((and (< n 2) (!= h "do")) (err e "syntax" (str "incomplete (" h ")")))
+    ((< n (if (= h "extern") 3 2)) (err e "syntax" (str "incomplete (" h ")")))
     ((= h "use") (do-use e m))
     ((= h "include")
      (def p (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))))

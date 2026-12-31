@@ -75,15 +75,16 @@
   (for [i 0 (.len g-exts)] (when (= (.name (at g-exts i)) name) (return i)))
   (def as (new (Vec i64)))
   (for [i 0 n] (.push as arg))
-  (.push g-exts (Ext :name name :args as :ret ret :variadic false :std true))
+  (.push g-exts (Ext :name name :args as :ret ret :variadic false :std true :lib ""))
   (- (.len g-exts) 1))
 
 ;; --- calls and checks --------------------------------------------------------------------------
 
-(defn c-call [x i64, args (Vec i64)] -> i64
+(defn c-call [x i64, args (Vec i64)] -> i64 (c-call-at x -1 args))
+(defn c-call-at [x i64, code i64, args (Vec i64)] -> i64   ; code: the address of a function from a library, or -1
   (def c (cls-of (.ret (at g-exts x))))
   (def d (if (< c 0) -1 (vreg c)))
-  (def i (ins M-EXT d -1 -1 -1 x 0)) (set! (.args i) args)
+  (def i (ins M-EXT d code -1 -1 x 0)) (set! (.args i) args)
   d)
 
 (defn poison [c i64] -> i64                                ; a value for code that never runs
@@ -144,7 +145,8 @@
   (def mark (.len g-held))
   (gen-args n 0 vals)
   (end-held mark)
-  (def r (c-call (.x n) vals))
+  (def x (at g-exts (.x n)))
+  (def r (c-call-at (.x n) (if (= (.lib x) "") -1 (library-addr n x)) vals))
   (after-call (.ty n) r)
   (free-args n 0 vals 0)
   r)

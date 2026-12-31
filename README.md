@@ -103,7 +103,7 @@ python3 -m http.server -d build/web 8000      # then open http://localhost:8000
 | `lunula fmt f.lun folder` | format the source; `--check` only names the files that differ |
 | `lunula check f.lun` | errors only |
 | `lunula verify f.lun` | errors and proof counts |
-| `lunula audit f.lun` | declared and real capabilities of each function |
+| `lunula audit f.lun` | declared and real capabilities of each function, and the shared libraries |
 | `lunula expand f.lun` | the code after macros |
 | `lunula repl` | interactive session, compiles each line |
 | `lisp`, `lisp --watch f.scm` | REPL and hot reload for the embedded [dynamic Lisp](docs/LISP.md) |

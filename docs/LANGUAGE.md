@@ -411,6 +411,26 @@ does nothing. With neither, `main` runs again after each change.
 (c-puts (core/cstr "hi"))
 ```
 
+### Shared libraries
+
+Without a library name, `extern` finds only functions of the C library. `:from` at the end names another library:
+
+```lisp
+(extern (sqlite-version "sqlite3_libversion") [] -> Ptr :from "libsqlite3")
+(defn main [] (println (sys/from-c (sqlite-version))))
+```
+
+- `"libsqlite3"` is the file `libsqlite3.dylib` on macOS and `libsqlite3.so` on Linux. A name with a dot or a slash is used as it is:
+  `"libsqlite3.so.0"`, `"./build/libmine.dylib"`. The system looks for the file as `dlopen` does.
+- The program loads the library at the first call of a function from it, not when it starts. So a program runs on a system without the
+  library if it does not call it. For a different file on each system, write two `extern`s and select one with `(sys/host)`.
+- If the library or the function is missing, that call stops the program. The message has the place of the call, both names, and the reason that
+  the system gives.
+- Such a function needs `ffi/Raw`, as each `extern` does. `lunula audit` lists the libraries of a program and the functions from them.
+- wasm32 has no shared libraries: such a call is a compile error there. Put it into `(if-target wasm32 other-code (call))`.
+
+### WebAssembly
+
 With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s
 are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `env.lunula_dom` if it uses `ui`, and each
 `extern` that it calls. A failure prints its message and then traps. Floats print with up to 9 decimals.

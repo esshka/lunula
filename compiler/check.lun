@@ -251,17 +251,29 @@
   (for [i 1 (nkids e)] (.push (.kids n) (check-val (kid e i) (at (.args ty) (- i 1)))))
   n)
 
+(defn library-of [e Sexp, i i64] -> str                    ; what follows the types of an extern: nothing, or its library
+  (def n (nkids e))
+  (when (= i n) (return ""))
+  (when (and (= (+ i 2) n) (= (.tag (kid e i)) S-KW) (= (.s (kid e i)) "from") (= (.tag (kid e (+ i 1))) S-STR) (!= (.s (kid e (+ i 1))) ""))
+    (return (.s (kid e (+ i 1)))))
+  (err e "syntax" "expected (extern name [types] -> type), and after that only :from \"library\"")
+  "")
+
 (defn ext-index [d i64] -> i64
   (def df (at g-defs d))
   (when (>= (.x df) 0) (return (.x df)))
   (def e (.sx df))
   (def en (kid e 1))
-  (def x (Ext :name (.s (if (and (is-list en) (> (nkids en) 1)) (kid en 1) en)) :args (new (Vec i64)) :ret TY-VOID :variadic false
-              :std (.std (at g-mods (.mod df)))))
+  (def typed (and (> (nkids e) 4) (is-sym (kid e 3) "->")))
+  (def lib (library-of e (if typed 5 3)))
+  (def name (.s (if (and (is-list en) (> (nkids en) 1)) (kid en 1) en)))
+  (def x (Ext :name (if (= lib "") name (str lib ":" name)) :args (new (Vec i64)) :ret TY-VOID :variadic false
+              :std (.std (at g-mods (.mod df))) :lib lib))
+  (when (!= lib "") (core-fn "library-function") (do))
   (def ps (kid e 2))
   (for [i 0 (nkids ps)]
     (if (is-sym (kid ps i) "&") (set! (.variadic x) true) (.push (.args x) (parse-type (kid ps i)))))
-  (when (> (nkids e) 4) (set! (.ret x) (parse-ret (kid e 4))))
+  (when typed (set! (.ret x) (parse-ret (kid e 4))))
   (.push g-exts x)
   (set! (.x df) (- (.len g-exts) 1))
   (.x df))

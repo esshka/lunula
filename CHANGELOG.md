@@ -16,9 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `std/term` reads one key at a time and tells the size of the window. `os/poll` waits for more than one file or socket.
 - These functions give a `Result` with an `os/Error`, which has the reason. They work on macOS and Linux, and are a compile error on wasm32.
 - `if-target` also knows `darwin` and `linux`.
+- `extern` can name a shared library: `(extern f [i64] -> i64 :from "libname")`. The first call loads it, and the message has both names
+  if the library or the function is missing. `lunula audit` lists the libraries of a program.
 
 ### Changed
 
+- An `extern` that the program uses can have only `:from "library"` after its types. Other text there is the error `syntax`; before, it was ignored.
 - A program can have 55 capabilities and operations of effects of its own. Before, it was 56.
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
 

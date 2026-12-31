@@ -1,0 +1,43 @@
+;; libraries.lun — C functions from a named shared library: (extern f [i64] -> i64 :from "libname").
+;; The first call loads the library, so a program runs without it until then. An Ext of a library is called
+;; "library:function", so no pass mistakes it for a function such as `malloc`, whose meaning it knows.
+
+(defn in-library [x Ext] -> str (str/slice (.name x) (+ (str/len (.lib x)) 1) (str/len (.name x)))) ; its name there
+
+(defn library-file [lib str] -> str                        ; a name with a dot or a slash is already the name of a file
+  (cond ((or (str/contains lib ".") (str/contains lib "/")) lib)
+        ((str/starts-with (sys/host) "darwin") (str lib ".dylib"))
+        (else (str lib ".so"))))
+
+(defn library-addr [n Node, x Ext] -> i64                  ; the address of the function; the first call asks for it and keeps it
+  (def key (str "library " (.name x)))
+  (when (< (sym-find key) 0) (put-word (sym-add key (str "library:" (.name x)) Y-RW) 0))
+  (def place (adr-v (sym-find key)))
+  (def p (vreg T-P))
+  (def first (blk)) (def ready (blk))
+  (move-to p (ld-v T-P place 0 8 A-ANY))
+  (brc O-EQ p (null-v) first ready 1)
+  (at-blk first)
+  (def args (two (adr-v (str-const (library-file (.lib x)))) (adr-v (str-const (in-library x)))))
+  (.push args (where n))
+  (move-to p (call-v (fsym (core-fn "library-function")) T-P args))
+  (st place 0 p 8 A-ANY)
+  (jmp ready)
+  (at-blk ready)
+  p)
+
+(defn show-libraries []                                    ; for `lunula audit`
+  (def seen (new (Map str i64)))
+  (for [i 0 (.len g-exts)]
+    (def lib (.lib (at g-exts i)))
+    (unless (or (= lib "") (.has seen lib))
+      (.put seen lib i)
+      (when (= (.len seen) 1) (println "libraries (loaded at the first call):"))
+      (print "  " lib ":")
+      (def names (new (Map str i64)))
+      (for [j i (.len g-exts)]
+        (def x (at g-exts j))
+        (when (and (= (.lib x) lib) (not (.has names (.name x))))
+          (print (if (= (.len names) 0) " " ", ") (in-library x))
+          (.put names (.name x) j)))
+      (println ""))))

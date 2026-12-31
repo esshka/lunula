@@ -323,6 +323,7 @@
      (wdead n))
     ((= k N-EXT)
      (def x (at g-exts (.x n)))
+     (when (!= (.lib x) "") (diag (.file n) (.line n) (.col n) "wasm_unsupported" (str "`" (in-library x) "` is in the library `" (.lib x) "`, and wasm32 cannot load libraries; without :from, the host gives the function")) (return))
      (when (.variadic x) (diag (.file n) (.line n) (.col n) "wasm_unsupported" (str "`" (.name x) "` is not available on wasm32")) (return))
      (def mark (.len g-held))
      (def ts (wargs n 0))

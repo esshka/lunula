@@ -155,7 +155,9 @@
   (def x (at g-exts (.n i)))
   (def args (.args i))
   (def named (.len (.args x)))
+  (def by-reg (>= (.a i) 0))
   (save-rare i true)
+  (when by-reg (put-in 16 (.a i)))
   (def pl (places args (if (and g-apple (.variadic x)) named 1000)))
   (var size 0)                                             ; bytes on the stack; Apple packs the named ones
   (def off (new (Vec i64)))
@@ -174,7 +176,7 @@
         (def v (at args k))
         (a-mem false (if (is-flt v) (+ 32 (use-f v 31)) (use-z v 17)) SP (at off k) (at wide k) 15))))
   (pass args pl)
-  (a-call (imp-sym (.name x)))
+  (if by-reg (a-callr 16) (a-call (imp-sym (.name x))))
   (when (> size 0) (a-addi SP SP size))
   (when (= (.ret x) TY-I32) (a2 SXTW 0 0))
   (take-result (.d i))

@@ -21,7 +21,7 @@
 (def M-STX 14)    ; w bytes at a + b * n = c; n is 1 or w
 (def M-CALL 15)   ; d = symbol n (args)
 (def M-ICALL 16)  ; d = code at address a (args)
-(def M-EXT 17)    ; d = C function with the signature g-exts[n] (args)
+(def M-EXT 17)    ; d = C function with the signature g-exts[n] (args)     a: its address, if it is from a library
 (def M-COPY 18)   ; copy c bytes from b to a; they may overlap
 (def M-FILL 19)   ; set c bytes at a to the byte b
 (def M-SWITCH 20) ; save this stack pointer at address a and continue on the stack b (see std/effect.lun)
@@ -209,6 +209,7 @@
         ((= op M-LDX) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I))
         ((= op M-STX) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I) (m-want f i (.c i) (at (.cls f) (.c i))))
         ((or (= op M-ICALL) (= op M-TAILI)) (m-want f i (.a i) T-P))
+        ((= op M-EXT) (when (>= (.a i) 0) (m-want f i (.a i) T-P)))
         ((= op M-COPY) (m-want f i (.a i) T-P) (m-want f i (.b i) T-P) (m-want f i (.c i) T-I))
         ((= op M-FILL) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I) (m-want f i (.c i) T-I))
         ((= op M-SWITCH) (m-want f i (.a i) T-P) (m-want f i (.b i) T-P))
@@ -260,7 +261,7 @@
            ((= op M-STX) (str "store" (* 8 (.w i)) " [%" (.a i) " + %" (.b i) " * " (.n i) "] class " (.k i) " = %" (.c i)))
            ((or (= op M-CALL) (= op M-TAIL)) (str (if (= op M-TAIL) "tail " "call ") (.name (at m-syms (.n i))) (args-str i)))
            ((or (= op M-ICALL) (= op M-TAILI)) (str (if (= op M-TAILI) "tail [%" "call [%") (.a i) "]" (args-str i)))
-           ((= op M-EXT) (str "extern " (.name (at g-exts (.n i))) (args-str i)))
+           ((= op M-EXT) (str "extern " (.name (at g-exts (.n i))) (if (>= (.a i) 0) (str " [%" (.a i) "]") "") (args-str i)))
            ((= op M-COPY) (str "copy %" (.a i) " <- %" (.b i) ", %" (.c i) " bytes"))
            ((= op M-FILL) (str "fill %" (.a i) " with %" (.b i) ", %" (.c i) " bytes"))
            ((= op M-SWITCH) (str "switch stack, save at %" (.a i) ", continue at %" (.b i)))
