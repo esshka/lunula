@@ -1,0 +1,237 @@
+;; modules.lun — checker state, module loading, declarations and name resolution.
+
+(var c-fn -1)                       ; function being checked
+(var c-mod 0)                       ; module being checked
+(var c-tpn (new (Vec str)))         ; type parameters in scope
+(var c-tpt (new (Vec i64)))
+(var c-self -1)
+(var c-sn (new (Vec str)))          ; local scope: names, local ids, owning fn
+(var c-si (new (Vec i64)))
+(var c-sf (new (Vec i64)))
+(var c-loop 0)
+(var c-lib "")                      ; directory holding std/
+(var g-special (new (Map str i64)))
+
+(defn fail [e Sexp, code str, msg str] -> Node (err e code msg) (node N-ERR TY-NEVER e))
+
+;; ============================================================================
+;; Modules and declarations
+;; ============================================================================
+
+(defn dir-of [p str] -> str
+  (def i (str/last-index p 47))
+  (if (< i 0) "." (if (= i 0) "/" (str/slice p 0 i))))
+(defn base-of [p str] -> str (str/slice p (+ (str/last-index p 47) 1) (str/len p)))
+
+(defn add-def [kind i64, name str, m i64, sx Sexp, pub bool, tps (Vec str), own Sexp, x i64, y i64] -> i64
+  (when (.has g-defkey name)
+    (def old (.get-or g-defkey name 0))
+    (when (and (!= kind D-VARIANT) (!= (.kind (at g-defs old)) D-VARIANT))
+      (err sx "duplicate_definition" (str "`" name "` is already defined"))))
+  (.push g-defs (Def :kind kind :name name :mod m :sx sx :pub pub :tps tps :own own :x x :y y))
+  (.put g-defkey name (- (.len g-defs) 1))
+  (- (.len g-defs) 1))
+
+(defn name-and-tps [e Sexp, tps (Vec str)] -> str
+  (cond ((= (.tag e) S-SYM) (.s e))
+        ((and (is-list e) (> (nkids e) 0))
+         (for [i 1 (nkids e)] (.push tps (.s (kid e i))))
+         (.s (kid e 0)))
+        (else (err e "syntax" "expected a name") "?")))
+
+(defn load-module [path str, name str, std bool, site Sexp] -> i64
+  (when (.has g-modkey path) (return (.get-or g-modkey path 0)))
+  (unless (fs/exists path)
+    (err site "module_not_found" (str "cannot find module `" name "` (looked for " path ")"))
+    (return -1))
+  (var uniq name)
+  (for [i 0 (.len g-mods)]
+    (when (= (.name (at g-mods i)) uniq) (set! uniq (str name "@" (.len g-mods)))))
+  (.push g-mods (Mod :name uniq :dir (dir-of path) :std std :alias (new (Map str i64)) :names (new (Map str str))))
+  (def m (- (.len g-mods) 1))
+  (.put g-modkey path m)
+  (declare-all (read-source path (fs/read-text path)) m)
+  m)
+
+(defn in-std [name str] -> bool (not (str/contains name ".."))) ; `std/../x` is a user file and gets no trust
+(defn std-module [name str] -> i64
+  (def path (str c-lib "/std/" name ".lun"))
+  (if (and (in-std name) (fs/exists path)) (load-module path name true g-nosx) -1))
+
+(defn do-use [e Sexp, m i64]
+  (when (< (nkids e) 2) (err e "syntax" "expected (use module)") (return))
+  (def name (.s (kid e 1)))
+  (def me (at g-mods m))
+  (var t -1)
+  (if (and (str/starts-with name "std/") (in-std name))
+      (set! t (load-module (str c-lib "/" name ".lun") (base-of name) true e))
+      (set! t (load-module (str (.dir me) "/" name ".lun") name (.std me) e)))
+  (when (< t 0) (return))
+  (var i 2)
+  (.put (.alias me) (base-of name) t)
+  (while (< i (nkids e))
+    (def k (kid e i))
+    (cond
+      ((and (= (.tag k) S-KW) (= (.s k) "as") (< (+ i 1) (nkids e)))
+       (.put (.alias me) (.s (kid e (+ i 1))) t)
+       (inc! i))
+      ((= (.tag k) S-VEC)
+       (for [j 0 (nkids k)]
+         (def n (.s (kid k j)))
+         (def full (str (.name (at g-mods t)) "/" n))
+         (unless (or (.has g-defkey full) (.has g-macros full))
+           (err (kid k j) "undefined_symbol" (str "module `" name "` has no `" n "`")))
+         (.put (.names me) n full)))
+      (else (err k "syntax" "expected :as name or [names]")))
+    (inc! i)))
+
+(defn declare-all [forms (Vec Sexp), m i64]
+  (for [i 0 (.len forms)] (declare (at forms i) m)))
+
+(defn declare-cap [e Sexp, m i64, pre str]                 ; (defcap Name parts...): Name stands for all its parts
+  (def nm (str pre (.s (kid e 1))))
+  (def tps (new (Vec str)))
+  (var bits 0)
+  (for [i (if (= (nkids e) 2) 1 2) (nkids e)]
+    (def part (.s (kid e i)))
+    (when (>= (.len g-capnames) 56) (err e "too_many_effects" "a program can have 56 capabilities of its own") (return))
+    (def bit (<< 1 (+ (.len g-capnames) 8)))
+    (.push g-capnames (if (= i 1) part (str (.s (kid e 1)) "/" part)))
+    (set! bits (bit-or bits bit))
+    (when (> i 1) (add-def D-CAP (str nm "/" part) m e true tps g-nosx bit 0) (do)))
+  (add-def D-CAP nm m e true tps g-nosx bits 0) (do))
+
+(defn is-literal [e Sexp] -> bool
+  (or (= (.tag e) S-INT) (= (.tag e) S-FLT) (= (.tag e) S-STR) (is-sym e "true") (is-sym e "false")))
+
+(defn declare [e Sexp, m i64]
+  (when (or (!= (.tag e) S-LIST) (= (nkids e) 0))
+    (err e "syntax" "expected a top-level form") (return))
+  (def h (.s (kid e 0)))
+  (def pre (str (.name (at g-mods m)) "/"))
+  (def tps (new (Vec str)))
+  (def n (nkids e))
+  (cond
+    ((= h "comptime") (ct-toplevel e))
+    ((= h "do") (for [i 1 n] (declare (kid e i) m)))
+    ((and (< n 2) (!= h "do")) (err e "syntax" (str "incomplete (" h ")")))
+    ((= h "use") (do-use e m))
+    ((= h "include")
+     (def p (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))))
+     (if (fs/exists p)
+         (declare-all (read-source p (fs/read-text p)) m)
+         (err e "module_not_found" (str "cannot find " p))))
+    ((= h "defmacro")
+     (when (< n 4) (err e "syntax" "expected (defmacro name [args] body)") (return))
+     (def k (new (Vec Sexp)))
+     (for [i 2 n] (.push k (kid e i)))
+     (.put g-macros (str pre (.s (kid e 1))) (mk S-FN e -1 "" k)))
+    ((or (= h "defn") (= h "defn-"))
+     (def nm (name-and-tps (kid e 1) tps))
+     (add-def D-FN (str pre nm) m e (= h "defn") tps g-nosx 0 0) (do))
+    ((= h "defstruct")
+     (def nm (name-and-tps (kid e 1) tps))
+     (add-def D-STRUCT (str pre nm) m e true tps g-nosx 0 0) (do))
+    ((= h "deftype")
+     (def nm (name-and-tps (kid e 1) tps))
+     (add-def D-ALIAS (str pre nm) m e true tps g-nosx 0 0) (do))
+    ((= h "defenum")
+     (def nm (name-and-tps (kid e 1) tps))
+     (def d (add-def D-ENUM (str pre nm) m e true tps g-nosx 0 0))
+     (for [i 2 n]
+       (def v (kid e i))
+       (def vn (if (is-list v) (.s (kid v 0)) (.s v)))
+       (add-def D-VARIANT (str pre nm "/" vn) m v true tps g-nosx d (- i 2))
+       (unless (.has g-defkey (str pre vn))
+         (add-def D-VARIANT (str pre vn) m v true tps g-nosx d (- i 2)))))
+    ((= h "impl")
+     (def nm (name-and-tps (kid e 1) tps))
+     (def owner (resolve nm m (kid e 1)))
+     (when (< owner 0) (err (kid e 1) "undefined_type" (str "unknown type `" nm "`")) (return))
+     (for [i 2 n]
+       (def f (kid e i))
+       (if (and (or (head-is f "defn") (head-is f "defn-")) (> (nkids f) 2))
+           (do (def tp2 (new (Vec str)))
+               (for [j 0 (.len tps)] (.push tp2 (at tps j)))
+               (def mn (name-and-tps (kid f 1) tp2))
+               (add-def D-FN (str (.name (at g-defs owner)) "." mn) m f true tp2 (kid e 1) 0 0) (do))
+           (err f "syntax" "impl holds only (defn ...) forms"))))
+    ((= h "defcap") (declare-cap e m pre))
+    ((= h "extern")
+     ;; (extern name ...) or (extern (local-name "c_symbol") ...)
+     (def x (kid e 1))
+     (add-def D-EXTERN (str pre (.s (if (is-list x) (kid x 0) x))) m e false tps g-nosx -1 0) (do))
+    ((or (= h "def") (= h "var"))
+     (when (!= n 3) (err e "syntax" (str "expected (" h " name value)")) (return))
+     (if (and (= h "def") (is-literal (kid e 2)))
+         (do (add-def D-CONST (str pre (.s (kid e 1))) m e true tps g-nosx 0 0) (do))
+         (do (def g (.len g-globals))
+             (def nm (str pre (.s (kid e 1))))
+             (.push g-globals (Global :name nm :ty -1 :mut (= h "var") :init -1 :sx (kid e 2) :def (.len g-defs) :reach false))
+             (add-def D-GLOBAL nm m e true tps g-nosx g 0) (do))))
+    ((= h "deftest")
+     (def nm (str pre "test:" (.s (kid e 1))))
+     (add-def D-FN nm m e false tps g-nosx 1 0) (do))
+    (else
+     (def mac (find-macro (kid e 0) m))
+     (if (>= (.len mac) 0)
+         (if (> (.len mac) 0)
+             (declare (expand-macro (.get-or g-macros mac g-nosx) e) m)
+             (err e "syntax" (str "unknown top-level form `" h "`")))
+         (do)))))
+
+;; full key of the macro a head symbol names, or ""
+(defn find-macro [h Sexp, m i64] -> str
+  (when (!= (.tag h) S-SYM) (return ""))
+  (def s (.s h))
+  (def md (at g-mods m))
+  (def sl (str/last-index s 47))
+  (when (and (> sl 0) (> (str/len s) (+ sl 1)))
+    (def p (str/slice s 0 sl))
+    (var t (.get-or (.alias md) p -1))
+    (when (< t 0) (set! t (std-module p)))
+    (when (< t 0) (return ""))
+    (def full (str (.name (at g-mods t)) (str/slice s sl (str/len s))))
+    (return (if (.has g-macros full) full "")))
+  (def own (str (.name md) "/" s))
+  (when (.has g-macros own) (return own))
+  (def imp (.get-or (.names md) s ""))
+  (when (and (> (str/len imp) 0) (.has g-macros imp)) (return imp))
+  (def core (str "core/" s))
+  (if (.has g-macros core) core ""))
+
+;; definition index for a name, or -1
+(defn resolve [s str, m i64, site Sexp] -> i64
+  (def md (at g-mods m))
+  (def sl (str/last-index s 47))
+  (when (and (> sl 0) (> (str/len s) (+ sl 1)))
+    (def p (str/slice s 0 sl))
+    (def b (str/slice s (+ sl 1) (str/len s)))
+    (var t (.get-or (.alias md) p -1))
+    (when (>= t 0) (return (.get-or g-defkey (str (.name (at g-mods t)) "/" b) -1)))
+    (def owner (resolve p m site))                       ; Type/method or Enum/Variant
+    (when (>= owner 0)
+      (def on (.name (at g-defs owner)))
+      (def v (.get-or g-defkey (str on "/" b) -1))
+      (return (if (>= v 0) v (.get-or g-defkey (str on "." b) -1))))
+    (when (>= (str/last-index p 47) 0) (return -1))
+    (set! t (std-module p))
+    (return (if (>= t 0) (.get-or g-defkey (str (.name (at g-mods t)) "/" b) -1) -1)))
+  (def own (.get-or g-defkey (str (.name md) "/" s) -1))
+  (when (>= own 0) (return own))
+  (def imp (.get-or (.names md) s ""))
+  (when (> (str/len imp) 0) (return (.get-or g-defkey imp -1)))
+  (.get-or g-defkey (str "core/" s) -1))
+
+(defn is-drop [name str] -> bool (= (str/slice name (+ (str/last-index name 46) 1) (str/len name)) "drop"))
+
+;; private names are visible only inside their own module
+(defn resolve-vis [s str, e Sexp] -> i64
+  (def d (resolve s c-mod e))
+  (when (>= d 0)
+    (def df (at g-defs d))
+    (when (and (not (.pub df)) (!= (.mod df) c-mod) (not (.std (at g-mods c-mod))))
+      (err e "private_symbol" (str "`" s "` is private to its module")))
+    (when (is-drop (.name df))
+      (err e "invalid_drop" (str "`" s "` cannot be used by name; drop runs automatically"))))
+  d)

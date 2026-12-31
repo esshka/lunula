@@ -1,0 +1,223 @@
+;; lower-program.lun — MIR for functions, whole programs and hot builds.
+
+(defn is-rare-fn [s str] -> bool                           ; a path that calls one of these is not worth an optimization
+  (or (= s "core/bounds-fail") (= s "core/div-fail") (= s "core/assert-fail") (= s "core/panic-str")
+      (str/starts-with s "core/Vec.grow") (str/starts-with s "core/Map.grow") (str/starts-with s "core/Bytes.grow") (str/starts-with s "core/StringBuilder.grow")))
+
+(defn lower-fn [fi i64]
+  (def f (at g-fns fi))
+  (unless (.done f) (eprintln "internal error: " (.name f) " was never checked") (sys/exit 1))
+  (set! g-fi fi)
+  (forget-owned 0) (end-held 0) (.clear g-loc) (.clear g-moves) (.clear g-own)
+  (for [i 0 (.len (.locals f))] (.push g-loc -1) (.push g-moves false) (.push g-own -1))
+  (find-moves (.body f))
+  (m-start (fsym fi) (if (is-rare-fn (.name f)) MK-COLD MK-FN) (cls-of (.ret f)))
+  (def env (if (>= (.parent f) 0) (param T-P) -1))
+  (for [i 0 (.nparam f)] (set! (at g-loc i) (param (cls-of (at (.ptys f) i)))))
+  (for [i 0 (.len (.capi f))]
+    (def id (at (.capi f) i))
+    (bind id (ld-v (cls-of (.ty (at (.locals f) id))) env (+ CLOS (* 8 i)) 8 A-FIX)))
+  (for [i 0 (.len (.locals f))]
+    (def l (at (.locals f) i))
+    (when (and (.param l) (.own l))
+      (when (.keep l) (count-more (at g-loc i) (.ty l)))
+      (own-local i (at g-loc i))))
+  (def v (gen (.body f)))
+  (when (= (.ret f) TY-VOID) (release-temp (.body f) v))
+  (when (!= (.ty (.body f)) TY-NEVER) (when (>= v 0) (set! (at m-named v) true)) (drop-owned 0))
+  (if (= (.ty (.body f)) TY-NEVER)
+      (do (ins M-DEAD -1 -1 -1 -1 0 0) (do))
+      (do (ins M-RET -1 (if (= (.ret f) TY-VOID) -1 v) -1 -1 0 0) (do)))
+  (m-finish))
+
+(var g-qdone 0) (var g-dropdone 0)
+(defn drain []
+  (while (or (< g-qdone (.len g-queue)) (< g-dropdone (.len g-dropq)))
+    (if (< g-qdone (.len g-queue))
+        (do (inc! g-qdone) (lower-fn (at g-queue (- g-qdone 1))))
+        (do (inc! g-dropdone)
+            (def t (at g-dropq (- g-dropdone 1)))
+            (if (< t 0) (lower-captures (- -1 t)) (lower-drop t))))))
+
+(defn no-args [] -> (Vec i64) (new (Vec i64)))
+(defn call-core [name str, args (Vec i64)] (call-v (fsym (core-fn name)) -1 args) (do))
+
+;; Globals reached so far run their initializers in dependency order; an initializer
+;; can reach more globals, so repeat until nothing changes.
+(defn reach-inits []
+  (drain)
+  (var before -1)
+  (while (!= before (.len g-queue))
+    (set! before (.len g-queue))
+    (for [i 0 (.len g-globorder)]
+      (def g (at g-globals (at g-globorder i)))
+      (when (.reach g) (fsym (.init g)) (do)))
+    (drain)))
+
+(defn run-init [gi i64]                                    ; store the first value of a global
+  (def g (at g-globals gi))
+  (def v (call-v (fsym (.init g)) (cls-of (.ty g)) (no-args)))
+  (st (gaddr gi) 0 v 8 A-ANY))
+
+(defn lower-main [test bool]
+  (def init (sym-add "init" "lunula.init" Y-FN))
+  (m-start (sym-add "main" "main" Y-FN) MK-MAIN T-I)
+  (def argc (param T-I)) (def argv (param T-P))
+  (st (adr-v (arg-sym "argc")) 0 (un-v U-SX32 T-I argc) 8 A-ANY)
+  (st (adr-v (arg-sym "argv")) 0 argv 8 A-ANY)
+  (when g-small (heap-reach))
+  (call-v init -1 (no-args))
+  (var code -1)
+  (if test
+      (do                                                  ; one test for each run of the program: see cmd-test
+        (def want (call-v (fsym (core-fn "test-number")) T-I (no-args)))
+        (def end (blk))
+        (set! code (vreg T-I))
+        (for [i 0 (.len g-tests)]
+          (def yes (blk)) (def next (blk))
+          (brc O-EQ want (int-v (+ i 1)) yes next 0)
+          (at-blk yes)
+          (call-v (fsym (.fun (at g-tests i))) -1 (no-args))
+          (ins M-INT code -1 -1 -1 0 0)
+          (jmp end)
+          (at-blk next))
+        (ins M-INT code -1 -1 -1 2 0)
+        (jmp end)
+        (at-blk end))
+      (do
+        (def fi (inst-fn (.get-or g-defkey "main/main" 0) (new (Vec i64)) g-nosx))
+        (when (> (.nparam (at g-fns fi)) 0) (eprintln "error: main takes no parameters; use (sys/arg i)") (sys/exit 1))
+        (set! code (call-v (fsym fi) (cls-of (.ret (at g-fns fi))) (no-args)))))
+  (call-core "flush-out" (no-args))
+  (def end (if g-check (sym-add "check end" "lunula.end" Y-FN) -1))
+  (when g-check (call-v end -1 (no-args)) (do))
+  (ins M-RET -1 (if (< code 0) (int-v 0) code) -1 -1 0 0)
+  (m-finish)
+  (reach-inits)
+  (m-start init MK-FN -1)
+  (for [i 0 (.len g-globorder)]
+    (when (and (.reach (at g-globals (at g-globorder i))) (!= (at g-globorder i) hp-base)) (run-init (at g-globorder i))))
+  (ins M-RET -1 -1 -1 -1 0 0)
+  (m-finish)
+  (when g-check (lower-check-end end)))
+
+;; ============================================================================
+;; Hot builds: a shared library plus a table the runner (tools/hot.lun) reads.
+;; ============================================================================
+
+(defn clause-key [n Node] -> str
+  (def sb (new StringBuilder))
+  (.push sb (str (.k n) ":" (.x n)))
+  (for [i 0 (.len (.kids n))] (.push sb (str "(" (clause-key (nk n i)) ")")))
+  (.finish sb))
+(defn bits-of [v (Vec bool)] -> str
+  (def sb (new StringBuilder))
+  (for [i 0 (.len v)] (.push-byte sb (if (at v i) 49 48)))
+  (.finish sb))
+;; Everything a caller was compiled to rely on. Old code may only be sent to a new
+;; function when all of it is unchanged.
+(defn interface-key [fi i64] -> str
+  (def f (at g-fns fi))
+  (def sb (new StringBuilder))
+  (.push sb (ty-name (fn-type (.ptys f) (.ret f))))
+  (for [i 0 (.len (.reqs f))] (.push sb (str " req " (clause-key (at (.reqs f) i)))))
+  (for [i 0 (.len (.enss f))] (.push sb (str " ens " (clause-key (at (.enss f) i)))))
+  (.push sb (str " keeps " (bits-of (.pesc f)) " returns " (bits-of (.pret f)) " resizes " (bits-of (.mutp f))
+                 (if (.muto f) "+" "-") (if (.fresh f) " fresh" "") " writes " (writes-of fi) " eff " (cap-names (.eff f))))
+  (.finish sb))
+(defn layout-key [t i64] -> str
+  (def ty (at g-tys t))
+  (def sb (new StringBuilder))
+  (for [i 0 (.len (.fnames ty))]
+    (.push sb (str (at (.fnames ty) i) " "))
+    (when (= (.kind ty) K-ENUM) (.push sb (str (at (.vcnt ty) i) " "))))
+  (for [i 0 (.len (.fields ty))] (.push sb (str (ty-name (at (.fields ty) i)) " ")))
+  (when (>= (.weak ty) 0) (.push sb "weak"))
+  (.finish sb))
+
+(defn hot-closure [name str, f i64] -> i64                 ; a closure () -> i64 that runs symbol f, which is being lowered now
+  (const-object (str "hot " name) (str "hot." name) f 0))
+(defn hot-wrap [name str, key str] -> i64                  ; the closure for a function of the program, or -1 if there is none
+  (def d (.get-or g-defkey key -1))
+  (when (or (< d 0) (!= (.kind (at g-defs d)) D-FN) (> (.len (.tps (at g-defs d))) 0)) (return -1))
+  (def fi (inst-fn d (new (Vec i64)) g-nosx))
+  (def f (at g-fns fi))
+  (when (> (.nparam f) 0) (return -1))
+  (def s (sym-add (str "hot fn " name) (str "hot." name ".fn") Y-FN))
+  (m-start s MK-FN T-I)
+  (param T-P)
+  (def v (call-v (fsym fi) (cls-of (.ret f)) (no-args)))
+  (ins M-RET -1 (if (or (= (.ret f) TY-I64) (= (.ret f) TY-BOOL)) v (int-v 1)) -1 -1 0 0)
+  (m-finish)
+  (hot-closure name s))
+
+(defn hot-table [name str] -> i64 (sym-add (str "hot " name) (str "hot." name) Y-REL))
+(defn put-opt [s i64, t i64] (if (< t 0) (put-word s 0) (put-addr s t)))
+
+(defn lower-hot []
+  (def tick (hot-wrap "tick" "main/tick"))
+  (def main (hot-wrap "main" "main/main"))
+  (def flush (hot-wrap "flush" "core/flush-out"))
+  (def argc (arg-sym "argc")) (def argv (arg-sym "argv"))
+  (def users (new (Vec i64)))
+  (for [i 0 (.len g-fns)]
+    (def f (at g-fns i))
+    (when (and (not (.std f)) (< (.parent f) 0) (not (str/starts-with (.name f) "init:")) (!= (.x (at g-defs (.def f))) 1))
+      (.push users i) (slot-sym i)))
+  (reach-inits)
+  (def fs (hot-table "fns")) (def gs (hot-table "globals")) (def ts (hot-table "types")) (def ss (hot-table "files"))
+  (var ng 0) (var nt 0) (var ns 0)
+  (for [i 0 (.len users)]
+    (def fi (at users i))
+    (put-addr fs (str-const (.name (at g-fns fi))))
+    (put-addr fs (str-const (interface-key fi)))
+    (put-addr fs (slot-sym fi))
+    (put-addr fs (fsym fi)))
+  (for [i 0 (.len g-globorder)]
+    (def gi (at g-globorder i))
+    (def g (at g-globals gi))
+    (when (.reach g)
+      (def s (sym-add (str "hot init " gi) (str "hot.g" ng ".fn") Y-FN))
+      (m-start s MK-FN T-I)
+      (param T-P)
+      (run-init gi)
+      (ins M-RET -1 (int-v 0) -1 -1 0 0)
+      (m-finish)
+      (put-addr gs (str-const (.name g)))
+      (put-addr gs (str-const (ty-name (.ty g))))
+      (put-word gs (if (.mut g) 1 0))
+      (put-addr gs (sym-find (str "gp " gi)))
+      (put-addr gs (global-sym gi))
+      (put-addr gs (hot-closure (str "g" ng) s))
+      (inc! ng)))
+  (for [t 0 (.len g-tys)]
+    (def k (ty-kind t))
+    (when (or (= k K-STRUCT) (= k K-ENUM))
+      (put-addr ts (str-const (ty-name t)))
+      (put-addr ts (str-const (layout-key t)))
+      (inc! nt)))
+  (for [d 0 (.len g-defs)]                                 ; an alias is part of the types that old code uses
+    (def df (at g-defs d))
+    (when (and (= (.kind df) D-ALIAS) (= (.len (.tps df)) 0))
+      (put-addr ts (str-const (str "alias " (.name df))))
+      (put-addr ts (str-const (ty-name (inst-type d (new (Vec i64)) (.sx df)))))
+      (inc! nt)))
+  (def seen (new (Map str i64)))
+  (for [i 0 (.len g-files)]
+    (def p (at g-files i))
+    (unless (or (.has seen p) (str/starts-with p (str c-lib "/std/")))
+      (.put seen p 1)
+      (put-addr ss (str-const p))
+      (inc! ns)))
+  (def top (sym-add "hot" "lunula_hot" Y-REL))
+  (set! (.pub (at m-syms top)) true)
+  (put-word top (.len users)) (put-addr top fs)
+  (put-word top ng) (put-addr top gs)
+  (put-word top nt) (put-addr top ts)
+  (put-word top ns) (put-addr top ss)
+  (put-opt top main) (put-opt top tick) (put-opt top flush)
+  (put-addr top argc) (put-addr top argv))
+
+(defn lower-program [test bool]
+  (if g-hot (lower-hot) (lower-main test))
+  (for [i 0 (.len m-fns)] (mir-check (at m-fns i))))

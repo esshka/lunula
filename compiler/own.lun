@@ -1,0 +1,417 @@
+;; own.lun — move checking, and which names can reach the same value.
+;;
+;; The verifier may trust the length of a container only while no other name can
+;; change it. A local is the only name of a value (`sole`) if the value is new and
+;; never escapes. If the analysis is not sure, there is another name (`alias`).
+;; Who releases a value is a different question: see keep.lun.
+
+;; --- use after move ------------------------------------------------------------
+
+(var mv (new (Vec bool)))
+(var mv-brk (new (Vec (Vec bool))))
+(var mv-cont (new (Vec (Vec bool))))      ; what was moved before a `continue`
+(var mv-fn 0)
+(var mv-quiet false)
+
+(defn mv-copy [] -> (Vec bool)
+  (def c (new (Vec bool)))
+  (for [i 0 (.len mv)] (.push c (at mv i)))
+  c)
+(defn mv-or [a (Vec bool), b (Vec bool)]
+  (for [i 0 (.len a)] (when (at b i) (set! (at a i) true))))
+
+(defn mv-use [n Node, id i64]
+  (when (and (at mv id) (not mv-quiet))
+    (diag (.file n) (.line n) (.col n) "use_after_move"
+          (str "`" (.name (at (.locals (at g-fns mv-fn)) id)) "` was moved by take"))))
+
+(defn mv-trip [n Node]                                     ; one trip through a loop
+  (for [i 0 (.len (.kids n))]
+    (mv-walk (nk n i))
+    (when (= i 1) (mv-or mv (at mv-cont (- (.len mv-cont) 1))))))
+
+(defn mv-walk [n Node]
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond
+    ((= k N-LOCAL) (mv-use n (.x n)))
+    ((= k N-TAKE) (mv-use n (.x n)) (set! (at mv (.x n)) true))
+    ((= k N-CLOS) (for [i 0 (.len (.ids n))] (mv-use n (at (.ids n) i))))
+    ((or (= k N-SET) (= k N-LET)) (mv-walk (nk n 0)) (set! (at mv (.x n)) false))
+    ((or (= k N-AND) (= k N-OR))
+     (mv-walk (nk n 0)) (def s (mv-copy)) (mv-walk (nk n 1)) (mv-or mv s))
+    ((= k N-IF)
+     (mv-walk (nk n 0))
+     (def s (mv-copy))
+     (mv-walk (nk n 1))
+     (def a mv)
+     (def adead (= (.ty (nk n 1)) TY-NEVER))
+     (set! mv s)
+     (when (= nn 3) (mv-walk (nk n 2)))
+     (cond ((and (= nn 3) (= (.ty (nk n 2)) TY-NEVER)) (set! mv a))
+           (adead (do))
+           (else (mv-or mv a))))
+    ((= k N-MATCH)
+     (mv-walk (nk n 0))
+     (def s (mv-copy))
+     (var acc (mv-copy))
+     (var first true)
+     (for [i 1 nn]
+       (set! mv s) (set! mv (mv-copy))
+       (def arm (nk n i))
+       (mv-walk (nk arm 0))
+       (unless (= (.ty (nk arm 0)) TY-NEVER)
+         (if first (set! acc mv) (mv-or acc mv))
+         (set! first false)))
+     (set! mv acc))
+    ((= k N-WHILE)
+     (.push mv-brk (mv-copy))
+     (def pre (mv-copy))
+     (def none (new (Vec bool)))
+     (for [i 0 (.len mv)] (.push none false))
+     (.push mv-cont none)
+     (mv-trip n)
+     (var changed false)                                   ; second trip sees moves from the first
+     (for [i 0 (.len pre)] (when (and (at mv i) (not (at pre i))) (set! changed true)))
+     (when changed (mv-trip n))
+     (.pop mv-cont)
+     (mv-or mv pre)
+     (mv-or mv (.pop mv-brk)))
+    ((= k N-BREAK) (mv-or (at mv-brk (- (.len mv-brk) 1)) mv))
+    ((= k N-CONT) (mv-or (at mv-cont (- (.len mv-cont) 1)) mv))
+    (else (for [i 0 nn] (mv-walk (nk n i))))))
+
+(defn check-moves [fi i64]
+  (def f (at g-fns fi))
+  (set! mv-fn fi)
+  (set! mv (new (Vec bool)))
+  (for [i 0 (.len (.locals f))] (.push mv false))
+  (mv-walk (.body f)))
+
+;; --- calls through function values -------------------------------------------------
+;; The whole program is known, so a call through a value of type T can only reach
+;; the functions of type T that are used as values somewhere. Their combined
+;; behaviour decides whether an argument may be kept and whether the result is fresh.
+
+(var iv-ty (new (Vec i64)))         ; function types used as values
+(var iv-fn (new (Vec i64)))         ; and a function of that type
+(var iv-seen (new (Map str i64)))
+
+(defn iv-scan [n Node]
+  (when (or (= (.k n) N-FNREF) (= (.k n) N-CLOS))
+    (def key (str (.x n)))
+    (unless (.has iv-seen key)
+      (.put iv-seen key 1)
+      (.push iv-ty (.ty n)) (.push iv-fn (.x n)) (set! (.vty (at g-fns (.x n))) (.ty n))))
+  (for [i 0 (.len (.kids n))] (iv-scan (nk n i))))
+(defn iv-keeps [t i64, i i64] -> bool
+  (when g-hot (return true))                               ; it may come from another version of the program
+  (var none true)                                          ; or from outside, as the address of a C function
+  (for [j 0 (.len iv-ty)]
+    (when (= (at iv-ty j) t)
+      (set! none false)
+      (def g (at g-fns (at iv-fn j)))
+      (when (or (at (.pesc g) i) (at (.pret g) i)) (return true))))
+  none)
+(defn iv-fresh [t i64] -> bool
+  (when g-hot (return false))
+  (var some false)
+  (for [j 0 (.len iv-ty)]
+    (when (= (at iv-ty j) t)
+      (set! some true)
+      (unless (.fresh (at g-fns (at iv-fn j))) (return false))))
+  some)
+
+;; --- escape ----------------------------------------------------------------------
+
+(def W-USE 0) (def W-ESC 1) (def W-FLOW 2) (def W-RET 3)
+(var ow-f 0)
+(var ow-tail (new (Vec i64)))       ; locals declared by the blocks we are in the tail of
+(var ow-base 0)
+(var ow-from (new (Vec i64)))       ; flow edges: local -> alias
+(var ow-to (new (Vec i64)))
+(var ow-changed false)
+(var ow-thru false)                 ; the value is derived from the local (e.g. a pointer into it)
+
+(defn ow-local [id i64] -> Local (at (.locals (at g-fns ow-f)) id))
+(defn holds-ptr [t i64] -> bool (or (is-ref t) (= t TY-PTR)))
+
+(defn in-tail [id i64] -> bool
+  (for [i ow-base (.len ow-tail)] (when (= (at ow-tail i) id) (return true)))
+  false)
+
+(defn ow-escape [id i64]
+  (def l (ow-local id))
+  (set! (.alias l) true)
+  (unless (.esc l) (set! (.esc l) true) (set! ow-changed true)))
+
+(defn ow-root [n Node, c i64, to i64]                      ; a new value position, not a block tail
+  (def b ow-base) (def t ow-thru)
+  (set! ow-base (.len ow-tail)) (set! ow-thru false)
+  (ow-walk n c to)
+  (set! ow-base b) (set! ow-thru t))
+(defn ow-through [n Node, c i64, to i64]
+  (def t ow-thru)
+  (set! ow-thru true)
+  (ow-walk n c to)
+  (set! ow-thru t))
+(defn ow-use [n Node] (ow-root n W-USE 0))
+
+(defn ow-walk [n Node, c i64, to i64]
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond
+    ((= k N-LOCAL)
+     (def id (.x n))
+     (def l (ow-local id))
+     (when (holds-ptr (.ty l))
+       (cond ((and ow-thru (!= c W-USE) (not (.param l)) (or (in-tail id) (= c W-RET))) (ow-escape id))
+             ((in-tail id) (set! (.retf l) true))
+             ((= c W-ESC) (ow-escape id))
+             ((= c W-FLOW)
+              (set! (.alias l) true)
+              (set! (.alias (ow-local to)) true)
+              (.push ow-from id) (.push ow-to to))
+             ((= c W-RET) (set! (.retf l) true))
+             (else (do)))))
+    ((= k N-CLOS)
+     (for [i 0 (.len (.ids n))]
+       (when (holds-ptr (.ty (ow-local (at (.ids n) i)))) (ow-escape (at (.ids n) i)))))
+    ((= k N-DO)
+     (def m (.len ow-tail))
+     (for [i 0 nn]
+       (def x (nk n i))
+       (if (and (= i (- nn 1)) (!= (.ty n) TY-VOID))
+           (ow-walk x c to)
+           (ow-root x W-USE 0))
+       (when (= (.k x) N-LET) (.push ow-tail (.x x))))
+     (.truncate ow-tail m))
+    ((= k N-LET)
+     (ow-root (nk n 0) W-FLOW (.x n)))
+    ((= k N-SET) (ow-root (nk n 0) W-ESC 0))
+    ((= k N-GSET) (ow-root (nk n 0) W-ESC 0))
+    ((= k N-IF)
+     (ow-use (nk n 0))
+     (ow-walk (nk n 1) c to)
+     (when (= nn 3) (ow-walk (nk n 2) c to)))
+    ((= k N-MATCH)
+     (ow-use (nk n 0))
+     (for [i 1 nn]
+       (def arm (nk n i))
+       (for [j 0 (.len (.ids arm))]                        ; the payload is still held by the matched value
+         (when (>= (at (.ids arm) j) 0) (set! (.alias (ow-local (at (.ids arm) j))) true)))
+       (ow-walk (nk arm 0) c to)))
+    ((= k N-RET) (when (= nn 1) (ow-root (nk n 0) W-RET 0)))
+    ((= k N-BECOME)
+     (def call (nk n 0))
+     (for [i 0 (.len (.kids call))] (ow-root (nk call i) W-ESC 0)))
+    ((= k N-CALL)
+     (def g (at g-fns (.x n)))
+     (for [i 0 nn]
+       (cond ((at (.pesc g) i) (ow-root (nk n i) W-ESC 0))
+             ((at (.pret g) i) (ow-through (nk n i) c to))  ; the result may alias this argument
+             (else (ow-use (nk n i))))))
+    ((= k N-ICALL)
+     (ow-use (nk n 0))
+     (for [i 1 nn]
+       (if (and (holds-ptr (.ty (nk n i))) (iv-keeps (.ty (nk n 0)) (- i 1)))
+           (ow-root (nk n i) W-ESC 0)
+           (ow-use (nk n i)))))
+    ((or (= k N-NEW) (= k N-VARIANT)) (for [i 0 nn] (ow-root (nk n i) W-ESC 0)))
+    ((= k N-FSET) (ow-use (nk n 0)) (ow-root (nk n 1) W-ESC 0))
+    ((= k N-ATSET) (ow-use (nk n 0)) (ow-use (nk n 1)) (ow-root (nk n 2) W-ESC 0))
+    ((= k N-STORE) (ow-use (nk n 0)) (ow-use (nk n 1)) (ow-root (nk n 2) W-ESC 0))
+    ((= k N-PADD) (ow-through (nk n 0) c to) (ow-use (nk n 1)))
+    ((= k N-SIDE) (ow-root (nk n 0) W-ESC 0))              ; `weak` makes one more name
+    ((= k N-CAST)
+     (if (= (.ty (nk n 0)) TY-PTR)
+         (ow-root (nk n 0) (if (is-ref (.ty n)) W-ESC W-USE) 0)
+         (ow-through (nk n 0) (if (= (.ty n) TY-PTR) c W-USE) to)))
+    (else (for [i 0 nn] (ow-use (nk n i))))))
+
+(defn ow-propagate []                                      ; an alias that escapes takes its source along
+  (var again true)
+  (while again
+    (set! again false)
+    (for [i 0 (.len ow-from)]
+      (def d (ow-local (at ow-to i)))
+      (def s (at ow-from i))
+      (def sl (ow-local s))
+      (when (and (.retf d) (.param sl) (not (.retf sl))) (set! (.retf sl) true) (set! again true))
+      (when (and (or (.esc d) (and (.retf d) (not (.param sl)))) (not (.esc sl)))
+        (ow-escape s)
+        (set! again true)))))
+
+;; Is the value of `n` a new allocation nobody else holds?
+;; ret: tail of a return, so any local that is the only name qualifies. lit: string literals count.
+(defn fresh? [n Node, ret bool, lit bool] -> bool
+  (def k (.k n))
+  (cond
+    ((= (.ty n) TY-NEVER) true)
+    ((not (is-ref (.ty n))) false)
+    ((or (= k N-NEW) (= k N-VARIANT) (= k N-CLOS)) true)
+    ((= k N-TAKE) (not (.alias (ow-local (.x n)))))
+    ((= k N-CALL) (.fresh (at g-fns (.x n))))
+    ((= k N-ICALL) (iv-fresh (.ty (nk n 0))))
+    ((= k N-CAST) (and (= (.ty (nk n 0)) TY-PTR) (= (.x n) 0)))
+    ((= k N-STR) lit)
+    ((= k N-LOCAL) (and (.sole (ow-local (.x n))) (or ret (in-tail (.x n)))))
+    ((= k N-IF) (and (fresh? (nk n 1) ret lit) (fresh? (nk n 2) ret lit)))
+    ((= k N-MATCH)
+     (for [i 1 (.len (.kids n))] (unless (fresh? (nk (nk n i) 0) ret lit) (return false)))
+     true)
+    ((= k N-DO)
+     (def m (.len ow-tail))
+     (def nn (.len (.kids n)))
+     (for [i 0 nn] (when (= (.k (nk n i)) N-LET) (.push ow-tail (.x (nk n i)))))
+     (def r (and (> nn 0) (fresh? (nk n (- nn 1)) ret lit)))
+     (.truncate ow-tail m)
+     r)
+    (else false)))
+
+(defn fresh-root [n Node, lit bool] -> bool
+  (def b ow-base)
+  (set! ow-base (.len ow-tail))
+  (def r (fresh? n false lit))
+  (set! ow-base b)
+  r)
+
+(defn has-alloc-leaf [n Node] -> bool                      ; some tail is not a literal
+  (def k (.k n))
+  (cond ((or (= k N-STR) (= (.ty n) TY-NEVER)) false)
+        ((= k N-IF) (or (has-alloc-leaf (nk n 1)) (has-alloc-leaf (nk n 2))))
+        ((= k N-MATCH)
+         (for [i 1 (.len (.kids n))] (when (has-alloc-leaf (nk (nk n i) 0)) (return true)))
+         false)
+        ((= k N-DO) (and (> (.len (.kids n)) 0) (has-alloc-leaf (nk n (- (.len (.kids n)) 1)))))
+        (else true)))
+
+(var rl-bad 0) (var rl-alloc 0)
+
+(defn ow-leaf [n Node]                                     ; a returned expression
+  (def b ow-base)
+  (set! ow-base (.len ow-tail))
+  (when (is-ref (.ty n))
+    (unless (fresh? n true true) (inc! rl-bad))
+    (when (has-alloc-leaf n) (inc! rl-alloc)))
+  (set! ow-base b))
+
+(defn own-walk [n Node]
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond
+    ((= k N-LET)
+     (def init (nk n 0))
+     (own-walk init)
+     (def l (ow-local (.x n)))
+     (when (is-ref (.ty l))
+       (def f (fresh-root init (or (.mut l) (has-alloc-leaf init))))
+       (unless f (set! (.alias l) true))
+       (def o (and f (not (.taint l)) (not (.esc l))))
+       (when (!= o (.sole l)) (set! (.sole l) o) (set! ow-changed true))))
+    ((= k N-SET)
+     (own-walk (nk n 0))
+     (def l (ow-local (.x n)))
+     (when (and (is-ref (.ty l)) (not (fresh-root (nk n 0) true)) (not (.taint l))) (set! (.taint l) true) (set! ow-changed true)))
+    ((= k N-RET) (when (= nn 1) (own-walk (nk n 0)) (ow-leaf (nk n 0))))
+    ((= k N-BECOME)
+     (def call (nk n 0))
+     (for [i 0 (.len (.kids call))] (own-walk (nk call i)))
+     (when (is-ref (.ty call))
+       (inc! rl-alloc)
+       (unless (if (= (.k call) N-CALL) (.fresh (at g-fns (.x call))) (iv-fresh (.ty (nk call 0)))) (inc! rl-bad))))
+    (else (for [i 0 nn] (own-walk (nk n i))))))
+
+(defn own-returns [fi i64]                                 ; does every return hand over a fresh value?
+  (def f (at g-fns fi))
+  (set! rl-bad 0) (set! rl-alloc 0)
+  (own-walk (.body f))
+  (when (is-ref (.ret f)) (ow-leaf (.body f)))
+  (def r (and (= rl-bad 0) (> rl-alloc 0)))
+  (when (and (.fresh f) (not r)) (set! (.fresh f) false) (set! ow-changed true)))
+
+;; Does n itself run code that this function does not name? C code of the user can call back
+;; if the program gave it the address of a function, and a wasm host can call each export.
+(var g-callback false)
+(defn runs-unknown [n Node] -> bool
+  (def k (.k n))
+  (or (= k N-ICALL) (= k N-SWITCH) (and (= k N-EXT) g-callback (not (.std (at g-exts (.x n)))))))
+(defn find-callbacks [n Node]
+  (def k (.k n))
+  (when (or (and (= k N-CAST) (= (.ty n) TY-PTR) (= (ty-kind (.ty (nk n 0))) K-FN))
+            (and (= k N-STORE) (= (ty-kind (.ty (nk n 2))) K-FN)))
+    (set! g-callback true))
+  (for [i 0 (.len (.kids n))] (find-callbacks (nk n i))))
+
+;; which container parameters may change length; muto: anything else might
+(defn mut-target [f Fn, n Node]
+  (def t (.ty n))
+  (when (or (is-vec t) (is-bytes t) (is-ref t))
+    (if (= (.k n) N-LOCAL)
+        (do (def l (at (.locals f) (.x n)))
+            (cond ((and (.param l) (< (.x n) (.nparam f)))
+                   (unless (at (.mutp f) (.x n)) (set! (at (.mutp f) (.x n)) true) (set! ow-changed true)))
+                  ((or (.alias l) (.esc l)) (mut-other f))
+                  (else (do))))
+        (unless (or (= (.k n) N-NEW) (= (.k n) N-CALL) (= (.k n) N-STR)) (mut-other f)))))
+
+;; A drop runs with no call in the code, so types whose drop may resize a container are listed here.
+(var ow-resz (new (Vec bool)))
+(var ow-any-resz false)
+(defn find-resizing-drops []
+  (.clear ow-resz)
+  (set! ow-any-resz false)
+  (def bad (new (Vec i64)))
+  (for [t 0 (.len g-tys)]
+    (def d (if (= (ty-kind t) K-STRUCT) (method-inst t "drop") -1))
+    (when (and (>= d 0) (.muto (at g-fns d))) (set! ow-any-resz true) (bit-add bad t) (do)))
+  (for [t 0 (.len g-tys)] (.push ow-resz (and ow-any-resz (bits-meet (.holds (at g-tys t)) bad)))))
+(defn has-resizing-drop [n Node] -> bool                   ; is there a value of such a type in this code?
+  (unless ow-any-resz (return false))
+  (when (and (>= (.ty n) 0) (at ow-resz (.ty n))) (return true))
+  (for [i 0 (.len (.kids n))] (when (has-resizing-drop (nk n i)) (return true)))
+  false)
+(defn mut-other [f Fn] (unless (.muto f) (set! (.muto f) true) (set! ow-changed true)))
+
+(defn mut-walk [f Fn, n Node]
+  (def k (.k n))
+  (cond
+    ((and (= k N-FSET) (or (is-vec (.ty (nk n 0))) (is-bytes (.ty (nk n 0))))) (mut-target f (nk n 0)))
+    ((or (= k N-SWITCH) (= k N-EXT)) (when (runs-unknown n) (mut-other f))) ; other code runs before this function continues
+    ((= k N-ICALL)
+     (mut-other f)
+     (for [i 1 (.len (.kids n))] (mut-target f (nk n i))))
+    ((= k N-CALL)
+     (def g (at g-fns (.x n)))
+     (when (.muto g) (mut-other f))
+     (for [i 0 (.len (.kids n))] (when (at (.mutp g) i) (mut-target f (nk n i)))))
+    (else (do)))
+  (for [i 0 (.len (.kids n))] (mut-walk f (nk n i))))
+
+(defn find-names []
+  (for [i 0 (.len g-fns)] (iv-scan (.body (at g-fns i))))
+  (set! g-callback (= g-target "wasm32"))
+  (for [i 0 (.len g-fns)] (unless (.std (at g-fns i)) (find-callbacks (.body (at g-fns i)))))
+  (find-holds)
+  (set! ow-changed true)
+  (while ow-changed
+    (set! ow-changed false)
+    (find-resizing-drops)
+    (for [i 0 (.len g-fns)] (own-pass i))))
+
+(defn own-pass [fi i64]
+  (def f (at g-fns fi))
+  (set! ow-f fi)
+  (.clear ow-from) (.clear ow-to) (.clear ow-tail)
+  (set! ow-base 0)
+  (ow-walk (.body f) (if (= (.ret f) TY-VOID) W-USE W-RET) 0)
+  (ow-propagate)
+  (for [i 0 (.nparam f)]
+    (def l (at (.locals f) i))
+    (when (and (.esc l) (not (at (.pesc f) i))) (set! (at (.pesc f) i) true) (set! ow-changed true))
+    (when (and (.retf l) (not (at (.pret f) i))) (set! (at (.pret f) i) true) (set! ow-changed true)))
+  (.clear ow-tail)
+  (set! ow-base 0)
+  (own-returns fi)
+  (when (has-resizing-drop (.body f)) (mut-other f))
+  (mut-walk f (.body f)))

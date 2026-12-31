@@ -1,0 +1,329 @@
+# The Lunula language
+
+Commas are whitespace. `;` starts a comment, `#_` skips one form, `#| |#` skips a block.
+
+## Definitions
+
+```lisp
+(def LIMIT 100)                       ; constant
+(var counter 0)                       ; mutable global
+(defn add [a i64, b i64] -> i64 (+ a b))
+(defn- helper [] (println "private to this module"))
+(defstruct Point [x i64, y i64])
+(defenum Shape Dot (Circle f64) (Rect f64 f64))
+(deftype Names (Vec str))             ; alias
+(impl Point (defn sum [self] -> i64 (+ self.x self.y)))
+(deftest "adds" (assert= (add 1 2) 3))
+```
+
+A function without `->` returns nothing. The last expression is the result.
+
+## Types
+
+`i64` `f64` `bool` `str` `Ptr`, `(Vec T)` `Bytes` `(Map K V)` `(Heap T)` `StringBuilder`
+`Arena` `(Option T)` `(Result T E)` `(Weak T)`, structs, enums, and `(fn [A B] R)`.
+Nothing converts implicitly: use `(as f64 n)`. `u8`, `i32` and `u32` in `as` truncate to that width.
+Integer arithmetic wraps. Struct values are references.
+
+## Locals and control flow
+
+```lisp
+(def a 1)  (var b 2)                  ; to the end of the enclosing body
+(let [x 1, mut y 2] ...)              ; scoped
+(set! b 3) (+= b 1) (inc! b) (set! p.x 9) (set! (at v 0) 7)
+
+(if c a b)  (when c ...)  (unless c ...)  (cond (test ...) (else ...))
+(while c ...)  (loop ...)  (for [i 0 n] ...)  (for [i 0 :through n] ...)
+(each [x xs] ...)  (each [i x xs] ...)  (break) (continue) (return x)
+(match s ((Circle r) ...) (Dot ...) (_ ...))      ; must cover every variant
+(match n (0 "zero") (_ "many"))                   ; literals need a final _
+(become (f x))                                    ; guaranteed tail call, also of a function value
+(try! e)  (some! e)                               ; unwrap, or return the Err / None
+(ignore e)                                        ; run e and forget its value
+(-> x (f 1) .len)
+```
+
+`(.field x)` or `x.field` reads a field (`x` a local or global), `(.method x args)` calls a method, `(at v i)` indexes.
+`(.get m k)`, `(.get-or m k d)` and `(.put m k v)` use a `Map`. To change a value with one search, ask for its place:
+`(def e (.entry counts word 0)) (+= (at counts.vals e) 1)`.
+`(fn [x i64] -> i64 ...)` is a closure; it captures by copy. As an argument, it can leave out the types that the
+function already knows: `(.map xs (fn [x] (* x 2)))`. A function with `-> never` must not reach its end.
+A `Result` that nobody uses is an error, because a failure would be lost: use `match` or `try!`, or say `(ignore e)`.
+
+## Tests
+
+`lunula test a.lun src/` runs each `(deftest "name" ...)` of these files, and of the `.lun` files in these folders and the folders inside
+them. Folders whose name starts with a dot are left out. Each test is a run of its own: it starts with new globals, and if it stops or
+crashes, the others still run. The last line has the counts. The status is 1 if a test failed, if a file does not compile, or if there
+was no test.
+
+## Format
+
+`lunula fmt a.lun src/` writes these files, and the `.lun` files in these folders, in one format, and prints the name of each file that it changed.
+`lunula fmt --check` writes nothing: it prints the files that differ, and its status is then 1. A second run changes nothing.
+
+You choose the line breaks; `fmt` sets the rest:
+
+```lisp
+(defn sign [n i64] -> str         ; a form with a body, such as defn, when, let, for: 2 columns
+  (cond ((< n 0) (println "neg")
+                 "-")             ; a clause of cond or match: below its second element, or 1 column if there is none
+        ((= n 0)
+         "0")
+        (else (str "+"            ; other calls: below the first argument, or 2 columns if there is none
+                   (f [1 2
+                       3])))))    ; in [ ]: 1 column
+```
+
+- A clause of `handle` is a form with a body: `(ask [q] k` and 2 columns.
+- A macro with `& body` is a form with a body too, but only in the file that defines it.
+- There is one space between two elements, and none after `(`, `[` and `'`, or before `)`, `]` and `,`. So columns inside a line are not kept.
+- A comment after code stays in its column, or goes one space after the code if that is longer. A comment on the line below it, in the same column, stays there too.
+- There is at most one empty line in a row, no space at the end of a line, and one newline at the end of the file.
+- Strings, characters and `#| |#` comments do not change. Forms after `#_` get the same format as other code.
+
+If a file has an open bracket, an open string or another error of this kind, `fmt` prints the place, does not change the file, and continues with
+the next one. Its status is then 1.
+
+## Generics
+
+```lisp
+(defstruct (Pair A B) [first A, second B])
+(defn (largest T) [a T, b T] -> T (if (> a b) a b))
+(largest 1 2)                         ; inferred
+((inst largest f64) 1.0 2.0)          ; spelled out
+(the (Option i64) None)               ; give an expression a type
+```
+
+Each use is compiled separately for its types.
+
+## Printing
+
+`(str a b ...)`, `print`, `println`, `eprintln` take any mix of strings, numbers and booleans, plus
+types with a `(defn show [self] -> str ...)` method.
+
+## Contracts
+
+`:requires` and `:ensures` take comparisons between integers, parameters, fields and lengths, joined
+with `and`; `result` is the return value. They are checked at compile time and cost nothing at run
+time. The same prover removes bounds and divide-by-zero checks it can justify; the others stay and
+stop the program with a location. `lunula verify` shows the counts.
+
+The prover is an abstract interpreter over the integer octagon domain (Miné): a 2n x 2n
+difference-bound matrix holding constraints `±x ±y <= c`, kept strongly closed and tight, with joins,
+widening and one narrowing step for loops. It follows integer locals, the lengths of containers, and fields.
+43 of them fit in one run. In a larger function, each check gets the variables that it depends on, in up to 16 runs.
+Constants beyond 10^15 are unknown.
+
+It tracks sums and differences of two variables, through branches and loops, and never assumes
+arithmetic did not overflow. It does not track elements of a container. When it
+cannot see something, test it: `(when (> d 0) (safe-div n d))`.
+
+**Fields.** Facts about `p.n`, `p.inner.n` and `(.len p.items)` work as for locals, if `p` is a local or a parameter:
+
+```lisp
+(defstruct Grid [n i64, cells (Vec i64)])
+(defn make-grid [n i64] -> Grid
+  :requires (>= n 0)
+  :ensures (and (= result.n n) (= (.len result.cells) n))
+  (def v (new (Vec i64)))
+  (for [i 0 n] (.push v 0))
+  (Grid :n n :cells v))
+(defn get [g Grid, i i64] -> i64
+  :requires (and (>= i 0) (< i g.n) (<= g.n (.len g.cells)))
+  (at g.cells i))
+```
+
+Two names can reach one struct. So the prover forgets what it knew about a field `n` when
+
+- the program sets `n` of another value of the same type,
+- it calls a function that can set this field, also through other calls, or a function value,
+- it performs an effect.
+
+A function can say what it leaves behind: `(defn reset [g Grid] :ensures (= g.n 0) (set! g.n 0))`. This also works if it returns nothing.
+There are no facts about a field that a `drop` in the same function can change, and none about a struct that the program also uses
+through a `Ptr`.
+
+**When a proof fails**, the message says what is known at this place, and which fact is missing:
+
+```
+f.lun:2:32: error[unproved_check]: cannot prove this index is below the length; test it first or add :requires
+  = known:   i >= 0; (.len v) >= 0; i <= (.len v)
+  = missing: (< i (.len v))
+```
+
+**Strict mode.** With `--strict` (on `check`, `verify` and `build`), an index or divisor in your code that
+is not proved is a compile error instead of a runtime check. `pop`, `last`, `insert`, `remove` and
+`Bytes/zeroed` must be proved valid too. Test outside data once where it enters, then state what you
+know with `:requires`. Your own functions can have such a clause: `:strict-requires` is enforced only in
+strict mode. Still checked while running: `assert`, `panic`, `(.pop heap)`, arenas and running out of memory.
+
+## Capabilities
+
+`:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args net/Connect ffi/Raw` limits what a
+function may reach, including through everything it calls. Calling an unknown function
+value counts as unknown and is refused. A `drop` counts where a value is released, and each use of a
+`Ptr` needs `ffi/Raw`. Printing and reading the clock are always allowed. A
+wrapper around C code can state its effect with `:performs [fs/Read]`, which is trusted.
+
+`(defcap Db read write)` declares capabilities of your own: `Db/read`, `Db/write`, and `Db` for both. A function
+needs one if it says `:performs [Db/read]`. With `:gives [Db/read]`, a function provides it to the code in its first argument.
+
+## Effects
+
+An effect is a set of operations without an answer. The nearest `handle` around the call gives the answer:
+
+```lisp
+(use std/effect [defeffect handle resume])
+(defeffect Gen (yield [x i64]))
+(defeffect Ask (ask [q str] -> i64) (stop [why str] -> never))
+
+(defn count-to [n i64] :with [Gen]
+  (for [i 0 n] (yield i)))
+
+(handle (count-to 1000)
+  (yield [x] k                          ; k is the rest of count-to
+    (println x)
+    (when (< x 3) (resume k))))         ; prints 0 1 2 3. Without `resume`, the rest never runs
+
+(handle (+ (ask "a") (ask "b"))
+  (return [sum] (str "sum " sum))       ; optional: what to do with the result of the body
+  (ask [q] k (resume k 21))             ; the answer of `ask`
+  (stop [why] _ why))                   ; the type of all clauses is the type of the `handle`
+```
+
+- `(resume k v)` gives the result of the rest of the body, with the same handler around it. Code can follow it.
+  If it is the last thing in a clause, a loop of operations needs no more stack.
+- `k` is a value of type `(effect/Cont A R)`: store it, give it away, resume it later. It runs at most one time;
+  a second `resume` stops the program.
+- An operation is a capability, `Gen/yield`, and `Gen` stands for all of its operations. `handle` provides what its clauses
+  name. `main` must not need any: `unhandled_effect`.
+- A clause runs outside of its `handle`, so an operation in it goes to the next handler.
+- If nobody resumes `k`, its stack is freed when `k` goes out of scope, but the values that the stopped code owns are not, and
+  their `drop` does not run.
+- If the body never returns, give it a type: `(handle (the i64 (loop ...)) ...)`.
+- Effects have no type parameters. They are not available on wasm32.
+
+## Memory
+
+There is no garbage collector, and you do not write who owns a value: the compiler finds it out from the whole program.
+A value goes away when its last owner does, together with everything in it:
+
+- a local goes out of scope, on every path: also with `return`, `break` and `try!`;
+- a field, an element or a global gets a new value;
+- an element leaves its container (`pop`, `remove`, `clear` ...) and nobody takes it.
+
+```lisp
+(def all [(User "ann" [1 2]) (User "bob" [3])])
+(set! (at all 0) (User "eve" [4]))        ; ann, her name and her Vec go away now
+(def u (at all 1))                        ; u only looks at bob
+(.clear all)                              ; ... but it is used below, so bob stays until the end of the scope
+(println u.name)
+```
+
+- A value with one owner costs nothing extra. If the program keeps a value in two places at once, the compiler gives its type a
+  count of its owners, like `Rc` in Rust. Strings, enums and closures always have room for it.
+- Values that own each other in a circle never go away. Make one of the references a [weak](#weak-references) one.
+- `(take x)` gives a value away early; using `x` afterwards is a compile error.
+- A type can define `(defn drop [self] ...)`, for example to close a file. It runs before the parts of the value go away, and you
+  cannot call it. If it stores `self`, the value stays, and `drop` runs again at its next end.
+- A closure that lives longer than the function that made it owns what it captures.
+- A long list needs no stack to go away, but a deep chain through a `Vec` needs some for each level.
+- To exchange two elements, `(.swap v i j)` is faster than two `set!`. `(.swap-remove v i)` takes an element out and fills its
+  place with the last one.
+- Never released: values that a stopped computation owns (see [Effects](#effects)), a value after an address inside it was stored,
+  and a closure that is called with `become` and was made in the same function.
+
+### Weak references
+
+`(weak x)` is a reference that does not own `x`. `(.get w)` gives `(Some x)` as long as somebody owns `x`, and `None` after that.
+So a tree can know the way up, and still goes away with its root:
+
+```lisp
+(defstruct Node [name str, up (Weak Node), kids (Vec Node)])
+(defn node [name str] -> Node (Node name (new (Weak Node)) (new (Vec Node)))) ; (new (Weak T)) refers to nothing
+(defn add [parent Node, kid Node] (set! kid.up (weak parent)) (.push parent.kids kid))
+(defn path [n Node] -> str (match (.get n.up) ((Some p) (str (path p) "/" n.name)) (None n.name)))
+```
+
+- While you use what `.get` gave, it belongs to you too, so it stays.
+- `x` is a struct. If a program uses `weak` with a type, each value of this type has one more word.
+
+### Raw memory
+
+`raw/...`, `extern` and casting to or from `Ptr` are outside these guarantees:
+
+- `(raw/store p i x)` gives `x` to the memory. `(raw/take T p i)` gives it back, and `(raw/load T p i)` only looks at it. A type
+  that keeps values behind a `Ptr` must take all of them back in its `drop`. `(raw/ref? T)` tells if `T` is a type with owners.
+- `(raw/ref T p)` is the `T` at the address `p`, which somebody else owns.
+- If a program makes a struct with `(as T ptr)`, it manages the memory of all values of type `T`: nothing releases them.
+- C code must not `free` memory that Lunula allocated.
+
+## Macros
+
+A macro is a function from code to code, run by the compiler:
+
+```lisp
+(defmacro my-or [a b] `(let [t# ~a] (if t# t# ~b)))       ; t# gets a fresh name each time
+(comptime (defn fact [n] (if (< n 2) 1 (* n (fact (- n 1))))))
+(defmacro const-fact [n] (fact n))                          ; (const-fact 10) is just 3628800
+```
+
+Templates nest as in Scheme: inside an inner quasiquote, `~~x` reaches the outer level.
+
+Compile-time code has `list cons first second last rest nth count concat map filter reduce reverse
+range partition take-n drop symbol gensym str name = < + - * / % not error read-file` and the usual
+`if cond let do fn and or`. `(error "...")` reports at the call site. `lunula expand` shows results.
+
+## Modules
+
+```lisp
+(use shapes)                 ; ./shapes.lun, as shapes/area
+(use lib/shapes :as s)       ; s/area
+(use ops [twice])            ; twice, unprefixed; macros too
+```
+
+Standard modules load on first use, no `use` needed: `str fs sys time math json sort hash crypto enc
+net ui lisp hot effect`. Each file in `std/` is short and is its own reference.
+
+## Hot reload
+
+`lunula watch app.lun` compiles the program, runs it, and swaps new code into the running process each
+time you save the file or a module it uses. Building happens in the background, so the program does not
+pause. A build that fails changes nothing.
+
+```lisp
+(var frames 0)                          ; survives reloads
+(def COLORS ["red" "blue"])             ; takes its new value
+(defn main [] (println "runs once"))
+(defn tick [] (inc! frames))            ; called about every 10 ms; may return false to stop
+```
+
+A program with its own loop calls `(hot/poll)` in it instead of defining `tick`; in normal builds that
+does nothing. With neither, `main` runs again after each change.
+
+- `var` keeps its value even if you edit its initial value. `def` is updated.
+- Code already running, and closures it stored, call the new version of a function only if its types,
+  contracts, capabilities and use of memory are unchanged. Otherwise they keep the old one, and a
+  message says so. New code always uses new versions.
+- Changing the fields of a struct or enum restarts the program and loses its state, because existing
+  objects have the old layout.
+- A crash stops the program; it starts again after the next save.
+- Old versions stay loaded, all values are counted, and `become` does not release what it passes on, so use it for
+  development. It needs a system with `dlopen`, and does not apply to wasm32.
+
+## C and WebAssembly
+
+```lisp
+(extern getpid [] -> i32)
+(extern (c-puts "puts") [Ptr] -> i32)          ; rename; `&` at the end of the args means variadic
+(c-puts (core/cstr "hi"))
+```
+
+With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s
+are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `env.lunula_dom` if it uses `ui`, and each
+`extern` that it calls. A failure prints its message and then traps. Floats print with up to 9 decimals.
+`web/host.js` is a ready browser host, and `web/app.html` is a page for it.
+
+`fs`, `sys` and `net` call C functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in
+memory. The [tutorial](TUTORIAL.md) uses it to run programs, and the compiler itself, in a browser.

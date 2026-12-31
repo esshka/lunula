@@ -1,0 +1,176 @@
+;; memory.lun — when values go away. `gone` counts the runs of a `drop`. Run: lunula test tests/memory.lun
+;; With LUNULA_HEAP=check the program also stops if a block is never released.
+(use std/effect [defeffect handle resume])
+
+(var gone 0)
+(defstruct Res [n i64])
+(impl Res (defn drop [self] (+= gone self.n)))
+(defn count [f (fn [] void)] -> i64 (set! gone 0) (f) gone) ; what goes away while f runs
+
+(defstruct Pair [a Res, b Res])
+(defstruct Node [name str, r Res, kids (Vec Node)])
+(defenum Shape (Full Res) Empty (Both Res Res))
+(defn pair [] -> Pair (Pair (Res 1) (Res 10)))
+(defn node [n i64] -> Node (Node (str "n" n) (Res n) (new (Vec Node))))
+
+(deftest "a struct releases its fields, a Vec its elements"
+  (assert= (count (fn [] (def p (pair)) (assert= p.a.n 1))) 11)
+  (assert= (count (fn [] (def v [(pair) (pair) (pair)]) (assert= (.len v) 3))) 33)
+  (assert= (count (fn [] (def m (new (Map str Pair))) (.put m "x" (pair)) (.put m "y" (pair)))) 22)
+  (assert= (count (fn [] (def t (node 1)) (.push t.kids (node 2)) (.push (.kids (at t.kids 0)) (node 4)))) 7)
+  (assert= (count (fn [] (def o (Some (pair))) (assert (.some? o)))) 11))
+
+(deftest "a new value replaces the old one at once"
+  (def p (pair))
+  (assert= (count (fn [] (set! p.a (Res 5)))) 1)
+  (assert= (count (fn [] (set! p.a (Res 7)))) 5)
+  (def v [(Res 1) (Res 2)])
+  (assert= (count (fn [] (set! (at v 1) (Res 4)))) 2)
+  (def m (new (Map i64 Res)))
+  (.put m 1 (Res 3))
+  (assert= (count (fn [] (.put m 1 (Res 6)))) 3)
+  (assert= (count (fn [] (.entry m 1 (Res 9)) (do))) 9))   ; the key exists, so the new value goes away
+
+(deftest "what leaves a container goes away, or belongs to who took it"
+  (def v [(Res 1) (Res 2) (Res 4) (Res 8)])
+  (assert= (count (fn [] (.pop v) (do))) 8)
+  (assert= (count (fn [] (def x (.pop v)) (assert= gone 0) (assert= x.n 4))) 4)
+  (assert= (count (fn [] (.remove v 0) (do))) 1)
+  (assert= (count (fn [] (.push v (Res 16)) (.push v (Res 32)) (.truncate v 1))) 48)
+  (assert= (count (fn [] (.clear v))) 2)
+  (def m (new (Map str Res)))
+  (.put m "a" (Res 1)) (.put m "b" (Res 2)) (.put m "c" (Res 4))
+  (assert= (count (fn [] (.remove m "a") (do))) 1)
+  (assert= (.n (at m.vals 0)) 4)
+  (assert= (count (fn [] (.clear m))) 6))
+
+(deftest "a value in two places goes away once, after the last of them"
+  (def a (new (Vec Res))) (def b (new (Vec Res)))
+  (assert= (count (fn [] (def r (Res 1)) (.push a r) (.push b r) (.push b r))) 0)
+  (assert= (count (fn [] (.clear a))) 0)
+  (assert= (count (fn [] (.pop b) (do))) 0)
+  (assert= (count (fn [] (.pop b) (do))) 1)
+  (assert= (count (fn [] (def p (pair)) (def q (Pair p.b p.a)) (assert= q.a.n 10))) 11))
+
+(deftest "a local keeps its value when the container changes"
+  (def v [(Node "first" (Res 1) (new (Vec Node)))])
+  (def n (at v 0))
+  (def s n.name)
+  (set! (at v 0) (node 2))
+  (set! n.name "other")
+  (assert= s "first") (assert= n.name "other") (assert= n.r.n 1)
+  (var cur (node 1))
+  (.push cur.kids (node 2))
+  (set! cur (at cur.kids 0))                                ; the parent goes away, the child stays
+  (assert= cur.name "n2"))
+
+(defn early [v (Vec i64), i i64] -> i64
+  (def p (pair))
+  (when (= i 0) (return 0))
+  (for [k 0 (.len v)] (def r (Res 100)) (when (= k i) (return k)) (when (= k 5) (break)))
+  -1)
+(defn fail? [bad bool] -> (Result Res str) (if bad (Err "bad") (Ok (Res 1))))
+(defn two [bad bool] -> (Result Pair str) (Ok (Pair (try! (fail? false)) (try! (fail? bad)))))
+(deftest "return, break and try! release what is in use"
+  (assert= (count (fn [] (early [1 2 3] 0) (do))) 11)
+  (assert= (count (fn [] (early [1 2 3] 1) (do))) 211)
+  (assert= (count (fn [] (early [1 2 3 4 5 6 7 8] 9) (do))) 611)
+  (assert= (count (fn [] (ignore (two false)))) 2)
+  (assert= (count (fn [] (ignore (two true)))) 1))
+
+(deftest "match takes a new value apart, and leaves a stored one"
+  (assert= (count (fn [] (match (Full (Res 1)) ((Full r) (assert= gone 0)) (_ (do))))) 1)
+  (assert= (count (fn [] (match (Both (Res 1) (Res 2)) ((Both _ r) (assert= gone 1)) (_ (do))))) 3)
+  (assert= (count (fn [] (match (Both (Res 1) (Res 2)) (Empty (do)) (_ (assert= gone 3))))) 3)
+  (def s (Full (Res 1)))
+  (def v (new (Vec Res)))
+  (assert= (count (fn [] (match s ((Full r) (.push v r)) (_ (do))))) 0)
+  (assert= (count (fn [] (.clear v))) 0)
+  (match s ((Full r) (assert= r.n 1)) (_ (do))))
+
+(defn adder [r Res] -> (fn [i64] i64) (fn [x i64] -> i64 (+ x r.n)))
+(var kept (new (Vec (fn [i64] i64))))
+(deftest "a closure that lives longer owns what it captures"
+  (assert= (count (fn [] (def f (adder (Res 1))) (assert= (f 1) 2) (assert= gone 0))) 1)
+  (assert= (count (fn [] (def r (Res 2)) (.push kept (adder r)) (.push kept (fn [x i64] -> i64 (- x r.n))))) 0)
+  (assert= ((at kept 1) 5) 3)
+  (assert= (count (fn [] (.pop kept) (do))) 0)
+  (assert= (count (fn [] (.pop kept) (do))) 2)
+  (def r (Res 4))
+  (assert= (count (fn [] (def g (fn [] -> i64 r.n)) (assert= (g) 4))) 0)) ; this one only borrows
+
+(var last (Res 0))
+(deftest "globals, take and a drop that changes a global"
+  (assert= (count (fn [] (set! last (Res 3)))) 0)
+  (assert= (count (fn [] (set! last (Res 5)))) 3)
+  (assert= (count (fn [] (def r (Res 1)) (take r) (assert= gone 1))) 1)
+  (assert= (count (fn [] (def r (Res 1)) (def l last) (set! last r) (assert= l.n 5) (assert= gone 0))) 5))
+
+(defn sum [n i64, acc (Vec i64)] -> i64                     ; the arguments of a tail call belong to the call
+  (when (= n 0) (return (.fold acc 0 (fn [a i64, b i64] -> i64 (+ a b)))))
+  (def next (.map acc (fn [x i64] -> i64 (+ x 1))))
+  (become (sum (- n 1) next)))
+(deftest "sort, swap, heap, tail calls"
+  (def v (.map [3 1 2] (fn [n i64] -> Node (node n))))
+  (assert= (count (fn [] (sort/by v (fn [a Node, b Node] -> bool (< a.r.n b.r.n))) (swap! (at v 0) (at v 2)) (.reverse v))) 0)
+  (assert= (str (.name (at v 0)) (.name (at v 1)) (.name (at v 2))) "n1n2n3")
+  (def h (new (Heap str)))
+  (each [s ["b" "d" "a" "c"]] (.push h (str s s)))
+  (assert= (str (.pop h) (.pop h) (.pop h) (.pop h)) "ddccbbaa")
+  (assert= (sum 10 [1 2 3]) 36))
+
+(defeffect Give (give [r Res] -> Res))
+(deftest "values that an operation takes and gives back"
+  (assert= (count (fn [] (handle (do (def r (give (Res 1))) (assert= r.n 10)) (give [r] k (resume k (Res (* r.n 10))))))) 11))
+
+(defeffect Stop (stop []))
+(var stopped (new (Vec (effect/Cont void i64))))
+(deftest "a clause keeps what it captured, also when its handler goes away"
+  (handle (do (stop) 1) (stop [] k (.push stopped k) 0)) (do)
+  (def r (Res 5))
+  (assert= (handle (do (stop) 1) (stop [] k (take k) (.clear stopped) (assert= r.n 5) r.n)) 5))
+
+(defstruct Cell [r Res, next (Option Cell)])
+(deftest "a long list goes away without a deep stack"
+  (assert= (count (fn []
+                    (var l (the (Option Cell) None))
+                    (for [i 0 1000000] (set! l (Some (Cell (Res 1) l))))
+                    (assert (.some? l)))) 1000000))
+
+;; A reference that does not own its value
+(defstruct Tree [name str, r Res, up (Weak Tree), kids (Vec Tree)])
+(defn tree [name str, n i64] -> Tree (Tree name (Res n) (new (Weak Tree)) (new (Vec Tree))))
+(defn add-kid [t Tree, k Tree] (set! k.up (weak t)) (.push t.kids k))
+(defn path [t Tree] -> str (match (.get t.up) ((Some p) (str (path p) "/" t.name)) (None t.name)))
+(deftest "a tree whose nodes know their parent goes away"
+  (assert= (count (fn []
+                    (def root (tree "a" 1))
+                    (def b (tree "b" 10)) (def c (tree "c" 100))
+                    (add-kid root b) (add-kid b c)
+                    (assert= (path c) "a/b/c")
+                    (assert= (path (at (.kids (at root.kids 0)) 0)) "a/b/c"))) 111)
+  (def b (tree "b" 1))
+  (assert= (count (fn [] (def root (tree "a" 2)) (add-kid root b) (assert= (path b) "a/b"))) 2)
+  (assert= (path b) "b"))                                  ; its parent is gone
+
+(deftest "weak gives None as soon as the last owner goes away"
+  (def none (new (Weak Res)))
+  (assert (not (.some? (.get none))))
+  (def v [(Res 1) (Res 2)])
+  (def w (weak (at v 0))) (def u (weak (at v 0)))
+  (match (.get w) ((Some r) (assert= r.n 1)) (None (assert false)))
+  (assert= (count (fn [] (.remove v 0) (do))) 1)
+  (assert (not (.some? (.get w)))) (assert (not (.some? (.get u))))
+  (def x (weak (at v 0)))
+  (assert= (count (fn [] (match (.get x) ((Some r) (.clear v) (assert= gone 0) (assert= r.n 2)) (None (assert false))))) 2) ; `get` keeps it
+  (assert (not (.some? (.get x))))
+  (assert= (count (fn [] (def t (Res 4)) (def y (weak t)) (take t) (assert= gone 4) (assert (not (.some? (.get y)))))) 4))
+
+(defstruct Cache [seen (Map i64 (Weak Res))])
+(deftest "a cache that keeps nothing alive"
+  (def c (Cache (new (Map i64 (Weak Res)))))
+  (def r (Res 5))
+  (.put c.seen 1 (weak r)) (.put c.seen 2 (weak (Res 6)))
+  (var live 0)
+  (each [w c.seen.vals] (when (.some? (.get w)) (inc! live)))
+  (assert= live 1))

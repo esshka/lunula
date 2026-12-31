@@ -1,0 +1,159 @@
+;; bin/lunula-hot — runs a program for `lunula watch` and replaces its code while
+;; it runs. Each version is a shared library that stays loaded; memory, `var`
+;; globals and running frames carry over.
+;;
+;; What keeps this sound:
+;;  - a function in old code is redirected to its new version only if everything
+;;    callers were compiled to rely on is unchanged: types, contracts, what it
+;;    keeps, returns, resizes and may touch (see interface-key in llvm-program.lun);
+;;  - if the layout of any type changed, old objects would be misread, so the
+;;    program restarts instead.
+(extern dlopen [Ptr i32] -> Ptr)
+(extern dlsym [Ptr Ptr] -> Ptr)
+(extern dlerror [] -> Ptr)
+(extern dlclose [Ptr] -> i32)
+
+(def RESTART 75)
+(defstruct Slot [key str, slot Ptr])
+(defstruct Var [ty str, place Ptr])
+
+(var app "")
+(var tmp "")
+(var version 0)
+(var table (raw/null))                                     ; newest library's table
+(var slots (new (Map str (Vec Slot))))                     ; function -> its slots in every version
+(var vars (new (Map str Var)))
+(var gps (new (Map str (Vec Slot))))                       ; global -> pointers to it in every version
+(var types (new (Map str str)))
+(var files (new (Vec str)))
+(var seen (new (Map str str)))                             ; file -> contents when the last build began
+(var building false)
+(var started 0)
+
+(defn say [s str] (eprintln "[watch] " s))
+(defn word [p Ptr, i i64] -> i64 (raw/load i64 p (* i 8)))
+(defn ptr-at [p Ptr, i i64] -> Ptr (raw/load Ptr p (* i 8)))
+(defn str-at [p Ptr, i i64] -> str (raw/load str p (* i 8)))
+(defn call [f Ptr] -> i64 ((as (fn [] i64) f)))
+(defn lib-path [] -> str (str tmp "/v" version ".so"))
+
+(defn build-command [] -> str
+  (str "\"$LUNULA\" build --hot '" (str/replace app "'" "'\\''") "' -o '" (lib-path) "' 2> '" tmp "/err'; echo $? > '" tmp "/rc'"))
+
+(defn snapshot [] (each [f files] (.put seen f (fs/read-text f))))
+(defn changed? [] -> bool
+  (each [f files]
+    (def now (fs/read-text f))
+    (cond ((not (.has seen f)) (.put seen f now))          ; a module the last version started using
+          ((and (> (.len now) 0) (!= now (.get-or seen f ""))) (return true))))
+  false)
+
+(defn (list-for T) [m (Map str (Vec T)), k str] -> (Vec T)
+  (unless (.has m k) (.put m k (new (Vec T))))
+  (.get-or m k (new (Vec T))))
+
+;; make a loaded library the current version; false if it cannot join this process
+(defn adopt [t Ptr]
+  (def nt (word t 4)) (def ts (ptr-at t 5))
+  (for [i 0 nt]
+    (def e (raw/add ts (* i 16)))
+    (def old (.get-or types (str-at e 0) ""))
+    (when (and (.has types (str-at e 0)) (!= old (str-at e 1)))
+      (say (str "type " (short (str-at e 0)) " has a new layout; restarting with fresh state"))
+      (sys/exit RESTART)))
+  (for [i 0 nt] (def e (raw/add ts (* i 16))) (.put types (str-at e 0) (str-at e 1)))
+  (raw/store (ptr-at t 11) 0 (- (sys/argc) 1))
+  (raw/store (ptr-at t 12) 0 (raw/add (raw/argv) 8))
+  ;; globals: `var` keeps its value, `def` takes the new one
+  (def gs (ptr-at t 3))
+  (for [i 0 (word t 2)]
+    (def e (raw/add gs (* i 48)))
+    (def name (str-at e 0)) (def ty (str-at e 1))
+    (def known (.get vars name))
+    (def keep (match known ((Some v) (and (= v.ty ty) (= (word e 2) 1))) (None false)))
+    (if keep
+        (match known ((Some v) (raw/store (ptr-at e 3) 0 v.place)) (None (do)))
+        (do
+          (when (and (.some? known) (= (word e 2) 1)) (say (str (short name) " changed type; reset")))
+          (call (ptr-at e 5))
+          (.put vars name (Var ty (ptr-at e 4)))))
+    (def places (list-for gps name))
+    (unless keep
+      (each [g places] (when (= g.key ty) (raw/store g.slot 0 (ptr-at e 4)))))
+    (.push places (Slot ty (ptr-at e 3))))
+  (match (.get vars "hot/hook") ((Some v) (raw/store v.place 0 (as Ptr service))) (None (do)))
+  ;; functions
+  (def fs (ptr-at t 1))
+  (for [i 0 (word t 0)]
+    (def e (raw/add fs (* i 32)))
+    (def places (list-for slots (str-at e 0)))
+    (each [i s places]
+      (if (= s.key (str-at e 1))
+          (raw/store s.slot 0 (ptr-at e 3))
+          (when (and (= i (- (.len places) 1)) (!= (str-at e 0) "main/main") (!= (str-at e 0) "main/tick"))                  ; differs from the version just before
+            (say (str (short (str-at e 0)) " changed how it is used; code already running keeps the old version")))))
+    (.push places (Slot (str-at e 1) (ptr-at e 2))))
+  (def fl (new (Vec str)))
+  (for [i 0 (word t 6)] (.push fl (str-at (ptr-at t 7) i)))
+  (set! files fl)
+  (set! table t))
+
+(defn short [s str] -> str (if (str/starts-with s "main/") (str/slice s 5 (.len s)) s))
+
+(defn finish-build [] -> bool                              ; load the library that was just built
+  (set! building false)
+  (def rc (str/trim (fs/read-text (str tmp "/rc"))))
+  (when (!= rc "0")
+    (eprint (fs/read-text (str tmp "/err")))
+    (return false))
+  (def h (dlopen (core/cstr (lib-path)) 2))
+  (when (= h (raw/null)) (say (str "cannot load the new version: " (sys/from-c (dlerror)))) (return false))
+  (def t (dlsym h (core/cstr "lunula_hot")))
+  (adopt t)
+  true)
+
+(defn start-build [wait bool]
+  (inc! version)
+  (set! building true)
+  (set! started (time/now-ns))
+  (snapshot)
+  (sys/exec (str "rm -f '" tmp "/rc'"))
+  (sys/exec (if wait (build-command) (str "(" (build-command) ") &"))) (do))
+
+;; called between ticks and by (hot/poll): never waits for the compiler
+(defn service [] -> i64
+  (cond
+    (building
+     (def rc (str tmp "/rc"))
+     (when (and (fs/exists rc) (str/ends-with (fs/read-text rc) "\n"))
+       (def t0 started)
+       (if (finish-build)
+           (do (say (str "version " version " is live (" (as i64 (time/ms-since t0)) " ms after the change was seen)")) (return 1))
+           (say "build failed; the old code keeps running"))))
+    ((changed?) (start-build false)))
+  0)
+
+(defn main [] -> i64
+  (set! app (sys/arg 1))
+  (set! tmp (sys/env "LUNULA_HOT_TMP"))
+  (when (or (= app "") (= tmp "")) (eprintln "lunula-hot is started by `lunula watch file.lun`") (return 1))
+  (sys/exec (str "mkdir -p '" tmp "'"))
+  (set! files [app])
+  (start-build true)
+  (while (not (finish-build))                              ; the first version must compile
+    (say "waiting for a change")
+    (while (not (changed?)) (sys/sleep-ms 50))
+    (start-build true))
+  (call (ptr-at table 8))
+  (call (ptr-at table 10))
+  (say "watching for changes")
+  (var going true)
+  (while going
+    (def fresh (= (service) 1))
+    (def tick (ptr-at table 9))
+    (if (!= tick (raw/null))
+        (set! going (!= (call tick) 0))
+        (when fresh (call (ptr-at table 8)) (do)))         ; no tick: run main again after each change
+    (call (ptr-at table 10))
+    (sys/sleep-ms (if (= tick (raw/null)) 30 10)))
+  0)

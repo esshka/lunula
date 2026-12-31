@@ -1,0 +1,6 @@
+;; `offset` is private here and in lists.lun: modules keep them apart.
+(defstruct Reading [celsius f64])
+(defn- offset [] -> i64 32)
+(defn fahrenheit [c f64] -> f64 (+ (* c 1.8) (as f64 (offset))))
+(defn freezing [] -> i64 (offset))
+(defmacro unless-cold [c & body] `(when (> ~c 0.0) ~@body))

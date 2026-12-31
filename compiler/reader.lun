@@ -1,0 +1,297 @@
+;; reader.lun — source text to S-expressions, plus diagnostics.
+;; Every node keeps file/line/col, so errors point at real source even
+;; after macro expansion.
+
+(def S-SYM 1) (def S-KW 2) (def S-INT 3) (def S-FLT 4) (def S-STR 5)
+(def S-LIST 6) (def S-VEC 7) (def S-FN 8) (def S-BFN 9)
+
+(defstruct Sexp [tag i64, line i64, col i64, file i64, n i64, s str, kids (Vec Sexp)])
+
+(var g-files (new (Vec str)))
+(var g-srcs (new (Vec str)))
+(var g-errors 0)
+(var g-nokids (new (Vec Sexp)))
+
+(defn source-line [file i64, line i64] -> str
+  (def src (at g-srcs file))
+  (def n (str/len src))
+  (var i 0) (var cur 1)
+  (while (and (< i n) (< cur line))
+    (when (= (str/byte-at src i) 10) (inc! cur))
+    (inc! i))
+  (var e i)
+  (while (and (< e n) (!= (str/byte-at src e) 10)) (inc! e))
+  (str/slice src i e))
+
+(defn diag [file i64, line i64, col i64, code str, msg str]
+  (inc! g-errors)
+  (when (> g-errors 40) (return))
+  (when (or (< file 0) (= line 0))
+    (eprintln "error[" code "]: " msg)
+    (return))
+  (eprintln (at g-files file) ":" line ":" col ": error[" code "]: " msg)
+  (def text (source-line file line))
+  (when (< (str/len text) 160)
+    (def pad (new StringBuilder))
+    (for [i 0 (- col 1)]
+      (.push-byte pad (if (= (str/byte-at text i) 9) 9 32)))
+    (eprintln "  | " text)
+    (eprintln "  | " (.finish pad) "^")))
+
+(defn note [s str] (when (<= g-errors 40) (eprintln "  = " s))) ; one more line of the last error
+
+(defn err [e Sexp, code str, msg str] (diag (.file e) (.line e) (.col e) code msg))
+
+(defn mk [tag i64, at-e Sexp, n i64, s str, kids (Vec Sexp)] -> Sexp
+  (Sexp :tag tag :line (.line at-e) :col (.col at-e) :file (.file at-e) :n n :s s :kids kids))
+
+(defn mk-sym [e Sexp, s str] -> Sexp (mk S-SYM e 0 s g-nokids))
+(defn mk-int [e Sexp, n i64] -> Sexp (mk S-INT e n "" g-nokids))
+(defn mk-str [e Sexp, s str] -> Sexp (mk S-STR e 0 s g-nokids))
+(defn mk-list [e Sexp, kids (Vec Sexp)] -> Sexp (mk S-LIST e 0 "" kids))
+
+(defn is-sym [e Sexp, s str] -> bool (and (= (.tag e) S-SYM) (= (.s e) s)))
+(defn is-list [e Sexp] -> bool (= (.tag e) S-LIST))
+(defn nkids [e Sexp] -> i64 (.len (.kids e)))
+(defn kid [e Sexp, i i64] -> Sexp (at (.kids e) i))
+(defn head-is [e Sexp, s str] -> bool
+  (and (= (.tag e) S-LIST) (> (nkids e) 0) (is-sym (kid e 0) s)))
+
+;; --- the reader proper -----------------------------------------------------
+
+(var r-src "") (var r-len 0) (var r-pos 0) (var r-line 1) (var r-col 1) (var r-file 0)
+
+(defn r-peek [] -> i64 (str/byte-at r-src r-pos))
+(defn r-peek2 [] -> i64 (str/byte-at r-src (+ r-pos 1)))
+(defn r-adv []
+  (def c (r-peek))
+  (inc! r-pos)
+  (cond ((= c 10) (inc! r-line) (set! r-col 1))
+        ((!= (bit-and c 192) 128) (inc! r-col))))
+
+(defn r-new [tag i64, line i64, col i64, n i64, s str, kids (Vec Sexp)] -> Sexp
+  (Sexp :tag tag :line line :col col :file r-file :n n :s s :kids kids))
+
+(defn is-digit [c i64] -> bool (and (>= c 48) (<= c 57)))
+(defn is-delim [c i64] -> bool
+  (or (<= c 32) (= c 40) (= c 41) (= c 91) (= c 93) (= c 34) (= c 59) (= c 44)))
+
+(defn r-skip []
+  (while (< r-pos r-len)
+    (def c (r-peek))
+    (cond ((or (<= c 32) (= c 44)) (r-adv))
+          ((= c 59) (while (and (< r-pos r-len) (!= (r-peek) 10)) (r-adv)))
+          ((and (= c 35) (= (r-peek2) 124))           ; #| block comment |#
+           (def l r-line) (def k r-col)
+           (r-adv) (r-adv)
+           (while (and (< r-pos r-len) (not (and (= (r-peek) 124) (= (r-peek2) 35)))) (r-adv))
+           (if (< r-pos r-len)
+               (do (r-adv) (r-adv))
+               (diag r-file l k "syntax" "unterminated #| comment")))
+          (else (return)))))
+
+(defn hex-val [c i64] -> i64
+  (cond ((is-digit c) (- c 48))
+        ((and (>= c 97) (<= c 102)) (- c 87))
+        ((and (>= c 65) (<= c 70)) (- c 55))
+        (else -1)))
+
+(defn push-utf8 [sb StringBuilder, c i64]
+  (cond ((< c 128) (.push-byte sb c))
+        ((< c 2048) (.push-byte sb (bit-or 192 (>> c 6))) (.push-byte sb (bit-or 128 (bit-and c 63))))
+        ((< c 65536) (.push-byte sb (bit-or 224 (>> c 12)))
+                     (.push-byte sb (bit-or 128 (bit-and (>> c 6) 63)))
+                     (.push-byte sb (bit-or 128 (bit-and c 63))))
+        (else (.push-byte sb (bit-or 240 (>> c 18)))
+              (.push-byte sb (bit-or 128 (bit-and (>> c 12) 63)))
+              (.push-byte sb (bit-or 128 (bit-and (>> c 6) 63)))
+              (.push-byte sb (bit-or 128 (bit-and c 63))))))
+
+(defn r-string [line i64, col i64] -> Sexp
+  (def sb (new StringBuilder))
+  (r-adv)
+  (while true
+    (when (>= r-pos r-len)
+      (diag r-file line col "syntax" "unterminated string")
+      (break))
+    (def c (r-peek))
+    (when (= c 34) (r-adv) (break))
+    (if (!= c 92)
+        (do (.push-byte sb c) (r-adv))
+        (do
+          (r-adv)
+          (def x (r-peek))
+          (cond ((= x 110) (.push-byte sb 10))
+                ((= x 116) (.push-byte sb 9))
+                ((= x 114) (.push-byte sb 13))
+                ((= x 48) (.push-byte sb 0))
+                ((or (= x 34) (= x 92)) (.push-byte sb x))
+                ((or (= x 120) (= x 117))              ; \xNN and \uNNNN
+                 (var left (if (= x 120) 2 4)) (var v 0)
+                 (while (> left 0)
+                   (def h (hex-val (r-peek2)))
+                   (when (< h 0) (diag r-file r-line r-col "syntax" "bad hex escape") (break))
+                   (set! v (+ (* v 16) h))
+                   (r-adv) (dec! left))
+                 (if (= x 120) (.push-byte sb v) (push-utf8 sb v)))
+                (else (diag r-file r-line r-col "syntax" "unknown string escape")))
+          (r-adv))))
+  (r-new S-STR line col 0 (.finish sb) g-nokids))
+
+(defn r-number [t str, line i64, col i64] -> Sexp
+  (def n (str/len t))
+  (var i 0) (var neg false) (var flt false) (var v 0) (var over false)
+  (when (= (str/byte-at t 0) 45) (set! neg true) (set! i 1))
+  (when (= (str/byte-at t 0) 43) (set! i 1))
+  (when (and (= (str/byte-at t i) 48) (= (str/byte-at t (+ i 1)) 120))
+    (for [k (+ i 2) n]
+      (def c (str/byte-at t k))
+      (when (!= c 95)
+        (def h (hex-val c))
+        (when (or (< h 0) (> k (+ i 40))) (diag r-file line col "syntax" (str "bad number `" t "`")) (break))
+        (set! v (+ (* v 16) h))))
+    (return (r-new S-INT line col (if neg (- v) v) "" g-nokids)))
+  (def sb (new StringBuilder))
+  (when neg (.push-byte sb 45))
+  (while (< i n)
+    (def c (str/byte-at t i))
+    (cond ((is-digit c)
+           (.push-byte sb c)
+           (def d (- c 48))
+           ;; accumulate negatively so i64::MIN is representable
+           (when (< v (/ (+ -9223372036854775807 (- d 1)) 10)) (set! over true))
+           (set! v (- (* v 10) d)))
+          ((= c 95) (do))
+          ((or (= c 46) (= c 101) (= c 69))
+           (when (and (!= c 46) (not flt)) (.push sb ".0"))
+           (set! flt true)
+           (.push-byte sb c)
+           (when (and (!= c 46) (or (= (str/byte-at t (+ i 1)) 45) (= (str/byte-at t (+ i 1)) 43)))
+             (inc! i)
+             (.push-byte sb (str/byte-at t i))))
+          (else (diag r-file line col "syntax" (str "bad number `" t "`"))
+                (return (r-new S-INT line col 0 "" g-nokids))))
+    (inc! i))
+  (if flt
+      (r-new S-FLT line col 0 (.finish sb) g-nokids)
+      (do
+        (when (or over (and (not neg) (= v -9223372036854775808)))
+          (diag r-file line col "literal_out_of_range" (str "`" t "` does not fit in i64")))
+        (r-new S-INT line col (if neg v (- v)) "" g-nokids))))
+
+(defn char-name [t str] -> i64
+  (cond ((= t "newline") 10) ((= t "space") 32) ((= t "tab") 9) ((= t "return") 13) (else -1)))
+
+(defn r-atom [line i64, col i64] -> Sexp
+  (def start r-pos)
+  (when (= (r-peek) 92)                               ; \a character literal
+    (r-adv) (r-adv)
+    (while (not (is-delim (r-peek))) (r-adv))
+    (def t (str/slice r-src (+ start 1) r-pos))
+    (when (= (str/len t) 1) (return (r-new S-INT line col (str/byte-at t 0) "" g-nokids)))
+    (def c (char-name t))
+    (when (< c 0) (diag r-file line col "syntax" (str "unknown character `\\" t "`")))
+    (return (r-new S-INT line col c "" g-nokids)))
+  (while (not (is-delim (r-peek))) (r-adv))
+  (def t (str/slice r-src start r-pos))
+  (def c (str/byte-at t 0))
+  (def c2 (str/byte-at t 1))
+  (cond ((or (is-digit c) (and (or (= c 45) (= c 43)) (is-digit c2))) (r-number t line col))
+        ((and (= c 58) (> (str/len t) 1)) (r-new S-KW line col 0 (str/slice t 1 (str/len t)) g-nokids))
+        (else (r-new S-SYM line col 0 t g-nokids))))
+
+(defn r-wrap [name str, skip i64, line i64, col i64] -> Sexp
+  (for [i 0 skip] (r-adv))
+  (def k (new (Vec Sexp)))
+  (.push k (r-new S-SYM line col 0 name g-nokids))
+  (.push k (r-form))
+  (r-new S-LIST line col 0 "" k))
+
+(defn r-form [] -> Sexp
+  (r-skip)
+  (def line r-line) (def col r-col)
+  (when (>= r-pos r-len)
+    (diag r-file line col "syntax" "unexpected end of file")
+    (return (r-new S-SYM line col 0 "nil" g-nokids)))
+  (def c (r-peek))
+  (cond
+    ((or (= c 40) (= c 91))
+     (def close (if (= c 40) 41 93))
+     (def k (new (Vec Sexp)))
+     (r-adv)
+     (while true
+       (r-skip)
+       (when (>= r-pos r-len)
+         (diag r-file line col "syntax" (if (= c 40) "this `(` is never closed" "this `[` is never closed"))
+         (break))
+       (def x (r-peek))
+       (when (= x close) (r-adv) (break))
+       (when (or (= x 41) (= x 93))
+         (diag r-file r-line r-col "syntax" "mismatched closing bracket")
+         (r-adv) (break))
+       (if (and (= x 35) (= (r-peek2) 95))            ; #_ skips the next form
+           (do (r-adv) (r-adv) (r-form))
+           (.push k (r-form))))
+     (r-new (if (= c 40) S-LIST S-VEC) line col 0 "" k))
+    ((or (= c 41) (= c 93))
+     (diag r-file line col "syntax" "unexpected closing bracket")
+     (r-adv)
+     (r-new S-SYM line col 0 "nil" g-nokids))
+    ((= c 34) (r-string line col))
+    ((= c 39) (r-wrap "quote" 1 line col))
+    ((= c 96) (r-wrap "quasiquote" 1 line col))
+    ((and (= c 126) (= (r-peek2) 64)) (r-wrap "unquote-splicing" 2 line col))
+    ((= c 126) (r-wrap "unquote" 1 line col))
+    (else (r-atom line col))))
+
+(defn read-source [path str, src str] -> (Vec Sexp)
+  (.push g-files path)
+  (.push g-srcs src)
+  (set! r-src src) (set! r-len (str/len src)) (set! r-pos 0)
+  (set! r-line 1) (set! r-col 1) (set! r-file (- (.len g-files) 1))
+  (def out (new (Vec Sexp)))
+  (while true
+    (r-skip)
+    (when (>= r-pos r-len) (break))
+    (if (and (= (r-peek) 35) (= (r-peek2) 95))
+        (do (r-adv) (r-adv) (r-form))
+        (.push out (r-form))))
+  out)
+
+(defn hex16 [v i64] -> str
+  (def sb (new StringBuilder))
+  (var sh 60)
+  (while (>= sh 0)
+    (def d (bit-and (>> v sh) 15))
+    (.push-byte sb (if (< d 10) (+ d 48) (+ d 55)))
+    (set! sh (- sh 4)))
+  (.finish sb))
+
+(defn show-str [sb StringBuilder, s str]
+  (.push-byte sb 34)
+  (for [i 0 (str/len s)]
+    (def c (at s i))
+    (cond ((= c 10) (.push sb "\\n"))
+          ((= c 34) (.push sb "\\\""))
+          ((= c 92) (.push sb "\\\\"))
+          (else (.push-byte sb c))))
+  (.push-byte sb 34))
+
+(defn show-into [sb StringBuilder, e Sexp]
+  (def t (.tag e))
+  (cond ((= t S-INT) (.push-i64 sb (.n e)))
+        ((= t S-KW) (.push sb ":") (.push sb (.s e)))
+        ((= t S-STR) (show-str sb (.s e)))
+        ((or (= t S-LIST) (= t S-VEC))
+         (.push sb (if (= t S-LIST) "(" "["))
+         (for [i 0 (nkids e)]
+           (when (> i 0) (.push sb " "))
+           (show-into sb (kid e i)))
+         (.push sb (if (= t S-LIST) ")" "]")))
+        ((or (= t S-FN) (= t S-BFN)) (.push sb "#<function>"))
+        (else (.push sb (.s e)))))
+
+(defn show [e Sexp] -> str
+  (def sb (new StringBuilder))
+  (show-into sb e)
+  (.finish sb))

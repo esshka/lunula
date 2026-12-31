@@ -1,0 +1,132 @@
+;; combine.lun — two calculations in one instruction, and short branches that become a selection. Needs SSA form.
+
+(var cb-uses (new (Vec i64)))                              ; register -> number of reads
+(defn count-uses [f MFn]
+  (fill cb-uses (.len (.cls f)) 0)
+  (for [i 0 (.len lo-seq)]
+    (def code (.code (bk f (at lo-seq i))))
+    (for [k 0 (.len code)]
+      (reads (at code k))
+      (for [j 0 (.len ra-read)] (set! (at cb-uses (at ra-read j)) (+ (at cb-uses (at ra-read j)) 1))))))
+
+;; --- selections ------------------------------------------------------------------------------------------
+
+(defn small-side [f MFn, s i64, b i64, m i64] -> bool      ; does block s only calculate something small between b and m?
+  (when (= s m) (return true))
+  (def x (bk f s))
+  (def n (- (.len (.code x)) 1))
+  (when (or (.cold x) (> n 2) (!= (.len (at lo-pre s)) 1) (!= (.op (block-end x)) M-JMP) (!= (.n (block-end x)) m)) (return false))
+  (for [k 0 n]
+    (def i (at (.code x) k))
+    (when (or (not (is-pure i)) (>= (.op i) M-V) (and (= (.op i) M-BIN) (or (= (.n i) O-DIV) (= (.n i) O-REM)))
+              (and (= (.op i) M-FBIN) (= (.n i) O-DIV)) (and (= (.op i) M-UN) (= (.n i) U-SQRT)))
+      (return false)))
+  true)
+
+(defn pick-block [f MFn, b i64] -> bool
+  (def x (bk f b))
+  (def e (block-end x))
+  (def op (.op e))
+  (when (or (< op M-BR) (> op M-BRF) (!= (.w e) 0) (.cold x)) (return false))
+  (def t (at (.args e) 0)) (def u (at (.args e) 1))
+  (def m (cond ((= (.op (block-end (bk f t))) M-JMP) (if (= (.n (block-end (bk f t))) u) u (.n (block-end (bk f t))))) (else t)))
+  (when (or (= t u) (= m b) (= (.op (at (.code (bk f m)) 0)) 0) (dominates (num-of m) (num-of b))) (return false))
+  (unless (and (small-side f t b m) (small-side f u b m)) (return false))
+  (def code (.code (bk f m)))
+  (var np 0) (var cost 0)
+  (while (= (.op (at code np)) M-PHI)
+    (when (!= (phi-from (at code np) (if (= t m) b t)) (phi-from (at code np) (if (= u m) b u))) (inc! cost))
+    (inc! np))
+  (when (or (= cost 0) (> cost 2)) (return false))
+  (.pop (.code x))
+  (for [s 0 2]
+    (def y (if (= s 0) t u))
+    (when (!= y m) (for [k 0 (- (.len (.code (bk f y))) 1)] (.push (.code x) (at (.code (bk f y)) k)))))
+  (var zero -1)
+  (when (= op M-BR)
+    (.push (.cls f) T-I) (set! zero (- (.len (.cls f)) 1))
+    (.push (.code x) (new-ins M-INT zero -1 0)))
+  (for [k 0 np]
+    (def p (at code k))
+    (def vt (phi-from p (if (= t m) b t))) (def vu (phi-from p (if (= u m) b u)))
+    (var v vt)
+    (when (!= vt vu)
+      (.push (.cls f) (at (.cls f) (.d p)))
+      (set! v (- (.len (.cls f)) 1))
+      (def s (new-ins M-PICK v (.a e) (if (= op M-BR) O-NE (.n e))))
+      (set! (.b s) (if (= op M-BR) zero (.b e)))
+      (set! (.w s) (if (= op M-BRF) 1 0))
+      (set! (.args s) (two vt vu))
+      (.push (.code x) s))
+    (def as (new (Vec i64)))
+    (for [j 0 (/ (.len (.args p)) 2)]
+      (def from (at (.args p) (* j 2)))
+      (unless (or (= from b) (and (= from t) (!= t m)) (and (= from u) (!= u m)))
+        (.push as from) (.push as (at (.args p) (+ (* j 2) 1)))))
+    (.push as b) (.push as v)
+    (set! (.args p) as))
+  (.push (.code x) (new-ins M-JMP -1 -1 m))
+  true)
+
+(defn pick-all [f MFn] -> bool
+  (var again true) (var n 0) (var any false)
+  (while (and again (< n 4))
+    (set! again false) (inc! n)
+    (find-dominators f)
+    (var i (- (.len lo-seq) 1))
+    (while (>= i 0)
+      (when (pick-block f (at lo-seq i)) (set! again true) (set! any true))
+      (dec! i)))
+  (find-order f)
+  (def order (new (Vec i64)))
+  (for [i 0 (.len (.order f))] (when (>= (num-of (at (.order f) i)) 0) (.push order (at (.order f) i))))
+  (set! (.order f) order)
+  any)
+
+;; --- shifts and products ------------------------------------------------------------------------------------
+
+(var cb-def (new (Vec Ins)))                               ; register -> its instruction, if it is in this block
+(defn only-k [f MFn, v i64] -> i64                         ; the number in v, or -1
+  (def i (at vn-def v))
+  (if (= (.op i) M-INT) (.n i) -1))
+
+(defn fold-shift [f MFn, i Ins] -> bool                    ; a + (b << 3) in one instruction
+  (def s (at cb-def (.b i)))
+  (when (or (!= (.op s) M-BIN) (!= (.k s) 0) (!= (at cb-uses (.b i)) 1) (< (.n s) O-SHL) (> (.n s) O-USHR)) (return false))
+  (def k (only-k f (.b s)))
+  (when (or (<= k 0) (> k 63)) (return false))
+  (set! (.k i) (+ k (cond ((= (.n s) O-SHL) 0) ((= (.n s) O-USHR) 64) (else 128))))
+  (set! (.b i) (.a s))
+  true)
+(defn fold-product [i Ins] -> bool                         ; c + a * b, or c - a * b
+  (def s (at cb-def (.b i)))
+  (when (or (!= (.op s) M-BIN) (!= (.k s) 0) (!= (.n s) O-MUL) (!= (at cb-uses (.b i)) 1)) (return false))
+  (set! (.c i) (.a i)) (set! (.a i) (.a s)) (set! (.b i) (.b s))
+  (set! (.op i) M-MADD) (set! (.n i) (if (= (.n i) O-ADD) 0 1))
+  true)
+
+(defn combine [f MFn]                                      ; right after gvn: it uses vn-def for constants
+  (find-order f)
+  (count-uses f)
+  (.clear cb-def)
+  (for [v 0 (.len (.cls f))] (.push cb-def g-noins))
+  (vn-cover f)
+  (for [bi 0 (.len lo-seq)]
+    (def code (.code (bk f (at lo-seq bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (def op (.op i))
+      (def n (.n i))
+      (cond
+        ((and (= op M-BIN) (= (.k i) 0) (!= (.op (at vn-def (.b i))) M-INT) (or (= n O-ADD) (= n O-SUB) (= n O-AND) (= n O-OR) (= n O-XOR)))
+         (def both (!= n O-SUB))
+         (def sum (or (= n O-ADD) (= n O-SUB)))
+         (cond ((and sum (fold-product i)) (do))
+               ((fold-shift f i) (do))
+               (both (swap-ab i)
+                     (cond ((and sum (fold-product i)) (do)) ((fold-shift f i) (do)) (else (swap-ab i))))
+               (else (do))))
+        ((and (= op M-PADD) (!= (.op (at vn-def (.b i))) M-INT)) (when (and (= (.op (at cb-def (.b i))) M-BIN) (= (.n (at cb-def (.b i))) O-SHL)) (fold-shift f i) (do)))
+        (else (do)))
+      (when (>= (.d i) 0) (set! (at cb-def (.d i)) i)))
+    (for [k 0 (.len code)] (when (>= (.d (at code k)) 0) (set! (at cb-def (.d (at code k))) g-noins))))) ; only inside one block

@@ -1,0 +1,11 @@
+<svg xmlns='http://www.w3.org/2000/svg' width='256' height='256' viewBox='0 0 256 256' role='img' aria-label='Lunula'>
+  <rect width='256' height='256' rx='56' fill='#09070C'/><g transform='translate(128 128) scale(.86)'>
+    <path fill='#FBF5EC' d='M-36 -111 C-145 -77 -145 77 -36 111 C-116 57 -116 -57 -36 -111Z'/>
+    <path transform='scale(-1 1)' fill='#FBF5EC' d='M-36 -111 C-145 -77 -145 77 -36 111 C-116 57 -116 -57 -36 -111Z'/>
+    <g transform='rotate(-21)'>
+    <path transform='rotate(0)' fill='#FBF5EC' d='M-56 -17 A59 59 0 0 1 56 -17 L41 -20 A46 46 0 0 0 -41 -20Z'/>
+    <path transform='rotate(180)' fill='#FBF5EC' d='M-56 -17 A59 59 0 0 1 56 -17 L41 -20 A46 46 0 0 0 -41 -20Z'/>
+    <path fill='#FF5936' d='M-88 0 C-52 -11 -8 -15 40 -10 C-11 -8 -12 10 -88 0Z M88 0 C52 11 8 15 -40 10 C11 8 12 -10 88 0Z'/>
+    </g>
+  </g>
+</svg>

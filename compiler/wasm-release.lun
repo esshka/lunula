@@ -1,0 +1,120 @@
+;; wasm-release.lun — the twin of release.lun for wasm32. A value to release is in a wasm local.
+
+(defn wdrop [t i64] (wop 16) (uleb wb (wfunc 1 t)))        ; pops the reference
+(defn wrel [w i64, t i64, empty bool]                      ; release the value in the local w
+  (unless (managed t) (return))
+  (when empty (wget w) (wconst 0) (wop 82) (wblock 4 64))
+  (wget w) (wdrop t)
+  (when empty (wend)))
+(defn wcount [w i64, t i64] (wget w) (wwrap) (wmem 53 2 (count-at t)))
+(defn wset-count [w i64, t i64, by i64] (wget w) (wwrap) (wcount w t) (wconst by) (wop 124) (wmem 62 2 (count-at t)))
+(defn wmore [t i64]                                        ; one more place owns the value on the stack
+  (unless (managed t) (return))
+  (def w (wtemp TY-I64))
+  (wset w)
+  (def static (!= (ty-kind t) K-STRUCT))
+  (when static (wcount w t) (wconst 0) (wop 82) (wblock 4 64))
+  (wset-count w t 1)
+  (when static (wend))
+  (wget w))
+(defn wkept [n Node] (when (has-flag n F-KEEP) (wmore (.ty n))))
+(defn wrelease [n Node, w i64] (when (has-flag n F-FRESH) (wrel w (.ty n) false)))
+
+(defn wown [id i64]                                        ; from here on, the local id owns its value
+  (def l (at (.locals (at g-fns g-fi)) id))
+  (when (or (not (.own l)) (.pin l)) (return))
+  (def w (at wmap id))
+  (if (.moved l)
+      (do (when (< (at g-own id) 0) (set! (at g-own id) (wtemp TY-I64)))
+          (wget w) (wset (at g-own id)))
+      (set! (at g-own id) w))
+  (.push g-owned (at g-own id)) (.push g-owned-ty (.ty l)) (.push g-owned-0 (.moved l)))
+(defn whold [n Node, w i64]                                ; an operand: if a later one returns early, it must go away too
+  (when (or (has-flag n F-FRESH) (has-flag n F-HAND)) (.push g-held w) (.push g-held-ty (.ty n))))
+(defn wdrop-owned [mark i64]
+  (var i (- (.len g-owned) 1))
+  (while (>= i mark) (wrel (at g-owned i) (at g-owned-ty i) (at g-owned-0 i)) (dec! i)))
+(defn wdrop-held [mark i64]
+  (var i (- (.len g-held) 1))
+  (while (>= i mark) (wrel (at g-held i) (at g-held-ty i) false) (dec! i)))
+(defn wdrop-under [mark i64, t i64]                        ; the same, below a value of type t on the stack
+  (when (<= (.len g-owned) mark) (return))
+  (def v (if (has-val t) (wtemp t) -1))
+  (when (>= v 0) (wset v))
+  (wdrop-owned mark)
+  (when (>= v 0) (wget v)))
+
+(defn wdrop-parts [off0 i64, t i64, from i64, n i64]       ; release the parts of the value in local 0, then its memory, then return
+  (def ty (at g-tys t))
+  (def ws (new (Vec i64))) (def ts (new (Vec i64)))
+  (for [i 0 n]
+    (def u (at (.fields ty) (+ from i)))
+    (when (managed u)
+      (def w (wtemp TY-I64))
+      (wget 0) (wwrap) (wload TY-I64 (+ off0 (* 8 i))) (wset w)
+      (.push ws w) (.push ts u)))
+  (def last (last-part ts t))
+  (for [i 0 (.len ws)] (unless (= i last) (wget (at ws i)) (wdrop (at ts i))))
+  (wget 0) (wcall-core "mem-free")
+  (if (< last 0)
+      (wop 15)
+      (do (wget (at ws last)) (wop 18) (uleb wb (wfunc 1 (at ts last))))))
+(defn wless-one [t i64] (wset-count 0 t -1) (wop 15))
+(defn wdrop-fn [t i64]
+  (def k (ty-kind t))
+  (def ty (at g-tys t))
+  (when (has-count t)
+    (wcount 0 t) (wconst 1) (wop 82) (wblock 4 64)
+    (when (!= k K-STRUCT) (wcount 0 t) (wop 80) (wblock 4 64) (wop 15) (wend))
+    (wless-one t)
+    (wend))
+  (cond
+    ((= k K-ENUM)
+     (for [i 0 (.len (.vcnt ty))]
+       (var any false)
+       (for [j 0 (at (.vcnt ty) i)] (when (managed (at (.fields ty) (+ (at (.voff ty) i) j))) (set! any true)))
+       (when any
+         (wget 0) (wwrap) (wmem 53 2 0) (wconst i) (wop 81) (wblock 4 64)
+         (wdrop-parts 8 t (at (.voff ty) i) (at (.vcnt ty) i))
+         (wend))))
+    ((= k K-FN)
+     (wget 0) (wwrap) (wmem 41 3 16) (wconst 0) (wop 82) (wblock 4 64)
+     (wget 0) (wget 0) (wwrap) (wmem 41 3 16) (wconst 1) (wop 125) (wwrap)
+     (wop 17) (uleb wb (wtype "i>")) (wop 0)
+     (wend))
+    ((= k K-STRUCT)
+     (def d (hook-of t))
+     (when (>= d 0)
+       (wget 0) (wcall d)
+       (when (has-count t) (wcount 0 t) (wconst 1) (wop 82) (wblock 4 64) (wless-one t) (wend)))
+     (when (>= (.weak ty) 0)
+       (def w (wtemp TY-I64))
+       (wget 0) (wwrap) (wmem 41 3 (side-at t)) (wset w)
+       (wget w) (wconst 0) (wop 82) (wblock 4 64)
+       (wget w) (wwrap) (wconst 0) (wmem 55 3 0)
+       (wrel w (.weak ty) false)
+       (wend))
+     (wdrop-parts 0 t 0 (.len (.fields ty))))
+    (else (do)))
+  (unless (= k K-STRUCT) (wget 0) (wcall-core "mem-free")))
+(defn wcaptures-fn [g i64]                                 ; releases what a closure of the function g captured
+  (def f (at g-fns g))
+  (for [i 0 (.len (.capi f))]
+    (def t (.ty (at (.locals f) (at (.capi f) i))))
+    (when (managed t) (wget 0) (wwrap) (wload TY-I64 (+ CLOS (* 8 i))) (wdrop t))))
+
+;; --- LUNULA_HEAP=check ---------------------------------------------------------------------
+
+(defn check-twin [fi i64] -> i64                           ; the function of the allocator that looks for errors
+  (def s (.name (at g-fns fi)))
+  (cond ((= s "core/mem-alloc") (core-fn "check-alloc")) ((= s "core/mem-free") (core-fn "check-free"))
+        ((= s "core/mem-realloc") (core-fn "check-resize")) (else fi)))
+(defn wcheck-end []                                        ; the page calls it at the end: see lower-check-end
+  (def w (wtemp TY-I64))
+  (var i (- (.len g-globorder) 1))
+  (while (>= i 0)
+    (def gi (at g-globorder i))
+    (def t (.ty (at g-globals gi)))
+    (when (and (managed t) (wneeds gi)) (wop 35) (uleb wb (wglobal gi)) (wset w) (wrel w t true))
+    (dec! i))
+  (wcall-core "check-end"))

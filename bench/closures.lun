@@ -1,0 +1,10 @@
+;; map, filter and fold with small functions, 50 times over 1M numbers.
+(defn main []
+  (def v (new (Vec i64) 1000000))
+  (for [i 0 1000000] (.push v i))
+  (var total 0)
+  (for [r 0 50]
+    (def squares (.map v (fn [x] (+ (* x x) r))))
+    (def some (.filter squares (fn [x] (= (% x 3) 1))))
+    (+= total (.fold some 0 (fn [a x] (bit-xor a x)))))
+  (println total))

@@ -1,0 +1,17 @@
+;; A first tour. Run with: lunula run examples/hello.lun
+(defmacro repeat [n & body] `(for [i# 0 ~n] ~@body))
+
+(defn greet [name str] -> str (str "hello, " name))
+
+(defn main []
+  (println (greet "world"))
+  (repeat 3 (print "lisp "))
+  (println)
+  (def words (str/split "code is data is code" \space))
+  (def counts (new (Map str i64)))
+  (each [w words] (.put counts w (+ (.get-or counts w 0) 1)))
+  (each [w (.keys counts)] (println "  " w ": " (.get-or counts w 0)))
+  (println "sum of squares: "
+           (-> [1 2 3 4]
+               (.map (fn [x i64] (* x x)))
+               (.fold 0 (fn [a i64, b i64] (+ a b))))))

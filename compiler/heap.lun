@@ -1,0 +1,58 @@
+;; heap.lun — our own allocator for small blocks in place of malloc and free. The passes before this one know what
+;; malloc and free mean, so this comes last.
+
+(var g-small false)                                        ; does this program use it?
+(var g-check false)                                        ; LUNULA_HEAP=check: another one, which looks for errors
+(var hp-base -1)                                           ; the global with the address of the region
+(var hp-alloc -1) (var hp-free -1) (var hp-more -1)        ; the functions, from std/core/heap.lun
+
+(defn is-heap-fn [s i64] -> bool (or (= s hp-alloc) (= s hp-free) (= s hp-more)))
+
+(defn heap-reach []                                        ; when the program becomes MIR: make sure that the functions exist
+  (when g-check
+    (set! hp-alloc (fsym (core-fn "check-alloc")))
+    (set! hp-free (fsym (core-fn "check-free")))
+    (set! hp-more (fsym (core-fn "check-realloc")))
+    (return))
+  (when (= (sys/env "LUNULA_HEAP") "keep")                 ; nothing is ever released: what the program must print
+    (set! hp-free (fsym (core-fn "check-nothing")))
+    (return))
+  (set! hp-alloc (fsym (core-fn "small-alloc")))
+  (set! hp-free (fsym (core-fn "small-free")))
+  (set! hp-more (fsym (core-fn "small-realloc")))
+  (for [i 0 (.len g-globals)] (when (= (.name (at g-globals i)) "core/small-base") (set! hp-base i)))
+  (run-init hp-base))
+
+(defn heap-fn [i Ins] -> i64                               ; the function for a call of the C library, or -1
+  (when (!= (.op i) M-EXT) (return -1))
+  (def s (.name (at g-exts (.n i))))
+  (cond ((= s "malloc") hp-alloc) ((= s "free") hp-free) ((= s "realloc") hp-more) (else -1)))
+(defn has-heap-calls [f MFn] -> bool
+  (def s (.name (at m-syms (.sym f))))
+  (when (or (not g-small) (str/starts-with s "core/small-") (str/starts-with s "core/check-")) (return false))
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)] (when (>= (heap-fn (at code k)) 0) (return true))))
+  false)
+(defn use-small [f MFn]                                    ; plain code: calls of the C library become calls of our functions
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (def to (heap-fn i))
+      (when (>= to 0) (set! (.op i) M-CALL) (set! (.n i) to)))))
+
+(defn lower-check-end [s i64]                              ; after `main`: release the globals, to find what nobody can reach
+  (m-start s MK-FN -1)
+  (for [pass 0 2]                                          ; a `drop` can need the globals of the library
+    (var i (- (.len g-globorder) 1))
+    (while (>= i 0)
+      (def gi (at g-globorder i))
+      (def g (at g-globals gi))
+      (when (and (.reach g) (managed (.ty g)) (= (if (.std (at g-fns (.init g))) 1 0) pass))
+        (release (ld-v T-P (gaddr gi) 0 8 A-ANY) (.ty g) false))
+      (dec! i)))
+  (call-core "check-end" (no-args))
+  (ins M-RET -1 -1 -1 -1 0 0)
+  (m-finish)
+  (drain))

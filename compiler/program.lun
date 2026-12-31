@@ -1,0 +1,78 @@
+;; program.lun — checks a whole program: contracts, pending instances, all user modules.
+
+(defn check-clauses [f Fn]
+  (def e (.sx f))
+  (var j 3)
+  (when (and (< j (nkids e)) (is-sym (kid e j) "->")) (set! j 5))
+  (while (< j (.bstart f))
+    (def k (.s (kid e j)))
+    (when (or (= k "requires") (= k "ensures") (and g-strict (= k "strict-requires")))
+      (when (and (= k "ensures") (< (.resl f) 0) (!= (.ret f) TY-VOID))
+        (set! (.resl f) (add-local "result" (.ret f) false e)))
+      (def c (check-cond (kid e (+ j 1))))
+      (add-clause (if (= k "ensures") (.enss f) (.reqs f)) c (= k "strict-requires")))
+    (+= j 2)))
+
+(defn add-clause [out (Vec Node), c Node, strict bool]     ; split conjunctions
+  (if (= (.k c) N-AND)
+      (do (add-clause out (nk c 0) strict) (add-clause out (nk c 1) strict))
+      (do (when strict (add-flag c F-STRICT)) (.push out c))))
+
+(defn check-fn [fi i64]
+  (def f (at g-fns fi))
+  (set! (.done f) true)
+  (set! c-fn fi) (set! c-loop 0)
+  (enter-ctx (.mod f) (.tpn f) (.tpt f) (.self f))
+  (scope-pop 0)
+  (for [i 0 (.nparam f)] (scope-push (.name (at (.locals f) i)) i fi))
+  (when (!= (.x (at g-defs (.def f))) 1)
+    (check-clauses f)
+    (scope-pop (.nparam f)))
+  (set! (.body f) (check-body (.sx f) (.bstart f) (.ret f)))
+  (check-never f))
+(defn check-never [f Fn]
+  (when (and (= (.ret f) TY-NEVER) (!= (.ty (.body f)) TY-NEVER) (= g-errors 0))
+    (err (.sx f) "type_mismatch" "a function with `-> never` must not reach its end")))
+
+(defn check-pending []
+  (var i 0) (var t 0)
+  (while (or (< i (.len g-fns)) (< t (.len g-tys)))
+    (if (< i (.len g-fns))
+        (do (unless (.done (at g-fns i)) (check-fn i))
+            (inc! i))
+        (do (when (= (ty-kind t) K-STRUCT)                 ; destructors are called implicitly
+              (def d (method-def t "drop"))
+              (when (>= d 0)
+                (def fi (method-inst t "drop"))
+                (when (or (!= (.nparam (at g-fns fi)) 1) (!= (.ret (at g-fns fi)) TY-VOID))
+                  (err (.sx (at g-defs d)) "invalid_drop" "drop must be (defn drop [self] ...)"))))
+            (inc! t)))))
+
+(defn check-program [path str, src str, lib str] -> i64
+  (set! c-lib lib)
+  (types-init) (ct-init) (check-init)
+  (when (< (load-module (str lib "/std/core.lun") "core" true g-nosx) 0) (return -1))
+  (.push g-mods (Mod :name "main" :dir (dir-of path) :std false :alias (new (Map str i64)) :names (new (Map str str))))
+  (def m (- (.len g-mods) 1))
+  (.put g-modkey path m)
+  (declare-all (read-source path src) m)
+  (var d 0)
+  (while (< d (.len g-defs))                               ; everything in user modules is checked
+    (def df (at g-defs d))
+    (when (and (not (.std (at g-mods (.mod df)))) (= (.len (.tps df)) 0))
+      (def k (.kind df))
+      (enter-ctx (.mod df) (new (Vec str)) (new (Vec i64)) -1)
+      (cond ((= k D-FN)
+             (def fi (inst-fn d (new (Vec i64)) (.sx df)))
+             (when (= (.x df) 1) (.push g-tests (Test :name (.s (kid (.sx df) 1)) :fun fi))))
+            ((or (= k D-STRUCT) (= k D-ENUM)) (inst-type d (new (Vec i64)) (.sx df)) (do))
+            ((= k D-GLOBAL) (when (= (.ty (at g-globals (.x df))) -1) (check-global (.x df))))
+            (else (do))))
+    (inc! d))
+  (core-fn "bounds-fail") (core-fn "div-fail") (core-fn "assert-fail") (core-fn "str-dup")
+  (core-fn "mem-alloc") (core-fn "mem-free") (core-fn "flush-out")
+  (core-fn "small-alloc") (core-fn "small-free") (core-fn "small-realloc")
+  (core-fn "check-alloc") (core-fn "check-free") (core-fn "check-realloc") (core-fn "check-resize") (core-fn "check-end") (core-fn "check-nothing")
+  (core-fn "test-number")
+  (check-pending)
+  m)

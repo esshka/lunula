@@ -1,0 +1,27 @@
+;; arm64-vec.lun — instructions on vectors: M-V, M-VLD and M-VST.
+
+(defn emit-vec [i Ins]
+  (def n (.n i))
+  (if (or (= n V-SEL) (= n V-WADD) (= n V-MIX))
+      ;; these change their first operand
+      (do (def a (use-f (.a i) 30)) (def b (use-f (.b i) 31))
+          (def d (dst (.d i) 30))
+          (def c (if (= n V-SEL) (use-f (.c i) 29) -1))
+          (def t (if (and (!= d a) (or (= d b) (= d c))) 30 d))
+          (a-vmov t a)
+          (cond ((= n V-SEL) (a3 0x6E601C00 t b c)) ((= n V-MIX) (a2 0x6E184400 t b)) (else (a2 (bit-or 0x6E206800 (a-size (.w i))) t b)))
+          (a-vmov d t)
+          (done (.d i) 30))
+      (do (def a (if (= n V-DUP) (use-z (.a i) 16) (use-f (.a i) 30)))
+          (def b (if (>= (.b i) 0) (use-f (.b i) 31) -1))
+          (def t (if (or (= n V-SUM) (= n V-ANY) (= n V-LOW)) 16 30))
+          (a-vec n (.w i) (.k i) (dst (.d i) t) a b)
+          (done (.d i) t))))
+
+(defn emit-vec-memory [i Ins]
+  (def load (= (.op i) M-VLD))
+  (def v (if load (.d i) (.b i)))
+  (def base (use-i (.a i) 16))
+  (def r (if load (dst v 30) (use-f v 30)))
+  (a-mem load (+ 32 r) base (.n i) 16 17)
+  (when load (done v 30)))

@@ -1,0 +1,36 @@
+;; A compiled program that is scripted in dynamic Lisp. The native side stays
+;; typed and fast; the script can be replaced while the program runs.
+(def SCRIPT-1 "(define (price qty) (* qty 10))")
+(def SCRIPT-2 "(define (price qty) (if (>= qty 100) (* qty 8) (* qty 10)))")
+
+(defn native-sum [n i64] -> i64 (var s 0) (for [i 0 n] (+= s i)) s)
+
+(defn ask [l lisp/Lisp, qty i64] -> i64                    ; call a Lisp function from native code
+  (match (.call l (.lookup l "price") (.cons l (.int l qty) (.nil l)))
+    ((Ok v) (.to-i64 l v))
+    ((Err e) (println "script error: " e) -1)))
+
+(defn load [l lisp/Lisp, script str]
+  (match (.run l script) ((Ok _) (do)) ((Err e) (println "script error: " e))))
+
+(defn main []
+  (def l (new lisp/Lisp))
+  ;; native functions for scripts
+  (.bind l "native-sum" (fn [l lisp/Lisp, args i64] -> i64 (.int l (native-sum (.to-i64 l (.car l args))))))
+
+  (load l SCRIPT-1)
+  (println "price of 100: " (ask l 100))
+  (load l SCRIPT-2)                                       ; hot swap: next call uses the new code
+  (println "price of 100: " (ask l 100))
+
+  (each [s ["(native-sum 1000000)"
+            "(eval (cons '+ '(1 2 3)))"
+            "(map (lambda (x) (* x x)) (iota 6))"
+            "(call/cc (lambda (return) (for-each (lambda (x) (when (> x 2) (return x))) '(1 2 3 4)) 'none))"
+            "(car 'oops)"]]
+    (match (.run l s)
+      ((Ok v) (println s " => " (.show l v)))
+      ((Err e) (println s " => error: " e))))
+
+  (.limit l 100000 100000)                                 ; untrusted code cannot hang or eat memory
+  (match (.run l "(let loop () (loop))") ((Ok _) (do)) ((Err e) (println "stopped: " e))))

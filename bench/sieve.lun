@@ -1,0 +1,14 @@
+;; Sieve of Eratosthenes over 50M bytes. All three accesses are proved in bounds.
+(defn main []
+  (def n 50000000)
+  (def composite (Bytes/zeroed n))
+  (var count 0)
+  (for [i 2 n]
+    (when (= (at composite i) 0)
+      (inc! count)
+      (when (< i 7072)
+        (var j (* i i))
+        (while (< j n)
+          (set! (at composite j) 1)
+          (+= j i)))))
+  (println count " " (at composite 49)))

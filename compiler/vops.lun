@@ -1,0 +1,19 @@
+;; vops.lun — the operations of M-V: 16 bytes in one register, as lanes of w bytes. a, b and c are vectors if nothing else is said.
+
+(def V-DUP 1) (def V-DUPF 2)                               ; all lanes = the integer or the f64 a
+(def V-ADD 3) (def V-SUB 4) (def V-MUL 5) (def V-AND 6) (def V-OR 7) (def V-XOR 8)
+(def V-SHL 9) (def V-USHR 10) (def V-SSHR 11)              ; by k bits
+(def V-EQ 12) (def V-GTU 13) (def V-GEU 14) (def V-GT 15) (def V-GE 16) ; all bits of a lane are 1 or 0
+(def V-SEL 17) (def V-NOT 18)                              ; bits of b where a is 1, or of c
+(def V-FADD 20) (def V-FSUB 21) (def V-FMUL 22) (def V-FDIV 23) (def V-FSQRT 24) (def V-FNEG 25) (def V-FABS 26)
+(def V-FLOOR 27) (def V-FCEIL 28) (def V-FTRUNC 29) (def V-FEQ 30) (def V-FGT 31) (def V-FGE 32) (def V-I2F 33)
+(def V-WIDE 40) (def V-WADD 41)                            ; sums of two neighbors in a lane of double width; the same added to a
+(def V-SUM 42)                                             ; integer: the sum of both 64-bit lanes
+(def V-ZIP 43) (def V-ZIP2 44)                             ; the first lanes of a and b, or the second ones
+(def V-LANE 45)                                            ; f64: lane k
+(def V-FADDP 46) (def V-HADD 47)                           ; a0 + a1, b0 + b1; f64: a0 + a1
+(def V-EXT 50) (def V-MIX 51)                              ; a1, b0; a0, b1
+(def V-BIC 52)                                             ; a and not b
+(def V-LOW 54)                                             ; integer: the first 64-bit lane
+(def V-ANY 53)                                             ; integer: 0 if all bits of a are 0
+(def V-DUPL 48) (def V-FMULL 49)                           ; both lanes = lane k of a; a * lane k of b

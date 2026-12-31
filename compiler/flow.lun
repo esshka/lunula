@@ -1,0 +1,237 @@
+;; flow.lun — the graph of blocks: order, dominators, loops, and edits that keep it correct.
+;; The edits need code without phis (see ssa.lun).
+
+(var lo-num (new (Vec i64)))                               ; block -> its number in reverse postorder, or -1
+(var lo-seq (new (Vec i64)))                               ; and back
+(var lo-dom (new (Vec i64)))                               ; number -> number of the closest block that is always before it
+(var lo-pre (new (Vec (Vec i64))))                         ; block -> the blocks that go to it, each one time
+(var lo-in (new (Vec i64)))                                ; number -> its place in a walk of the dominator tree
+(var lo-size (new (Vec i64)))                              ; number -> number of blocks that it dominates, itself included
+
+(defn bk [f MFn, b i64] -> Blk (at (.blks f) b))
+(defn num-of [b i64] -> i64 (at lo-num b))
+(defn has-i [v (Vec i64), x i64] -> bool (for [i 0 (.len v)] (when (= (at v i) x) (return true))) false)
+(defn falses [n i64] -> (Vec bool) (def v (new (Vec bool))) (for [i 0 n] (.push v false)) v)
+(defn copy-i [a (Vec i64)] -> (Vec i64) (def v (new (Vec i64))) (for [i 0 (.len a)] (.push v (at a i))) v)
+
+(defn find-order [f MFn]
+  (def nb (.len (.blks f)))
+  (def post (new (Vec i64))) (def stack (new (Vec i64))) (def state (new (Vec i64)))
+  (def next (new (Vec i64)))
+  (fill state nb 0)                                        ; 1: its successors wait in the stack, 2: done
+  (.push stack (at (.order f) 0))
+  (while (> (.len stack) 0)
+    (def b (at stack (- (.len stack) 1)))
+    (if (= (at state b) 0)
+        (do (set! (at state b) 1)
+            (next-blocks (block-end (bk f b)) next)
+            (for [j 0 (.len next)] (when (= (at state (at next j)) 0) (.push stack (at next j)))))
+        (do (.pop stack)
+            (when (= (at state b) 1) (set! (at state b) 2) (.push post b)))))
+  (fill lo-num nb -1) (.clear lo-seq)
+  (for [b 0 (omin nb (.len lo-pre))] (.clear (at lo-pre b))) ; new memory for each block costs too much
+  (while (< (.len lo-pre) nb) (.push lo-pre (new (Vec i64))))
+  (def n (.len post))
+  (for [i 0 n] (def b (at post (- (- n 1) i))) (set! (at lo-num b) i) (.push lo-seq b))
+  (for [i 0 n]
+    (def b (at lo-seq i))
+    (next-blocks (block-end (bk f b)) next)
+    (for [j 0 (.len next)] (unless (has-i (at lo-pre (at next j)) b) (.push (at lo-pre (at next j)) b)))))
+
+(defn find-dominators [f MFn]
+  (find-order f)
+  (def n (.len lo-seq))
+  (fill lo-dom n -1)
+  (set! (at lo-dom 0) 0)
+  (var again true)
+  (while again
+    (set! again false)
+    (for [i 1 n]
+      (def ps (at lo-pre (at lo-seq i)))
+      (var d -1)
+      (for [j 0 (.len ps)]
+        (var x (at lo-num (at ps j)))
+        (when (>= (at lo-dom x) 0)
+          (if (< d 0)
+              (set! d x)
+              (while (!= x d) (if (> x d) (set! x (at lo-dom x)) (set! d (at lo-dom d)))))))
+      (when (!= d (at lo-dom i)) (set! (at lo-dom i) d) (set! again true))))
+  (fill lo-size n 1) (fill lo-in n 0)
+  (var i (- n 1))
+  (while (> i 0) (def d (at lo-dom i)) (set! (at lo-size d) (+ (at lo-size d) (at lo-size i))) (dec! i))
+  (def free (new (Vec i64)))                               ; number -> the next free place below it
+  (fill free n 1)
+  (for [k 1 n]
+    (def d (at lo-dom k))
+    (set! (at lo-in k) (at free d))
+    (set! (at free d) (+ (at free d) (at lo-size k)))
+    (set! (at free k) (+ (at lo-in k) 1))))
+(defn dominates [a i64, b i64] -> bool                     ; numbers: is a on each path to b?
+  (and (<= (at lo-in a) (at lo-in b)) (< (at lo-in b) (+ (at lo-in a) (at lo-size a)))))
+
+;; --- loops ------------------------------------------------------------------------------------------
+
+(var lp-head (new (Vec i64)))                              ; loop -> number of its first block; outer loops first
+(var lp-body (new (Vec (Vec i64))))                        ; loop -> its blocks, in order
+(var lp-up (new (Vec i64)))                                ; loop -> the loop around it, or -1
+(var lp-of (new (Vec i64)))                                ; block -> the innermost loop around it, or -1
+
+(defn find-loops [f MFn]                                   ; needs find-dominators; sets the depth of all blocks too
+  (.clear lp-head) (.clear lp-up)
+  (set! lp-body (new (Vec (Vec i64))))
+  (fill lp-of (.len (.blks f)) -1)
+  (def n (.len lo-seq))
+  (for [i 0 n] (set! (.depth (bk f (at lo-seq i))) 0))
+  (def mark (new (Vec i64))) (fill mark (.len (.blks f)) -1)
+  (def work (new (Vec i64)))
+  (for [i 0 n]
+    (def h (at lo-seq i))
+    (def ps (at lo-pre h))
+    (for [j 0 (.len ps)] (when (dominates i (num-of (at ps j))) (.push work (at ps j))))
+    (when (> (.len work) 0)
+      (def l (.len lp-head))
+      (set! (at mark h) i)
+      (while (> (.len work) 0)
+        (def b (.pop work))
+        (when (!= (at mark b) i)
+          (set! (at mark b) i)
+          (def qs (at lo-pre b))
+          (for [j 0 (.len qs)] (.push work (at qs j)))))
+      (def body (new (Vec i64)))
+      (.push lp-up (at lp-of h))
+      (for [k i n]
+        (def b (at lo-seq k))
+        (when (= (at mark b) i)
+          (.push body b)
+          (set! (at lp-of b) l)
+          (def x (bk f b))
+          (set! (.depth x) (+ (.depth x) 1))))
+      (.push lp-head i)
+      (.push lp-body body))))
+(defn in-loop [l i64, b i64] -> bool                       ; is block b in loop l?
+  (var x (at lp-of b))
+  (while (> x l) (set! x (at lp-up x)))
+  (= x l))
+(defn pre-of [l i64] -> i64                                ; the block in front of a loop, or -1 if there is more than one
+  (def ps (at lo-pre (at lo-seq (at lp-head l))))
+  (var p -1)
+  (for [j 0 (.len ps)] (unless (in-loop l (at ps j)) (set! p (if (= p -1) (at ps j) -2))))
+  (if (< p 0) -1 p))
+
+;; --- edits ----------------------------------------------------------------------------------------------
+
+(defn new-ins [op i64, d i64, a i64, n i64] -> Ins (Ins :op op :d d :a a :b -1 :c -1 :n n :w 0 :k 0 :args g-noints))
+(defn add-block [f MFn, code (Vec Ins), like Blk] -> i64   ; not in the order yet
+  (.push (.blks f) (Blk :code code :depth (.depth like) :cold (.cold like) :live true))
+  (- (.len (.blks f)) 1))
+(defn before-end [b Blk, i Ins]
+  (def code (.code b))
+  (def e (.pop code))
+  (.push code i) (.push code e))
+(defn redirect [e Ins, from i64, to i64]                   ; the last instruction of a block goes to `to`, not to `from`
+  (def op (.op e))
+  (when (and (= op M-JMP) (= (.n e) from)) (set! (.n e) to))
+  (when (and (>= op M-BR) (<= op M-SEL))
+    (def as (new (Vec i64)))
+    (def n (.len (.args e)))
+    (for [k 0 n]
+      (def x (at (.args e) k))
+      (def is-block (or (!= op M-SEL) (= (% k 2) 1) (= k (- n 1))))
+      (.push as (if (and is-block (= x from)) to x)))
+    (set! (.args e) as)))
+(defn put-before [order (Vec i64), b i64, x i64] -> (Vec i64) ; the order with block x in front of b
+  (def out (new (Vec i64)))
+  (for [i 0 (.len order)] (when (= (at order i) b) (.push out x)) (.push out (at order i)))
+  out)
+(defn put-after [order (Vec i64), b i64, x i64] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (for [i 0 (.len order)] (.push out (at order i)) (when (= (at order i) b) (.push out x)))
+  out)
+
+(defn jump-end [f MFn, b i64, b0 i64] -> i64               ; where a jump to b really goes, if b only jumps
+  (var x b) (var n 0)
+  (while (and (< n 1000) (!= x b0) (= (.len (.code (bk f x))) 1) (= (.op (block-end (bk f x))) M-JMP))
+    (set! x (.n (block-end (bk f x))))
+    (inc! n))
+  x)
+
+(defn tidy [f MFn]                                         ; no empty blocks, no dead blocks, and chains become one block
+  (def b0 (at (.order f) 0))
+  (find-order f)
+  (def next (new (Vec i64)))
+  (for [i 0 (.len lo-seq)]
+    (def e (block-end (bk f (at lo-seq i))))
+    (next-blocks e next)
+    (for [j 0 (.len next)]
+      (def t (jump-end f (at next j) b0))
+      (when (!= t (at next j)) (redirect e (at next j) t)))
+    (when (and (>= (.op e) M-BR) (<= (.op e) M-BRF) (= (at (.args e) 0) (at (.args e) 1)))
+      (set! (.n e) (at (.args e) 0)) (set! (.op e) M-JMP) (set! (.a e) -1) (set! (.b e) -1) (set! (.w e) 0) (set! (.args e) g-noints)))
+  (find-order f)
+  (for [i 0 (.len lo-seq)]
+    (def b (at lo-seq i))
+    (when (>= (at lo-num b) 0)
+      (var going true)
+      (while going
+        (def x (bk f b))
+        (def e (block-end x))
+        (def t (.n e))
+        (set! going (and (= (.op e) M-JMP) (!= t b) (!= t b0) (= (.len (at lo-pre t)) 1)))
+        (when going
+          (.pop (.code x))
+          (def more (.code (bk f t)))
+          (for [k 0 (.len more)] (.push (.code x) (at more k)))
+          (set! (at lo-num t) -1)                          ; its code is in b now
+          (next-blocks (block-end x) next)
+          (for [j 0 (.len next)]
+            (def ps (at lo-pre (at next j)))
+            (for [k 0 (.len ps)] (when (= (at ps k) t) (set! (at ps k) b))))))))
+  (def order (new (Vec i64)))
+  (for [i 0 (.len (.order f))] (when (>= (at lo-num (at (.order f) i)) 0) (.push order (at (.order f) i))))
+  (set! (.order f) order)
+  (find-cold f))
+
+(var in-fn (new (Vec i64)))                                ; symbol -> place in m-fns, or -1
+(defn calls-rare [b Blk] -> bool
+  (for [k 0 (.len (.code b))]
+    (def i (at (.code b) k))
+    (when (and (= (.op i) M-CALL) (< (.n i) (.len in-fn)) (>= (at in-fn (.n i)) 0) (= (.kind (at m-fns (at in-fn (.n i)))) MK-COLD)) (return true)))
+  false)
+(defn find-cold [f MFn]                                    ; blocks that run only after a rare branch
+  (find-order f)
+  (for [i 0 (.len lo-seq)]
+    (def b (at lo-seq i))
+    (def ps (at lo-pre b))
+    (var cold (> i 0))
+    (def rare-call (and cold (calls-rare (bk f b))))       ; and a block at the end of the program runs one time
+    (for [j 0 (.len ps)]
+      (def p (bk f (at ps j)))
+      (def e (block-end p))
+      (def rare (and (>= (.op e) M-BR) (<= (.op e) M-BRF) (!= (.w e) 0) (= (at (.args e) (- (.w e) 1)) b)))
+      (when (and (< (num-of (at ps j)) i) (not rare) (not (.cold p)) (!= (.op (block-end (bk f b))) M-DEAD) (not rare-call)) (set! cold false)))
+    (set! (.cold (bk f b)) cold)))
+
+;; Each loop gets one block in front of it and one block that goes back: places for new code.
+(defn shape-loops [f MFn]
+  (find-dominators f)
+  (def heads (new (Vec i64)))
+  (for [i 0 (.len lo-seq)]
+    (def ps (at lo-pre (at lo-seq i)))
+    (var back false)
+    (for [j 0 (.len ps)] (when (dominates i (num-of (at ps j))) (set! back true)))
+    (when back (.push heads (at lo-seq i))))
+  (for [k 0 (.len heads)]
+    (def h (at heads k))
+    (def ps (at lo-pre h))
+    (def back (new (Vec i64))) (def front (new (Vec i64)))
+    (for [j 0 (.len ps)] (.push (if (dominates (num-of h) (num-of (at ps j))) back front) (at ps j)))
+    (when (or (!= (.len front) 1) (!= (.op (block-end (bk f (at front 0)))) M-JMP))
+      (def c (new (Vec Ins))) (.push c (new-ins M-JMP -1 -1 h))
+      (def p (add-block f c (bk f h)))
+      (for [j 0 (.len front)] (redirect (block-end (bk f (at front j))) h p))
+      (set! (.order f) (put-before (.order f) h p)))
+    (when (> (.len back) 1)
+      (def c (new (Vec Ins))) (.push c (new-ins M-JMP -1 -1 h))
+      (def p (add-block f c (bk f h)))
+      (for [j 0 (.len back)] (redirect (block-end (bk f (at back j))) h p))
+      (set! (.order f) (put-after (.order f) (at back (- (.len back) 1)) p)))))

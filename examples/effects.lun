@@ -1,0 +1,42 @@
+;; Effects: a function asks, and the caller decides what happens. Generators, early exit, state and
+;; tasks are then normal code. `defeffect`, `handle` and `resume` are macros in std/effect.lun.
+(use std/effect [defeffect handle resume])
+
+;; 1. A generator. The handler can stop it at any time.
+(defeffect Gen (yield [x i64]))
+(defn fib [] :with [Gen]
+  (var a 0) (var b 1)
+  (loop (yield a) (def next (+ a b)) (set! a b) (set! b next)))
+
+;; 2. Early exit, with a result of another type.
+(defeffect Fail (fail [why str] -> never))
+(defn parse-age [s str] -> i64
+  (def n (str/to-i64 s))
+  (when (or (< n 1) (> n 150)) (fail (str "`" s "` is not an age")))
+  n)
+(defn check [s str] -> str
+  (handle (parse-age s)
+    (return [n] (str "age " n))
+    (fail [why] _ (str "error: " why))))
+
+;; 3. The same code with a real or a false clock: useful in tests.
+(defeffect Clock (now [] -> i64))
+(defn greeting [] -> str (if (< (now) 12) "good morning" "good day"))
+
+;; 4. Tasks that take turns. A stopped task is a value that waits in a queue.
+(defeffect Task (pause []))
+(def ready (new (Vec (fn [] void))))
+(defn start [f (fn [] void)]
+  (handle (f) (pause [] k (.push ready (fn [] (resume k))))))
+(defn worker [name str, steps i64]
+  (for [i 0 steps] (println name " step " i) (pause)))
+
+(defn main []
+  (handle (fib) (yield [x] k (when (< x 60) (print x " ") (resume k))))
+  (println "")
+  (println (check "42") ", " (check "900"))
+  (println (handle (greeting) (now [] k (resume k 9))) ", " (handle (greeting) (now [] k (resume k 15))))
+  (start (fn [] (worker "a" 2)))
+  (start (fn [] (worker "b" 3)))
+  (var next 0)
+  (while (< next (.len ready)) ((at ready next)) (inc! next)))

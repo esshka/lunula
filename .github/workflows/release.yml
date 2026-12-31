@@ -1,0 +1,52 @@
+# A tag v* builds the archives and puts them in a draft release. A manual run builds them and publishes nothing.
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0' # without it, the binary needs the macOS version of the runner
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: make
+      - name: The tag agrees with VERSION in compiler/main.lun
+        if: github.ref_type == 'tag'
+        run: test "v$(bin/lunula --version | cut -d' ' -f2)" = "$GITHUB_REF_NAME"
+      - run: make test
+      - run: make dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.os }}
+          path: build/lunula-*.tar.gz*
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Make a draft release with the notes from CHANGELOG.md
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="${GITHUB_REF_NAME#v}"
+          awk -v v="[$V]" '/^## /{on = index($0, v); next} on' CHANGELOG.md > notes.md
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag --title "Lunula $V" --notes-file notes.md

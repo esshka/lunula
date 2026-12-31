@@ -1,0 +1,428 @@
+;; soundness.lun — programs that must be refused, must stop, or must print an exact result.
+;; Run from the repository root:
+;;   bin/lunula run tests/soundness.lun
+
+(def CC "bin/lunula")
+(def T (str "/tmp/lunula-audit-" (sys/pid) "-"))
+(var g-count 0)
+(var g-failed 0)
+
+(defn sh [cmd str] -> i64 (sys/exec cmd))
+(defn check! [ok bool, what str]
+  (inc! g-count)
+  (unless ok (inc! g-failed) (println "    FAIL: " what)))
+
+(defn src [tag str, code str] -> str
+  (def p (str T tag ".lun"))
+  (assert (fs/write-text p code))
+  p)
+
+;; the program p.bin must not need more memory than this
+(defn memory-below [tag str, p str, mib i64]
+  (def m (src (str tag "meter") "(defn main [] (sys/exec (sys/arg 1)) (println (sys/child-max-rss)))"))
+  (sh (str CC " build " m " -o " m ".bin && " m ".bin " p ".bin | tail -1 > " m ".out")) (do)
+  (def used (str/to-i64 (fs/read-text (str m ".out"))))
+  (def kib (if (str/starts-with (sys/host) "darwin") (/ used 1024) used))
+  (check! (and (> kib 0) (< kib (* mib 1024))) (str tag " needs " (/ kib 1024) " MiB")))
+
+;; must fail to compile with this error code
+(defn rejects [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " check " p " >/dev/null 2>" p ".err")))
+  (def e (fs/read-text (str p ".err")))
+  (check! (and (!= rc 0) (str/contains e (str "error[" want "]"))) (str tag ": expected " want ", got rc=" rc " " e)))
+
+(defn rejects-wasm [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " build --target wasm32 " p " -o " p ".wasm >/dev/null 2>" p ".err")))
+  (check! (and (!= rc 0) (str/contains (fs/read-text (str p ".err")) (str "error[" want "]"))) (str tag ": wasm expected " want)))
+
+;; checked with --strict: must fail with this code, or pass if want is ""
+(defn strict [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " check --strict " p " >/dev/null 2>" p ".err")))
+  (def e (fs/read-text (str p ".err")))
+  (check! (if (= want "") (= rc 0) (and (!= rc 0) (str/contains e (str "error[" want "]")))) (str tag ": strict wanted `" want "`, got rc=" rc " " e)))
+
+;; the build must stop with this text
+(defn refuses [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " build " p " -o " p ".bin 2>" p ".err")))
+  (check! (and (!= rc 0) (str/contains (fs/read-text (str p ".err")) want)) (str tag ": wanted `" want "`, got rc=" rc " " (fs/read-text (str p ".err")))))
+
+;; must compile and print exactly this
+(defn prints [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " run " p " >" p ".out 2>" p ".err")))
+  (def got (str/trim (fs/read-text (str p ".out"))))
+  (check! (and (= rc 0) (= got want)) (str tag ": rc=" rc " got `" got "` want `" want "` " (fs/read-text (str p ".err")))))
+
+;; must compile and then stop at a check the verifier did NOT claim to have proved
+(defn traps [tag str, code str]
+  (def p (src tag code))
+  (check! (= (sh (str CC " build " p " -o " p ".bin")) 0) (str tag ": build failed"))
+  (check! (!= (sh (str p ".bin >/dev/null 2>&1")) 0) (str tag ": should have trapped"))
+  (check! (= (sh (str CC " build --paranoid " p " -o " p ".par")) 0) (str tag ": paranoid build failed"))
+  (def rc (sh (str p ".par >/dev/null 2>" p ".err")))
+  (def e (fs/read-text (str p ".err")))
+  (check! (and (!= rc 0) (str/contains e "out of bounds") (not (str/contains e "VERIFIER BUG"))) (str tag ": unsound proof: " e)))
+
+;; must compile and then stop with this message
+(defn stops [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " run " p " >" p ".out 2>" p ".err")))
+  (def e (fs/read-text (str p ".err")))
+  (check! (and (!= rc 0) (< rc 128) (str/contains e want)) (str tag ": wanted a stop with `" want "`, got rc=" rc " " e)))
+
+(defn proves [tag str, code str, want str]
+  (def p (src tag code))
+  (def rc (sh (str CC " verify " p " >" p ".ver 2>&1")))
+  (def v (fs/read-text (str p ".ver")))
+  (check! (and (= rc 0) (str/contains v want)) (str tag ": wanted " want ", got " v)))
+
+(defmacro audit [name & body]
+  `(do (def before# g-failed)
+       ~@body
+       (println (if (= g-failed before#) "  PASS  " "  FAIL  ") ~name)))
+
+(def EFFECTS "(use std/effect [defeffect handle resume Cont]) (defeffect Gen (yield [x i64])) (defeffect Ask (ask [q str] -> i64) (tell [x i64])) ")
+(def PER-HEAD "(defn per-head [sum i64, heads i64] -> i64 :requires (> heads 0) (/ sum heads))\n")
+
+(defn main [] -> i64
+  (println "Lunula soundness audit")
+
+  (audit "constants of the source reach the result"
+    (for [i 0 2]
+      (def a (+ 3 (% (time/now-ns) 1009))) (def b (+ i 40)) (def n (+ 3000000 a))
+      (def m (- n 1))
+      (def folded (cond ((= (% m 4) 0) m) ((= (% m 4) 1) 1) ((= (% m 4) 2) (+ m 1)) (else 0))) ; xor of 0 .. m
+      (prints (str "const" i) (str "(defn main [] (var s 0) (var x 0) (for [i 0 " n "] (+= s (+ (* i " a ") " b ")) (set! x (bit-xor x i))) (println s \" \" x))")
+              (str (+ (* a (/ (* n m) 2)) (* b n)) " " folded))))
+
+  (audit "tail calls need no stack"
+    (prints "tail1" "(defn ping [n i64, odd i64] -> i64 (if (= n 0) odd (become (pong (- n 1) (+ odd 1))))) (defn pong [n i64, odd i64] -> i64 (if (= n 0) odd (become (ping (- n 1) odd)))) (defn main [] (println (ping 40000001 0)))" "20000001")
+    (prints "tail2" "(defn again [f (fn [i64] i64), n i64, x i64] -> i64 (if (= n 0) x (become (again f (- n 1) (f x))))) (defn main [] (def by 3) (println (again (fn [x i64] -> i64 (+ x by)) 30000000 0)))" "90000000"))
+
+  (audit "new Bytes are zero, also in memory that was used before"
+    (prints "zero" "(defn main [] (var dirty 0) (for [r 0 200] (def b (Bytes/zeroed 5000)) (for [i 0 (.len b)] (+= dirty (at b i)) (set! (at b i) 255))) (println dirty))" "0"))
+
+  (audit "structs and methods, native and wasm32"
+    (def clock (str "(defstruct Clock [h i64, m i64]) (impl Clock (defn of [t i64] -> Clock (Clock (/ t 60) (% t 60))) (defn mins [self] -> i64 (+ (* 60 self.h) self.m))"
+                    " (defn skip! [self, by i64] (def t (% (+ (.mins self) by) 1440)) (set! self.h (/ t 60)) (set! self.m (% t 60))))\n"
+                    "(defn go [] -> i64 (def c (Clock/of 1435)) (def late (.mins c)) (.skip! c 10) (def same c) (+= same.h 2) (+ (* late 1000000) (* c.h 1000) c.m))\n"))
+    (prints "clock" (str clock "(defn main [] (println (go)))") "1435002005")
+    (def p (src "clockw" clock))
+    (check! (= (sh (str CC " build --target wasm32 " p " -o " p ".wasm")) 0) "clock: wasm build")
+    (check! (= (sh (str "node tests/run-wasm.mjs " p ".wasm go 1435002005 >/dev/null")) 0) "clock: wasm result"))
+
+  (audit ":requires is proved at each call, or the program does not compile"
+    (def ok (str PER-HEAD "(defn split [sum i64, heads i64] -> i64 (when (<= heads 0) (return -1)) (per-head sum heads))\n(defn main [] (var t 0) (for [h 1 5] (+= t (per-head 60 h))) (println t \" \" (split 90 9) \" \" (split 90 0)))"))
+    (proves "req-ok" ok "div0_elided=1/1")
+    (prints "req-run" ok "125 10 -1")
+    (each [i body ["(defn main [] (println (per-head 12 0)))"
+                   "(defn f [n i64] -> i64 (per-head 12 n)) (defn main [] (println (f 3)))"
+                   "(defn f [n i64] -> i64 (if (>= n 0) (per-head 12 n) 0)) (defn main [] (println (f 3)))"
+                   "(defn main [] (var n 3) (when (> n 0) (-= n 3) (println (per-head 12 n))))"
+                   "(defn main [] (var h 3) (while (>= h 0) (println (per-head 60 h)) (dec! h)))"
+                   "(defn f [late bool] -> i64 (var n 2) (when late (set! n 0)) (per-head 12 n)) (defn main [] (println (f true)))"]]
+      (rejects (str "req" i) (str PER-HEAD body) "octagon_contract_violation"))
+    (def SLOT "(defn slot [i i64, n i64] -> i64 :requires (and (>= i 0) (< i n)) (- n i))\n")
+    (rejects "slot1" (str SLOT "(defn main [] (println (slot 7 7)))") "octagon_contract_violation")
+    (rejects "slot2" (str SLOT "(defn main [] (println (slot -1 7)))") "octagon_contract_violation")
+    (rejects "slot3" (str SLOT "(defn f [i i64, n i64] -> i64 (if (and (>= i 0) (<= i n)) (slot i n) 0)) (defn main [] (println (f 1 7)))") "octagon_contract_violation")
+    (prints "slot4" (str SLOT "(defn f [i i64, n i64] -> i64 (if (and (>= i 0) (< i n)) (slot i n) 0)) (defn main [] (println (f 1 7) (f 7 7)))") "60"))
+
+  (audit ":ensures holds on each way out"
+    (each [i body ["(defn f [n i64] -> i64 :ensures (< result 10) 10)"
+                   "(defn f [n i64] -> i64 :ensures (>= result n) (when (> n 5) (return 5)) n)"
+                   "(defn f [n i64] -> i64 :ensures (> result 0) (cond ((> n 5) 1) ((> n 0) 2) (else n)))"
+                   "(defn f [n i64] -> i64 :ensures (!= result 7) n)"
+                   "(defn less [n i64] -> i64 (- n 1)) (defn f [n i64] -> i64 :ensures (>= result 0) (become (less n)))"
+                   "(defn f [n i64] -> i64 :ensures (> result n) (+ n 1))" ; not for the largest i64
+                   "(defn f [n i64] -> i64 :ensures (> result 0) (var c 0) (for [i 0 n] (inc! c)) c)"]]
+      (rejects (str "ens" i) (str body " (defn main [] (println (f 7)))") "octagon_ensures_violation"))
+    (rejects "ens-end" "(defn f [n i64] -> i64 :ensures (> result 0) (when (> n 0) (return n))) (defn main [] (println (f 1)))" "type_mismatch")
+    (prints "ens-ok" (str PER-HEAD "(defn top [a i64, b i64] -> i64 :ensures (and (>= result a) (>= result b)) (if (> a b) a b)) (defn wide [a i64, b i64] -> i64 :ensures (>= result a) (top b a)) (defn main [] (println (wide 4 9) \" \" (wide 9 4) \" \" (per-head 100 (top 5 1))))") "9 9 20"))
+
+  (audit "the standard library against other programs"
+    (check! (= (sh (str CC " run tests/stdlib.lun > " T "std.out 2>&1")) 0) (str "stdlib: " (fs/read-text (str T "std.out")))))
+
+  (audit "an index outside: a stop, or a proof that it cannot be"
+    (traps "idx1" "(defn main [] (def v [5 6 7]) (for [i 0 4] (println (at v i))))")
+    (traps "idx2" "(defn main [] (def b (Bytes/zeroed 8)) (var i 7) (while (>= i -1) (set! (at b i) i) (dec! i)))")
+    (traps "idx3" "(defn main [] (def n (str/to-i64 \"-1\")) (def b (Bytes/zeroed 6)) (when (< n 6) (println (at b n))))")
+    (def down "(defn main [] (def b (Bytes/zeroed 20)) (var i (- (.len b) 1)) (while (>= i 0) (set! (at b i) (- 19 i)) (dec! i)) (println (at b 4) \" \" (at b 19)))")
+    (proves "idx-ok" down "bounds_elided=3/3")
+    (prints "idx-run" down "15 0"))
+
+  (audit "names, types, fields and values that were given away"
+    (rejects "name1" "(defn main [] (println (+ total 1)))" "undefined_variable")
+    (rejects "name2" "(defn main [] (def n 1) (inc! n))" "immutable_assign")
+    (rejects "type1" "(defn area [w i64] -> f64 (* w 2.5)) (defn main [] (println (area 2)))" "type_mismatch")
+    (rejects "type2" "(defn f [s str] -> i64 (if (= s \"a\") 1 \"b\")) (defn main [] (println (f \"a\")))" "type_mismatch")
+    (rejects "field" "(defstruct City [name str]) (defn main [] (def c (City \"Riga\")) (println c.mayor))" "unknown_field")
+    (def EAT "(defn eat [v (Vec str)] -> i64 (.len v)) (defn main [] (var names [\"a\" \"b\"]) ")
+    (rejects "move1" (str EAT "(def n (eat (take names))) (println n (.last names)))") "use_after_move")
+    (rejects "move2" (str EAT "(for [i 0 3] (when (> i 0) (println (eat (take names))))))") "use_after_move")
+    (rejects "move3" (str EAT "(when (> (.len names) 1) (eat (take names))) (println (.len names)))") "use_after_move")
+    (rejects "move4" (str EAT "(loop (when (= (eat (take names)) 2) (break))) (println (.len names)))") "use_after_move")
+    (rejects "move5" (str EAT "(for [i 0 3] (println (.len names)) (when (= i 1) (eat (take names)) (continue))))") "use_after_move")
+    (prints "move6" (str EAT "(for [i 0 3] (print (eat (take names))) (set! names [\"c\"]) (continue)) (println))") "211"))
+
+  (audit "match covers every case"
+    (rejects "match1" "(defenum Light Red Amber (Blink i64)) (defn secs [l Light] -> i64 (match l (Red 30) ((Blink n) n))) (defn main [] (println (secs Red)))" "non_exhaustive_match")
+    (rejects "match2" "(defn main [] (println (match (the (Option i64) None) ((Some n) n))))" "non_exhaustive_match")
+    (check! (= (sh (str CC " run examples/inventory.lun | grep -q 'most of all: lamp'")) 0) "inventory.lun"))
+
+  (audit "programs of several files, and releases in the middle form"
+    (check! (= (sh (str CC " run tests/modules/main.lun | grep -q 'modules: all ok'")) 0) "modules")
+    (def p (src "pen" "(defstruct Pen [ink str]) (defn f [n i64] -> i64 (def p (Pen (str \"blue\" n))) (when (> n 3) (return 1)) (def sb (new StringBuilder)) (.push sb p.ink) (println (.finish sb)) 2) (defn main [] (assert= (+ (f 1) (f 9)) 3))"))
+    (check! (= (sh (str CC " build --emit-mir " p " -o " p ".mir")) 0) "pen: emit-mir")
+    (def ir (fs/read-text (str p ".mir")))
+    (check! (and (str/contains ir "call drop:core/StringBuilder(") (str/contains ir "call drop:main/Pen(")) "pen: a release is missing"))
+
+  (audit "arithmetic that wraps proves nothing"
+    (each [i body ["(defn f [n i64] -> i64 (if (> n 0) (per-head 9 (* n 2)) 0)) (defn main [] (println (f 4611686018427387904)))"
+                   "(defn f [n i64] -> i64 (if (< n 0) 0 (per-head 9 (+ n 1)))) (defn main [] (println (f 9223372036854775807)))"
+                   "(defn f [n i64] -> i64 (if (< n 0) (per-head 9 (- n)) 0)) (defn main [] (println (f -9223372036854775808)))"
+                   "(defn f [a i64, b i64] -> i64 (if (and (> a 0) (> b 0)) (per-head 9 (+ a b)) 0)) (defn main [] (println (f 9223372036854775807 1)))"
+                   "(defn debt [n i64] -> i64 :requires (< n 0) n) (defn main [] (println (debt 8000000000000000000)))"]]
+      (rejects (str "wrap" i) (str PER-HEAD body) "octagon_contract_violation"))
+    (traps "wrap-add" "(defn main [] (def v [1 2 3]) (def far (str/to-i64 \"9223372036854775807\")) (when (>= far 0) (def i (+ far 1)) (when (< i (.len v)) (println (at v i)))))")
+    (traps "wrap-mul" "(defn main [] (def b (Bytes/zeroed 10)) (var i 3) (while (< i (.len b)) (println (at b i)) (set! i (* i 3074457345618258603))))")
+    (prints "wrap-same" "(defn main [] (def k 4000000000) (def r (str/to-i64 \"4000000000\")) (println (* k k) \" \" (* r r) \" \" (< (* r k) 0)))" "-2446744073709551616 -2446744073709551616 true"))
+
+  (audit "containers with two names"
+    (traps "alias1" "(defn main [] (def v [4 5 6]) (def w v) (for [i 0 (.len v)] (.truncate w 1) (println (at v i))))")
+    (traps "alias2" "(defn drain [from (Vec i64), log (Vec i64)] (while (> (.len from) 0) (println (.pop log)) (println (at from 0)))) (defn main [] (def v [8]) (drain v v))")
+    (traps "alias3" "(defn halve [v (Vec i64)] (.truncate v (/ (.len v) 2))) (defn main [] (def v [1 2 3 4]) (when (> (.len v) 3) (halve v) (println (at v 3))))")
+    (traps "alias4" "(defn main [] (var b (Bytes/zeroed 9)) (for [i 0 (.len b)] (set! b (Bytes/zeroed (- 8 i))) (println (at b i))))")
+    (prints "alias5" "(defn main [] (def v (new (Vec i64) 2)) (def w v) (for [i 0 100] (.push w i) (.push v (* i 2))) (println (.len w) \" \" (at v 199) \" \" (at w 100)))" "200 198 50")
+    (traps "m17e" "(defstruct Box [v (Vec i64)]) (defn main [] (def a [1 2 3]) (def bx (Box a)) (when (= (.len a) 3) (.clear (.v bx)) (println (at a 2))))")
+    (traps "m17f" "(defn main [] (def a [1 2 3]) (def f (fn [x i64] -> i64 (.clear a) x)) (when (= (.len a) 3) (println (f 1)) (println (at a 2))))")
+    (traps "m17h" "(defn main [] (def v [1 2 3]) (def o (Some v)) (when (= (.len v) 3) (match o ((Some w) (.clear w)) (None (do))) (println (at v 2))))")
+    (traps "m17w" "(defn main [] (def v [1 2 3]) (def w (weak v)) (when (= (.len v) 3) (match (.get w) ((Some u) (.clear u)) (None (do))) (println (at v 2))))")
+    (traps "m17i" "(defn wipe [o (Option (Vec i64))] (match o ((Some w) (.clear w)) (None (do)))) (defn main [] (def v [1 2 3]) (def o (Some v)) (when (= (.len v) 3) (wipe o) (println (at v 2))))")
+    (traps "m17j" "(defn main [] (def vv [[1 2] [3 4]]) (def a (at vv 0)) (when (> (.len a) 1) (.clear (at vv 0)) (println (at a 1))))")
+    (traps "m17k" "(var g (new (Vec i64))) (defn wipe [] (.clear g)) (defn main [] (def v g) (.push v 1) (when (= (.len v) 1) (wipe) (println (at v 0))))")
+    (traps "m17m" "(defn main [] (def v [1 2 3]) (def f (fn [x (Vec i64)] -> i64 (.clear x) 0)) (when (= (.len v) 3) (println (f v)) (println (at v 2))))")
+    (traps "m17n" "(defn wipe [x (Vec i64)] -> i64 (.clear x) 0) (defn via [g (fn [(Vec i64)] i64), x (Vec i64)] -> i64 (g x)) (defn main [] (def v [1 2 3]) (when (= (.len v) 3) (println (via wipe v)) (println (at v 2))))")
+    (prints "m17l" "(defn main [] (var c 0) (for [i 9223372036854775805 :through 9223372036854775807] (inc! c)) (for [i 3 :through 2] (inc! c)) (println c))" "3")
+    ;; a drop runs with no call in the code
+    (def sh "(defstruct S [v (Vec i64)]) (impl S (defn drop [self] (.clear self.v))) ")
+    (traps "m17o" (str sh "(defn main [] (def v [1 2 3]) (when (= (.len v) 3) (let [s (S v)] (println (.len s.v))) (println (at v 2))))"))
+    (traps "m17p" (str sh "(defn main [] (def v [1 2 3]) (println (at v (let [s (S v)] (- (.len v) 1)))))"))
+    (traps "m17q" (str sh "(defn n [s S] -> i64 (.len s.v)) (defn main [] (def v [1 2 3]) (when (= (.len v) 3) (println (n (S v))) (println (at v 2))))"))
+    (traps "m17r" (str sh "(defn f [v (Vec i64)] (def s (S v)) (println (.len s.v))) (defn main [] (def v [1 2 3]) (when (= (.len v) 3) (f v) (println (at v 2))))"))
+    (rejects "m17s" (str sh "(defn f [v (Vec i64)] -> (Vec i64) :requires (= (.len v) 3) :ensures (= (.len result) 3) (def s (S v)) v) (defn main [] (println (at (f [1 2 3]) 2)))") "octagon_ensures_violation"))
+
+  (audit "capabilities count through everything that a function calls"
+    (rejects "cap1" "(defn f [] -> i64 :with [pure] (sys/exec \"true\")) (defn main [] (println (f)))" "capability_violation")
+    (rejects "cap2" "(defn log [s str] (fs/write-text \"/tmp/lunula-never\" s) (do)) (defn f [n i64] -> i64 :with [fs/Read] (log \"x\") n) (defn main [] (println (f 1)))" "capability_violation")
+    (rejects "cap3" "(defn a [n i64] -> i64 (if (= n 0) (sys/exec \"true\") (b (- n 1)))) (defn b [n i64] -> i64 (a n)) (defn f [] -> i64 :with [pure] (b 2)) (defn main [] (println (f)))" "capability_violation")
+    (rejects "cap4" "(defstruct Disk [path str]) (impl Disk (defn size [self] -> i64 (str/len (fs/read-text self.path)))) (defn f [d Disk] -> i64 :with [pure] (.size d)) (defn main [] (println (f (Disk \"/etc/hosts\"))))" "capability_violation")
+    (rejects "cap5" "(defn twice [f (fn [i64] i64), x i64] -> i64 :with [pure] (f (f x))) (defn main [] (println (twice (fn [x i64] -> i64 (+ x 1)) 1)))" "capability_violation")
+    (rejects "cap6" "(extern getppid [] -> i32) (defn f [] -> i64 :with [sys/Exec] (getppid)) (defn main [] (println (f)))" "capability_violation")
+    (check! (= (sh (str CC " check " (src "cap7" "(defn save [s str] -> bool :with [fs/Write] (fs/write-text \"/tmp/lunula-never\" s)) (defn both [] -> bool :with [fs/Read fs/Write] (save (fs/read-text \"/etc/hosts\"))) (defn main [] (println (both)))") " >/dev/null")) 0) "cap7: what a function declares, it may do")
+    (def fx "(defstruct S [x i64]) (impl S (defn drop [self] (fs/write-text \"/tmp/lunula-never\" \"x\") (do))) ")
+    (rejects "m18h" (str fx "(defn p [] -> i64 :with [pure] (def s (S 1)) s.x) (defn main [] (println (p)))") "capability_violation")
+    (rejects "m18i" (str fx "(defn n [s S] -> i64 s.x) (defn q [] -> i64 (n (S 1))) (defn p [] -> i64 :with [pure] (q)) (defn main [] (println (p)))") "capability_violation")
+    (rejects "m18j" "(defn p [x i64] -> i64 :with [pure] (.len (as (Vec i64) (as Ptr x)))) (defn main [] (println (p 8)))" "capability_violation")
+    (rejects "m18k" "(defn p [v (Vec i64)] -> i64 :with [pure] (core/mem-free (.data v)) 1) (defn main [] (println (p [1 2])))" "capability_violation")
+    ;; a file reached through std/.. is not the library
+    (src "m18lib" "(defn peek [x i64] -> i64 (raw/load i64 (as Ptr x) 0))")
+    (rejects "m18l" (str "(use std/../../../../../../../../../../.." T "m18lib :as u) (defn p [x i64] -> i64 :with [pure] (u/peek x)) (defn main [] (println (p 0)))") "module_not_found"))
+
+  (audit "wasm32 has the same checks"
+    (rejects-wasm "w1" (str PER-HEAD "(defn run [n i64] -> i64 (per-head 5 n))") "octagon_contract_violation")
+    (rejects-wasm "w2" "(defn run [n i64] -> i64 :ensures (>= result 0) (- n 1))" "octagon_ensures_violation")
+    (rejects-wasm "w3" "(defn run [] -> i64 :with [pure] (str/len (fs/read-text \"a\")))" "capability_violation")
+    (rejects-wasm "w4" "(defn run [n i64] -> i64 (* n rate))" "undefined_variable")
+    (rejects-wasm "w5" "(defn run [n i64] -> i64 (def m n) (+= m 1) m)" "immutable_assign")
+    (rejects-wasm "w6" "(defn run [n i64] -> i64 (if (> n 0) \"yes\" 0))" "type_mismatch")
+    (rejects-wasm "w7" "(defn run [n i64] -> i64 (tax n))" "undefined_function"))
+
+  (audit "each way out of a loop releases what it leaves"
+    (def p (src "ways" (str "(defn pick [n i64] -> i64 (for [i 0 10] (def b (Bytes/zeroed 50000)) (set! (at b i) 1) (set! (at b 40000) 1) (when (= i (% n 10)) (return (+ i (at b i))))) 0)\n"
+                            "(defn main [] (var t 0) (for [n 0 6000] (def v (new (Vec i64) 8000)) (.push v n) (when (= (% n 3) 0) (continue)) (when (= n 5999) (break)) (+= t (pick (at v 0)))) (println t))")))
+    (check! (= (sh (str CC " build " p " -o " p ".bin && " p ".bin > " p ".out")) 0) "ways: build and run")
+    (check! (= (str/trim (fs/read-text (str p ".out"))) "21990") "ways: sum") ; 200 times 110, less 10 for the last one
+    (memory-below "ways" p 64)
+    ;; values inside values: each trip replaces a tree, a table and closures
+    (def q (src "m20b" (str "(defstruct N [name str, kids (Vec N), f (fn [i64] str)]) (var root (N \"r\" (new (Vec N)) (fn [i i64] -> str (str i)))) (var seen (new (Map str (Vec str))))\n"
+                            "(defn grow [d i64, i i64] -> N (def n (N (str \"node \" i) (new (Vec N)) (fn [x i64] -> str (str x \" of \" i)))) (when (> d 0) (for [k 0 3] (.push n.kids (grow (- d 1) (+ i k))))) n)\n"
+                            "(defn size [n N] -> i64 (var s (.len (.f n 1))) (each [k n.kids] (+= s (size k))) s)\n"
+                            "(defn main [] (var t 0) (for [i 0 4000] (set! root (grow 4 i)) (.put seen (str \"k\" (% i 10)) (.map root.kids (fn [n N] -> str n.name))) (+= t (size root))) (println t (.len seen)))")))
+    (check! (= (sh (str CC " build " q " -o " q ".bin && " q ".bin > " q ".out")) 0) "m20b build/run")
+    (memory-below "m20b" q 64))
+
+  (audit "a string can be read at any place"
+    (prints "text1" "(defn main [] (def s (str \"mo\" \"on\")) (for [i -2 6] (print (str/byte-at s i) \" \")) (println (str/byte-at s -9223372036854775808) (str/byte-at s 9223372036854775807) (str/byte-at \"\" 0)))" "0 0 109 111 111 110 0 0 000")
+    (prints "text2" "(defn main [] (def s (str \"mo\" \"on\")) (println (str/slice s 2 99) \",\" (str/slice s -7 2) \",\" (str/slice s 1 3) \",\" (str/slice s 4 9) \",\" (str/slice s -9223372036854775808 9223372036854775807) \",\" (str/slice s 5000000000 6000000000) \".\"))" "on,mo,oo,,moon,.")
+    (traps "text3" "(defn main [] (println (at \"moon\" (str/to-i64 \"4\"))))"))
+
+  (audit "macros: hygiene, errors, limits"
+    (prints "m22a" "(defmacro twice [e] `(let [t# ~e] (+ t# t#))) (defn main [] (def t 5) (println (twice (+ t 1))))" "12")
+    (prints "m22b" "(comptime (defn fact [n] (if (< n 2) 1 (* n (fact (- n 1)))))) (defmacro const-fact [n] (fact n)) (defn main [] (println (const-fact 20)))" "2432902008176640000")
+    (prints "m22e" "(defmacro m [] (let [x 1] `(println ~(str `(a `(b ~x ~~x)))))) (defn main [] (m))" "(a (quasiquote (b (unquote x) (unquote 1))))")
+    (rejects "m22c" "(defmacro bad [x] (error \"nope\")) (defn main [] (bad 1))" "macro_error")
+    (rejects "m22d" "(comptime (defn loop-forever [n] (loop-forever n))) (defmacro m [] (loop-forever 1)) (defn main [] (m))" "macro_error"))
+
+  (audit "hidden state: privacy, stolen lengths, double drops"
+    (rejects "m23a" "(defn main [] (def v [1 2 3]) (set! (.len v) 1000) (println (at v 500)))" "private_field")
+    (rejects "m23b" "(defn main [] (def v [1 2 3]) (.drop v))" "invalid_drop")
+    (rejects "m23e" "(defn main [] (def u [1 2 3]) (def v (the (Vec i64) (Vec :data (.data u) :len 1000 :cap 1000))) (println (at v 500)))" "private_field")
+    (rejects "m23f" "(defstruct S [v (Vec i64)]) (defn main [] (def s (S [1 2 3])) (.drop s.v) (println (at s.v 0)))" "invalid_drop")
+    (rejects "m23g" "(var g [1 2 3]) (defn main [] (.drop g) (println (at g 0)))" "invalid_drop")
+    (rejects "m23h" "(defn main [] (def v [1 2 3]) (Vec/drop v) (println (at v 0)))" "invalid_drop")
+    (prints "m23i" "(defstruct S [x i64]) (impl S (defn drop [self] (.push log self.x))) (defn f [] -> i64 (def s (S 7)) s.x) (def a (f)) (var log (new (Vec i64))) (defn main [] (println a (.len log)))" "71")
+    (rejects "m23c" "(defn main [] (var n 0) (def f (fn [x i64] -> i64 (set! n x) x)) (println (f 1)))" "immutable_assign")
+    (prints "m23d" "(defn main [] (println (/ -9223372036854775808 (str/to-i64 \"-1\")) \" \" (% 7 (str/to-i64 \"-1\"))))" "-9223372036854775808 0"))
+
+  (audit "--strict leaves no unproved check"
+    (strict "m24a" "(defn get [v (Vec i64), i i64] -> i64 (at v i)) (defn main [] (println (get [1 2 3] 1)))" "unproved_check")
+    (strict "m24b" "(defn d [a i64, b i64] -> i64 (/ a b)) (defn main [] (println (d 4 2)))" "unproved_check")
+    (strict "m24c" "(defn main [] (def v [1]) (.clear v) (println (.pop v)))" "octagon_contract_violation")
+    (strict "m24d" "(defn main [] (println (.len (Bytes/zeroed (str/to-i64 \"-1\")))))" "octagon_contract_violation")
+    (strict "m24f" "(defn main [] (def v [1 2 3]) (println (.pop v) (.pop v) (.pop v) (.pop v)))" "octagon_contract_violation")
+    (strict "m24g" "(defn main [] (def v [1 2]) (def w v) (println (.pop w) (.pop v) (.pop w)))" "octagon_contract_violation")
+    (strict "m24e" "(defn main [] (def v [1 2 3]) (println (at v 2) (.pop v) (.last v)))" "")
+    (check! (= (sh (str CC " build --strict examples/strict.lun -o " T "m24 && " T "m24 | grep -q 'buckets used: 64'")) 0) "strict example"))
+
+  (audit "the optimizer knows which fields can share memory"
+    (def p (src "m25a" "(defstruct P [x i64, y i64]) (defn main [] (def p (P 1 2)) (set! p.x 3) (println p.y))"))
+    (check! (= (sh (str CC " build --emit-mir " p " -o " p ".mir && test $(grep -oE 'class [0-9]{4,} =|class [0-9]{4,}$' " p ".mir | sort -u | wc -l) -ge 2")) 0) "fields have their own alias classes")
+    (prints "m25b" (str "(defstruct P [x i64, y i64])\n"
+                        "(defn f [a P, b P, n i64] -> i64 (var s 0) (for [i 0 n] (+= a.x i) (set! b.y (+ a.x b.x)) (+= s (+ a.y b.x))) s)\n"
+                        "(defn main [] (def p (P 1 2)) (def q (P 1 2)) (println (f p p 9) \" \" (f p q 9) \" \" p.x \" \" p.y \" \" q.y))") "387 675 73 74 74")
+    (prints "m25c" "(defn main [] (def v [1 2]) (def w v) (var s 0) (for [i 0 50] (.push w i) (+= s (+ (.len v) (at v (- (.len v) 1))))) (println s))" "2600")
+    (prints "m25d" (str "(defstruct A [a i64, b i64]) (defstruct B [c i64])\n"
+                        "(defn main [] (def m (new Arena 64)) (def xa (new (Vec A) 8)) (def xb (new (Vec B) 8)) (var s 0)\n"
+                        " (for [i 0 100] (.reset m) (.push xa (as A (.alloc m 16))) (def o (.last xa)) (set! o.a i) (set! o.b (* i 2)) (def x o.b)\n"
+                        " (.reset m) (.alloc m 8) (.push xb (as B (.alloc m 8))) (def n (.last xb)) (set! n.c 7) (+= s (+ x n.c))) (println s))") "10600")
+    ;; memory of an arena holds old bytes: they are not a value that somebody must release
+    (prints "m25r" (str "(defstruct A [s str, n i64]) (defn main [] (def m (new Arena 4096)) (def p (.alloc m 64)) (raw/fill p 7 64) (.reset m)\n"
+                        " (def o (as A (.alloc m 16))) (set! o.s (str \"x\" 1)) (set! o.n 2) (def v [o o]) (set! (at v 0) (as A (.alloc m 16))) (println o.s o.n (.len v)))") "x122"))
+
+  (audit "effects"
+    (rejects "m26a" (str EFFECTS "(defn main [] (yield 1))") "unhandled_effect")
+    (rejects "m26b" (str EFFECTS "(defn f [] (yield 1)) (defn main [] (def g (fn [] (f))) (g))") "unhandled_effect")
+    (rejects "m26c" (str EFFECTS "(defn main [] (println (handle (do (tell 1) (ask \"a\")) (ask [q] k (resume k 1)))))") "unhandled_effect")
+    (rejects "m26d" (str EFFECTS "(defn main [] (handle (yield 1) (yield [x] k (yield x) (resume k))))") "unhandled_effect")
+    (rejects "m26e" (str EFFECTS "(def g (ask \"a\")) (defn main [] (println g))") "unhandled_effect")
+    (rejects "m26f" (str EFFECTS "(deftest \"t\" (yield 1)) (defn main [])") "unhandled_effect")
+    (rejects "m26g" (str EFFECTS "(defn f [] :with [pure] (yield 1)) (defn main [])") "capability_violation")
+    (rejects "m26h" (str EFFECTS "(defn f [] :with [Gen] (println (ask \"a\"))) (defn main [])") "capability_violation")
+    (prints "m26i" (str EFFECTS "(defn f [] :with [Gen] (yield 1)) (defn g [] :with [pure] (handle (f) (yield [x] k (println x) (resume k)))) (defn main [] (g))") "1")
+    (rejects "m26j" (str EFFECTS "(defn main [] (println (handle (ask \"a\") (ask [q] k (resume k \"text\")) (tell [x] k 0))))") "type_mismatch")
+    (rejects "m26k" (str EFFECTS "(defn main [] (handle (yield 1) (yield [x y] k (resume k))))") "syntax")
+    (rejects "m26l" (str EFFECTS "(defn main [] (handle (yield 1) (yield [x] (println x))))") "macro_error")
+    (rejects "m26m" (str EFFECTS "(defn main [] (def c (the (Cont i64 i64) (Cont))) (println (resume c 1)))") "private_field")
+    (rejects "m26n" (str EFFECTS "(defn f [] -> never (println 1)) (defn main [] (f))") "type_mismatch")
+    (rejects "m26o" (str EFFECTS "(defn main [] (handle (do (yield 1) (return)) (yield [x] k (resume k))))") "cannot_infer")
+    (rejects-wasm "m26p" (str EFFECTS "(defn run [] (handle (yield 1) (yield [x] k (resume k))))") "wasm_unsupported")
+    ;; a continuation runs at most one time, also through a copy and after its handler has ended
+    (stops "m26q" (str EFFECTS "(defn main [] (println (handle (do (yield 1) 5) (yield [x] k (+ (resume k) (resume k))))))") "already used")
+    (stops "m26r" (str EFFECTS "(var kept (new (Vec (Cont void void)))) (defn main [] (handle (yield 1) (yield [x] k (.push kept k) (resume k))) (for [i 0 3] (handle (yield i) (yield [x] k (resume k)))) (resume (at kept 0)))") "already used")
+    (stops "m26s" (str EFFECTS "(var kept (new (Vec (Cont i64 i64)))) (defn main [] (def n (handle (ask \"a\") (ask [q] k (.push kept k) 7) (tell [x] k 0))) (println n (resume (at kept 0) 1)) (println (resume (at kept 0) 2)))") "already used")
+    ;; the compiler blames the place where a closure is made; if one still gets out, the program stops
+    (stops "m26t" (str EFFECTS "(var kept (new (Vec (fn [] void)))) (defn main [] (handle (.push kept (fn [] (yield 1))) (yield [x] k (resume k))) ((at kept 0)))") "has no handler here")
+    ;; other code runs while a function is stopped, so what it knew about shared containers is gone
+    (traps "m26u" (str EFFECTS "(var g [1 2 3]) (defn f [v (Vec i64)] -> i64 (var s 0) (for [i 0 (.len v)] (yield i) (+= s (at v i))) s) (defn main [] (println (handle (f g) (yield [x] k (.clear g) (resume k)))))"))
+    (check! (= (sh (str CC " run tests/effects.lun 2>&1 | grep -q 'no (defn main'; " CC " test tests/effects.lun > " T "m26 && grep -q '13 test(s) passed' " T "m26")) 0) "tests/effects.lun")
+    ;; no memory is left behind: ten million operations, and 200,000 handlers of which each stops early
+    (check! (= (sh (str "ulimit -v 4000000 2>/dev/null; " CC " build " (src "m26v" (str EFFECTS "(defn main [] (def n [0]) (for [i 0 200000] (handle (do (yield i) (yield i)) (yield [x] k (set! (at n 0) (+ (at n 0) 1)) (when (= x -1) (resume k))))) (println (at n 0)))")) " -o " T "m26v && " T "m26v | grep -q 200000")) 0) "handlers left early")
+    (check! (< (sys/child-max-rss) 2000000000) "handlers left early keep their memory"))
+
+  (audit "a Result that nobody uses"
+    (rejects "m27a" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (save 1) (println 1))" "unused_result")
+    (rejects "m27b" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (save 1))" "unused_result")
+    (rejects "m27c" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (when true (save 1)))" "unused_result")
+    (rejects "m27d" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (for [i 0 3] (save i)))" "unused_result")
+    (rejects "m27e" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (match (save 1) ((Ok _) (save 2)) ((Err _) (do))))" "unused_result")
+    (rejects "m27f" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (def f (fn [n i64] (save n))) (f 1) (println 1))" "unused_result")
+    (rejects "m27g" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn main [] (def v [(save 1)]) (.pop v) (println 1))" "unused_result")
+    (rejects "m27h" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(defn run [f (fn [] void)] (f)) (defn main [] (run (fn [] (save 1))))" "unused_result")
+    (rejects "m27i" "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n(deftest \"t\" (save 1)) (defn main [])" "unused_result")
+    (prints "m27p" (str "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n"
+                        "(defn main [] (def v [(save 1) (save 2)]) (.push v (save 3)) (def m (new (Map str (Result i64 str)))) (.put m \"a\" (save 4)) (.put m \"a\" (save 5)) (.remove m \"a\")\n"
+                        " (def w (.filter (.map [1 2 3] (fn [n] (save n))) (fn [r] (.ok? r)))) (.insert v 0 (save 6)) (.reverse v) (.truncate v 3) (ignore (.pop v)) (ignore (save 7)) (ignore 8)\n"
+                        " (println (.len v) \" \" (.len w) \" \" m.len \" \" (.or-else (at v 0) 9)) (.clear v))") "2 1 0 9")
+    (prints "m27q" (str EFFECTS "(defn save [n i64] -> (Result i64 str) (if (> n 1) (Err (str \"full\" n)) (Ok n)))\n"
+                        "(defn main [] (match (handle (do (yield 1) (save 2)) (yield [x] k (resume k))) ((Ok n) (println n)) ((Err e) (println e))))") "full2"))
+
+  (audit "releases that are wrong, and memory that the program manages well"
+    (def C "(extern malloc [i64] -> Ptr) (extern free [Ptr]) (extern realloc [Ptr i64] -> Ptr)\n")
+    (prints "m28a" (str C "(defn main [] (def p (malloc 8)) (raw/store p 0 5) (var own true) (when (> (sys/argc) 5) (free p) (set! own false)) (println (if own (raw/load i64 p 0) 0)) (when own (free p)))") "5")
+    (prints "m28b" (str C "(defn main [] (var p (raw/null)) (for [i 0 4] (def q (malloc 16)) (raw/store q 0 p) (raw/store q 8 i) (set! p q)) (var s 0) (while (!= p (raw/null)) (def n (raw/load Ptr p 0)) (+= s (raw/load i64 p 8)) (free p) (set! p n)) (println s))") "6")
+    (prints "m28c" (str C "(defstruct Buf [p Ptr, n i64, cap i64]) (impl Buf (defn add [self, x i64] (when (= self.n self.cap) (set! self.cap (+ (* self.cap 2) 1)) (set! self.p (realloc self.p (* 8 self.cap)))) (raw/store self.p (* 8 self.n) x) (inc! self.n)) (defn reset [self] (free self.p) (set! self.p (raw/null)) (set! self.n 0) (set! self.cap 0)) (defn drop [self] (free self.p))) (defn main [] (def b (Buf (raw/null) 0 0)) (for [i 0 9] (.add b i)) (println (raw/load i64 b.p 64)) (.reset b) (.add b 3) (println (raw/load i64 b.p 0)))") "8\n3")
+    (prints "m28d" (str C "(defn main [] (def v (new (Vec i64) 100)) (.push v 7) (def d v.data) (.push v 8) (println (raw/load i64 d 8)))") "8")
+    (refuses "m28e" (str C "(defn main [] (def p (malloc 8)) (raw/store p 0 5) (free p) (free p))") "released two times in main/main")
+    (refuses "m28f" (str C "(defn main [] (def p (malloc 8)) (raw/store p 0 5) (free p) (println (raw/load i64 p 0)))") "used after its release in main/main"))
+
+  (audit "what changes in the middle of an expression"
+    (traps "m29a" "(defn f [a (Vec i64), w (Vec i64)] -> i64 (var v a) (if (> (.len w) 3) (at v (do (set! v w) 3)) 0)) (defn main [] (println (f [1] [1 2 3 4 5])))")
+    (traps "m29b" "(defn f [a (Vec i64), w (Vec i64)] (var v a) (when (> (.len w) 3) (set! (at v 3) (do (set! v w) 3)))) (defn main [] (f [1] [1 2 3 4 5]))")
+    (traps "m29c" "(defn f [a (Vec i64), w (Vec i64)] -> i64 (var v a) (if (= (.len w) 3) (do (.push v (do (set! v w) 3)) (at v 3)) 0)) (defn main [] (println (f [1] [1 2 3])))")
+    (def CB "(extern usleep [i64]) (var gv [1 2 3 4]) (defn cb [] (.clear gv))\n")
+    (proves "m29d" (str CB "(defn main [] (def v gv) (def f (as Ptr cb)) (when (> (.len v) 3) (usleep 1) (println (at v 3))))") "bounds_elided=0/1") ; C code can call cb
+    (proves "m29e" (str CB "(defn main [] (def v gv) (when (> (.len v) 3) (usleep 1) (println (at v 3))))") "bounds_elided=1/1")
+    (rejects "m29f" "(defn f [v (Vec i64)] :ensures (> (.len v) 5) (do)) (defn main [] (f [1]))" "octagon_ensures_violation")
+    (rejects "m29g" "(defn f [v (Vec i64), x bool] :ensures (> (.len v) 0) (when x (return)) (.push v 1)) (defn main [] (f [1] true))" "octagon_ensures_violation")
+    (strict "m29h" "(defn f [v (Vec i64)] :ensures (> (.len v) 0) (.push v 1)) (defn main [] (def v (new (Vec i64))) (f v) (println (at v 0)))" ""))
+
+  (audit "fields: another name, a call, a closure, a drop or an effect can change them"
+    (def P "(defstruct Q [k i64]) (defstruct P [n i64, v (Vec i64), in Q])\n")
+    (traps "m30a" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (set! q.n 99) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30b" (str P "(defn bump [p P] (set! p.n 99)) (defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (bump q) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30c" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do ((fn [x i64] -> i64 (set! q.n x) x) 99) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30d" (str P "(defn call [g (fn [] i64)] (g) (do)) (defn f [p P, q P, w (Vec i64)] -> i64 (def g (fn [] -> i64 (set! q.n 99) 0)) (if (and (>= p.n 0) (< p.n (.len w))) (do (call g) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30e" (str P "(defstruct D [p P]) (impl D (defn drop [self] (set! self.p.n 99))) (defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (let [d (D q)] (do)) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30f" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.in.k 0) (< p.in.k (.len w))) (do (set! q.in (Q 99)) (at w p.in.k)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30g" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (var r p) (if (and (>= r.n 0) (< r.n (.len w))) (do (set! r (P 99 w q.in)) (at w r.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30h" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (> (.len p.v) 2) (do (set! q.v [1]) (at p.v 2)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30i" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (> (.len p.v) 2) (do (.clear q.v) (at p.v 2)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30j" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (def v p.v) (if (> (.len p.v) 2) (do (.clear v) (at p.v 2)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30k" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (match (Some q) ((Some r) (set! r.n 99)) (None (do))) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30l" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (raw/store (as Ptr q) 0 99) (set! q.n 99) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30m" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (at w (+ p.n (do (set! q.n 99) p.n))) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30n" (str P "(defn f [p P, q P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (set! p.n (do (set! q.n 9) 99)) (at w p.n)) 0)) (defn main [] (def p (P 2 [1 2 3] (Q 2))) (println (f p p [1 2 3 4 5])))"))
+    (traps "m30o" "(defstruct N [n i64, next (Option N)]) (defn f [w (Vec i64)] -> i64 (var p (N 0 (Some (N 99 None)))) (var s 0) (while (and (>= p.n 0) (< p.n (.len w))) (match p.next ((Some q) (set! p q)) (None (break))) (+= s (at w p.n))) s) (defn main [] (println (f [1 2])))")
+    (traps "m30p" (str EFFECTS P "(defn f [p P, w (Vec i64)] -> i64 (if (and (>= p.n 0) (< p.n (.len w))) (do (yield 1) (at w p.n)) 0)) (defn main [] (def p (P 2 [1] (Q 1))) (println (handle (f p [1 2 3]) (yield [x] k (set! p.n 99) (resume k)))))"))
+    (rejects "m30t" (str PER-HEAD P "(defn bump [p P, x i64] :ensures (= p.n x) (set! p.n x)) (defn f [p P] -> i64 (if (and (> p.n 0) (< p.n 3)) (do (bump p (- p.n 2)) (per-head 10 p.n)) 0)) (defn main [] (println (f (P 2 [1] (Q 1)))))") "octagon_contract_violation")
+    (rejects "m30q" (str P "(defn f [p P] :ensures (= p.n 5) (set! p.n 6)) (defn main [] (f (P 1 [1] (Q 1))))") "octagon_ensures_violation")
+    (rejects "m30r" (str P "(defn need [p P] -> i64 :requires (> p.n 0) (/ 10 p.n)) (defn main [] (def p (P 1 [1] (Q 1))) (def q p) (set! q.n 0) (println (need p)))") "octagon_contract_violation")
+    (rejects "m30s" (str P "(defn need [p P, x i64] -> i64 :requires (> x 0) (set! p.n 0) (/ 10 x)) (defn f [p P] -> i64 :requires (> p.n 0) (need p p.n) (need p p.n)) (defn main [] (println (f (P 1 [1] (Q 1)))))") "octagon_contract_violation"))
+
+  (audit "fields: facts that stay"
+    (def G "(defstruct Grid [n i64, cells (Vec i64)]) (defn make-grid [n i64] -> Grid :requires (>= n 0) :ensures (and (= result.n n) (= (.len result.cells) n)) (def v (new (Vec i64))) (for [i 0 n] (.push v 0)) (Grid :n n :cells v))\n(defn get [g Grid, i i64] -> i64 :requires (and (>= i 0) (< i g.n) (<= g.n (.len g.cells))) (at g.cells i))\n")
+    (strict "m31a" (str G "(defn main [] (def g (make-grid 10)) (for [i 0 g.n] (set! (at g.cells i) i)) (def h g) (println (get h 3)))") "")
+    (strict "m31b" (str G "(defn main [] (def g (make-grid 3)) (println (get g 3)))") "octagon_contract_violation")
+    (strict "m31c" (str G "(defn f [g Grid, i i64] -> i64 (if (and (>= i 0) (< i g.n) (<= g.n (.len g.cells))) (do (.push g.cells 1) (get g i)) 0)) (defn main [] (println (f (make-grid 3) 1)))") "")
+    (strict "m31d" "(defstruct S [a (Vec i64), b (Vec i64)]) (defn main [] (def s (S (new (Vec i64)) [1 2])) (for [i 0 5] (.push s.a i)) (for [i 0 (.len s.a)] (println (at s.a i))) (println (at s.b 1)))" "")
+    (strict "m31e" "(defn main [] (def m (new (Map i64 i64))) (def e (.entry m 7 0)) (+= (at m.vals e) 1) (println (at m.vals e)))" "")
+    (strict "m31f" "(defn main [] (def m (new (Map i64 i64))) (def e (.entry m 7 0)) (.clear m) (println (at m.vals e)))" "unproved_check"))
+
+  (audit "more variables than the prover follows at once"
+    (def sb (new StringBuilder))
+    (.push sb "(defn f [v (Vec i64), s i64] -> i64 (var acc 0)\n")
+    (for [i 0 100] (.push sb (str "(var x" i " (+ s " i "))\n")))
+    (for [i 0 100] (.push sb (str "(when (and (>= x" i " 0) (< x" i " (.len v))) (+= acc (at v x" i ")))\n")))
+    (def many (.finish sb))
+    (strict "m32a" (str many " acc) (defn main [] (println (f [1 2 3] 0)))") "")
+    (strict "m32b" (str many " (+ acc (at v x57))) (defn main [] (println (f [1 2 3] 0)))") "unproved_check")
+    (traps "m32c" (str many " (+ acc (at v x57))) (defn main [] (println (f [1 2 3] 0)))")))
+
+  (audit "a failed proof says what is known and what is missing"
+    (def SP "(defn pick [v (Vec i64), i i64] -> i64 (if (and (>= i 0) (<= i (.len v))) (at v i) 0)) (defn main [] (println (pick [1] 0)))")
+    (strict "m33a" SP "unproved_check")
+    (def e33 (fs/read-text (str T "m33a.lun.err")))
+    (check! (str/contains e33 "= known:   i >= 0; (.len v) >= 0; i <= (.len v)\n") (str "m33a: " e33))
+    (check! (str/contains e33 "= missing: (< i (.len v))\n") (str "m33a: " e33))
+    (rejects "m33b" (str PER-HEAD "(defn half [people i64] -> i64 (if (< people 9) (per-head 10 people) 0)) (defn main [] (println (half 3)))") "octagon_contract_violation")
+    (def f33 (fs/read-text (str T "m33b.lun.err")))
+    (check! (str/contains f33 "= known:   people <= 8\n  = missing: (> people 0)\n") (str "m33b: " f33)))
+
+  (sh (str "rm -f " T "*"))
+  (println g-count " checks, " g-failed " failed")
+  (if (= g-failed 0) 0 1))

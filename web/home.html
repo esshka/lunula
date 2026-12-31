@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lunula, a Lisp that proves its checks</title>
+<meta name="description" content="Lunula is a compiled, statically typed Lisp with no garbage collector. It proves contracts before the program runs. Try the compiler in this page.">
+<meta name="theme-color" content="#09070c">
+<link rel="icon" href="home/favicon.svg">
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="home.css">
+<body>
+<header id="top">
+  <nav aria-label="Main">
+    <a class="logo" href="#top"><img src="home/logo.svg" alt="Lunula" width="216" height="48"></a>
+    <a href="#try">Try it</a>
+    <a href="#speed">Speed</a>
+    <a href="index.html">Tutorial</a>
+    <a href="https://github.com/esshka/lunula">Source</a>
+  </nav>
+  <div id="hero">
+    <h1>The Lisp that proves its checks before it runs</h1>
+    <p>Lunula is a compiled, statically typed Lisp with no garbage collector. It makes native programs and WebAssembly, and its compiler is written in Lunula.</p>
+    <p class="actions"><a class="button" href="#install">Install Lunula</a> <a href="#try">Break a program first</a></p>
+  </div>
+</header>
+
+<main>
+  <section id="try">
+    <p class="folio"><b>02</b>Signal</p>
+    <h2>A proof is a closing parenthesis</h2>
+    <p class="lead">Here are three programs that Lunula refuses. The compiler runs in this page. Change the code, and it looks for the proof again.</p>
+    <div id="tabs" role="tablist" aria-label="Programs"></div>
+    <div id="bench" role="tabpanel" aria-labelledby="tab-0">
+      <div>
+        <p id="say"></p>
+        <div id="editor">
+          <pre aria-hidden="true"></pre>
+          <textarea id="code" aria-label="Code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+        </div>
+        <p id="bar"><button id="fix" disabled></button> <button id="reset" class="quiet" hidden>Break it again</button></p>
+      </div>
+      <div id="orbit">
+        <div id="arcs">
+          <svg viewBox="-150 -118 300 236" aria-hidden="true">
+            <path d="M-36 -111C-145 -77-145 77-36 111C-127 61-127-61-36-111Z"/>
+            <path id="closing" d="M36 -111C145 -77 145 77 36 111C127 61 127-61 36-111Z"/>
+            <circle id="wait" cy="-52" r="11"/>
+            <g id="sun">
+              <path d="M-56 -17A59 59 0 0 1 56 -17L41 -20A46 46 0 0 0-41 -20Z"/>
+              <path d="M56 17A59 59 0 0 1-56 17L-41 20A46 46 0 0 0 41 20Z"/>
+              <path class="flare" d="M-88 0C-52 -11-8 -15 40 -10C-11 -8-12 10-88 0ZM88 0C52 11 8 15-40 10C11 8 12 -10 88 0Z"/>
+            </g>
+          </svg>
+          <div id="verdict" role="status"><p id="word">Loading the compiler</p><dl id="facts"></dl></div>
+        </div>
+        <dl id="signal" aria-hidden="true">
+          <div><dt id="sent">--:--:--.---</dt><dd>(</dd></div>
+          <div><dt id="heard">--:--:--.---</dt><dd id="close">)</dd></div>
+        </dl>
+      </div>
+      <pre id="output" aria-label="Output of the compiler and the program" tabindex="0"></pre>
+    </div>
+  </section>
+
+  <section id="ship" class="paper">
+    <div class="over">
+      <p class="folio"><b>03</b>The ship</p>
+      <h2>What is inside</h2>
+    </div>
+    <img src="home/needle.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a narrow one-seat ship with an open hull, a view from above, and one of its engines.">
+    <div class="points">
+      <div>
+        <h3>Checks that cost nothing</h3>
+        <p>When Lunula can prove that an index is inside the list, the finished program has no check there. Other checks stay, and stop the program with a line number. With <code>--strict</code>, a missing proof is an error.</p>
+      </div>
+      <div>
+        <h3>Memory that comes back by itself</h3>
+        <p>The compiler finds who owns each value and releases it when the last owner goes away. You write no <code>free</code>, and nothing stops your program to look for garbage.</p>
+      </div>
+      <div>
+        <h3>One tool</h3>
+        <p>On ARM64, Lunula writes the program file itself, with no C compiler, assembler or linker. The compiler in this page is one WebAssembly file of about 400 KB.</p>
+      </div>
+      <div>
+        <h3>New code in a running program</h3>
+        <p>With <code>lunula watch</code>, each save puts the new code into the program while it runs. Its state stays.</p>
+      </div>
+      <div>
+        <h3>Macros that you can read</h3>
+        <p>A macro is a function from code to code. <code>lunula expand</code> shows what it made, and larger features, such as effects with handlers, are macros in the library.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="speed">
+    <img src="home/storm.webp" width="1536" height="1024" loading="lazy" alt="The ship flies over the red storms of a planet.">
+    <div class="page">
+      <p class="folio"><b>04</b>Speed</p>
+      <h2>Next to Rust</h2>
+      <p class="lead">CPU time of twelve small programs and their Rust twins, which do the same work and print the same text. The line is Rust, and a shorter bar is a faster Lunula program.</p>
+      <table>
+        <thead><tr><th scope="col">Program</th><th scope="col">Lunula compared with Rust</th><th scope="col">Lunula</th><th scope="col">Rust</th></tr></thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <p class="note">Apple M1 Max, one core, rustc 1.101 with opt-level 3. These programs are small, and a large program can give a different result. The default map of Rust also protects against keys that an attacker selects; ours does not. Run <code>make bench-rust</code> to repeat the test.</p>
+    </div>
+  </section>
+
+  <section id="self" class="paper">
+    <div class="over">
+      <p class="folio"><b>05</b>Specimen</p>
+      <h2>It grows from itself</h2>
+      <p>The compiler is less than 15,000 lines of Lunula. A short Python script translates it to C one time. That first compiler builds the real one, and the real one builds itself again.</p>
+      <p>If the two results differ by one byte, the build fails. So you can build everything from text that you can read, with no binary to trust.</p>
+    </div>
+    <img src="home/crystal.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a crystal tree. Each branch splits into two smaller branches of the same shape.">
+  </section>
+
+  <section id="install">
+    <img src="home/console.webp" width="1100" height="1100" loading="lazy" alt="The pilot pushes a red lever. A galaxy is behind the window.">
+    <div>
+      <p class="folio"><b>06</b>Transmitter</p>
+      <h2>Install</h2>
+      <ol>
+        <li><a href="https://github.com/esshka/lunula/releases/latest">Download the archive</a> for macOS on Apple silicon, or for Linux on ARM64 or x86&#8209;64.</li>
+        <li>Unpack it and run the first example:
+          <pre>tar -xzf lunula-*.tar.gz
+cd lunula-*/
+bin/lunula run examples/hello.lun</pre></li>
+        <li>Open the <a href="index.html">tutorial</a>. It has an editor, so you can also start there and install later.</li>
+      </ol>
+      <p>On x86&#8209;64, native programs also need <code>clang</code>.</p>
+      <h3>Before you depend on it</h3>
+      <ul>
+        <li>The language can still change between versions.</li>
+        <li>Programs use one thread.</li>
+        <li>There is no package manager, editor server or debugger information yet.</li>
+        <li>The network library has plain TCP and no TLS.</li>
+        <li>Values that own each other in a circle stay in memory, unless one of the links is weak.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div>
+    <img src="home/logo-painted.webp" width="640" height="640" loading="lazy" alt="">
+    <p>Open a parenthesis. <a href="index.html">The tutorial</a> starts with one.</p>
+    <p class="note">The code of Lunula is free under the MIT license; the pictures and the logo are not. A lunula is a little moon: Erasmus gave this name to the round bracket. A Lunula program drew the logo at the top of this page.</p>
+  </div>
+</footer>
+<script type="module" src="home.js"></script>

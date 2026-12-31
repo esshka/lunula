@@ -1,0 +1,161 @@
+;; types.lun — interned types, modules, declarations, functions, typed AST.
+
+(def TY-VOID 0) (def TY-I64 1) (def TY-F64 2) (def TY-BOOL 3) (def TY-STR 4)
+(def TY-PTR 5) (def TY-NEVER 6) (def TY-I32 7)
+
+(def K-PRIM 0) (def K-STRUCT 1) (def K-ENUM 2) (def K-FN 3)
+
+;; For K-FN, args are the parameter types and decl is the return type.
+;; For K-ENUM, fields holds every variant's payload types back to back.
+(defstruct Ty [kind i64, name str, decl i64, args (Vec i64), fields (Vec i64), fnames (Vec str),
+               voff (Vec i64), vcnt (Vec i64),
+               holds (Vec i64), caps (Vec i64), foreign bool, counted bool, whole bool, weak i64]) ; the last line is for keep.lun
+
+(var g-tys (new (Vec Ty)))
+(var g-tykey (new (Map str i64)))
+
+(defn add-ty [kind i64, name str, decl i64, args (Vec i64)] -> i64
+  (.push g-tys (Ty :kind kind :name name :decl decl :args args :fields (new (Vec i64)) :fnames (new (Vec str))
+                   :voff (new (Vec i64)) :vcnt (new (Vec i64))
+                   :holds (new (Vec i64)) :caps (new (Vec i64)) :foreign false :counted false :whole false :weak -1))
+  (.put g-tykey name (- (.len g-tys) 1))
+  (- (.len g-tys) 1))
+
+(defn ty-name [t i64] -> str (if (< t 0) "_" (.name (at g-tys t))))
+(defn ty-kind [t i64] -> i64 (if (< t 0) K-PRIM (.kind (at g-tys t))))
+(defn is-ref [t i64] -> bool (or (= t TY-STR) (!= (ty-kind t) K-PRIM)))
+
+(defn fn-type [args (Vec i64), ret i64] -> i64
+  (def sb (new StringBuilder))
+  (.push sb "(fn [")
+  (for [i 0 (.len args)]
+    (when (> i 0) (.push sb " "))
+    (.push sb (ty-name (at args i))))
+  (.push sb "] ") (.push sb (ty-name ret)) (.push sb ")")
+  (def key (.finish sb))
+  (def t (.get-or g-tykey key -1))
+  (if (>= t 0) t (add-ty K-FN key ret args)))
+
+;; --- modules -----------------------------------------------------------------
+
+(defstruct Mod [name str, dir str, std bool, alias (Map str i64), names (Map str str)])
+(var g-mods (new (Vec Mod)))
+(var g-modkey (new (Map str i64)))
+
+;; --- declarations ------------------------------------------------------------
+
+(def D-FN 1) (def D-STRUCT 2) (def D-ENUM 3) (def D-CONST 4) (def D-GLOBAL 5)
+(def D-EXTERN 6) (def D-ALIAS 7) (def D-VARIANT 8) (def D-CAP 9)
+
+(defstruct Def [kind i64, name str, mod i64, sx Sexp, pub bool, tps (Vec str), own Sexp, x i64, y i64])
+(var g-defs (new (Vec Def)))
+(var g-defkey (new (Map str i64)))
+
+;; --- typed AST ----------------------------------------------------------------
+
+(def N-INT 1) (def N-FLT 2) (def N-STR 3) (def N-BOOL 4) (def N-LOCAL 5) (def N-GLOBAL 6)
+(def N-FNREF 7) (def N-CALL 8) (def N-ICALL 9) (def N-EXT 10) (def N-BIN 11) (def N-NEG 12)
+(def N-AND 13) (def N-OR 14) (def N-NOT 15) (def N-CAST 16) (def N-IF 17) (def N-WHILE 18)
+(def N-BREAK 19) (def N-CONT 20) (def N-RET 21) (def N-BECOME 22) (def N-DO 23) (def N-LET 24)
+(def N-SET 25) (def N-GSET 26) (def N-FSET 27) (def N-FIELD 28) (def N-AT 29) (def N-ATSET 30)
+(def N-NEW 31) (def N-VARIANT 32) (def N-MATCH 33) (def N-ARM 34) (def N-CLOS 35) (def N-TAKE 36)
+(def N-ASSERT 37) (def N-LOAD 38) (def N-STORE 39) (def N-PADD 40) (def N-COPY 41) (def N-FILL 42)
+(def N-ERR 43) (def N-BITNOT 44) (def N-STRLEN 45) (def N-FOP 46) (def N-NULL 47) (def N-TAGEQ 48)
+(def N-ARGV 49) (def N-TRAP 50) (def N-SWITCH 51) (def N-SIDE 52)
+
+;; operators for N-BIN
+(def O-ADD 1) (def O-SUB 2) (def O-MUL 3) (def O-DIV 4) (def O-REM 5) (def O-AND 6) (def O-OR 7)
+(def O-XOR 8) (def O-SHL 9) (def O-SHR 10) (def O-USHR 11)
+(def O-EQ 20) (def O-NE 21) (def O-LT 22) (def O-LE 23) (def O-GT 24) (def O-GE 25)
+
+;; flag bits
+(def F-FRESH 1)      ; the value is a temporary that is released after its use
+(def F-PROVED 2)     ; octagon proved this bounds check or divisor
+(def F-FREEOLD 8)    ; assignment releases the previous value
+(def F-STRICT 16)    ; contract clause that only --strict enforces
+(def F-KEEP 32)      ; the value belongs to somebody else: count one more reference
+(def F-MOVE 64)      ; the local gives its value away here
+(def F-STAY 128)     ; ... which it cannot do here, because it is used later
+(def F-GIVE 256)     ; the value of this node must belong to who gets it
+(def F-LATE 512)     ; a temporary that lives until the end of the block: it is the local `tmp`
+(def F-HAND 1024)    ; an operand that gives its value to the operation
+
+(defstruct Node [k i64, ty i64, line i64, col i64, file i64, x i64, y i64, s str,
+                 kids (Vec Node), ids (Vec i64), flag i64, tmp i64, caps (Vec Node)]) ; caps: what a closure captures, as nodes
+
+(var g-nonodes (new (Vec Node)))
+(var g-noints (new (Vec i64)))
+
+(defn node [k i64, ty i64, e Sexp] -> Node
+  (Node :k k :ty ty :line (.line e) :col (.col e) :file (.file e) :x 0 :y 0 :s ""
+        :kids g-nonodes :ids g-noints :flag 0 :tmp -1 :caps g-nonodes))
+(defn node1 [k i64, ty i64, e Sexp, a Node] -> Node
+  (def n (node k ty e)) (set! (.kids n) (new (Vec Node))) (.push (.kids n) a) n)
+(defn node2 [k i64, ty i64, e Sexp, a Node, b Node] -> Node
+  (def n (node1 k ty e a)) (.push (.kids n) b) n)
+(defn nk [n Node, i i64] -> Node (at (.kids n) i))
+(defn has-flag [n Node, f i64] -> bool (!= (bit-and (.flag n) f) 0))
+(defn add-flag [n Node, f i64] (set! (.flag n) (bit-or (.flag n) f)))
+
+(var g-dummy (Node :k N-ERR :ty TY-NEVER :line 0 :col 0 :file -1 :x 0 :y 0 :s ""
+                   :kids g-nonodes :ids g-noints :flag 0 :tmp -1 :caps g-nonodes))
+(var g-nosx (Sexp :tag S-SYM :line 0 :col 0 :file -1 :n 0 :s "nil" :kids g-nokids))
+
+;; --- functions ------------------------------------------------------------------
+
+(defstruct Local [name str, ty i64, mut bool, param bool, line i64, oct i64,
+                  esc bool, alias bool, taint bool, sole bool, retf bool, ; own.lun: which names reach the same value
+                  own bool, keep bool, pin bool, moved bool, depth i64, roots (Vec i64)]) ; keep.lun: who releases it
+(defn new-local [name str, t i64, mut bool, param bool, line i64] -> Local
+  (Local :name name :ty t :mut mut :param param :line line :oct -1
+         :esc false :alias param :taint false :sole false :retf false
+         :own false :keep false :pin false :moved false :depth 0 :roots (new (Vec i64))))
+
+(defstruct Fn [name str, def i64, mod i64, sx Sexp, bstart i64, ptys (Vec i64), nparam i64, ret i64,
+               locals (Vec Local), body Node, reqs (Vec Node), enss (Vec Node), resl i64,
+               caps i64, perf i64, eff i64, done bool, parent i64, capo (Vec i64), capi (Vec i64),
+               fresh bool, gives i64, lm (Vec i64), pesc (Vec bool), pret (Vec bool), mutp (Vec bool), muto bool,
+               pown (Vec bool), pder (Vec bool), ppin (Vec bool), rown bool, fixed bool, kills (Vec i64), ; see keep.lun
+               vty i64, ; its type, if it is used as a value
+               tpn (Vec str), tpt (Vec i64), self i64, std bool, reach bool, inferret bool])
+
+(var g-fns (new (Vec Fn)))
+(var g-fnkey (new (Map str i64)))
+
+(defstruct Global [name str, ty i64, mut bool, init i64, sx Sexp, def i64, reach bool])
+(var g-globals (new (Vec Global)))
+(var g-globorder (new (Vec i64)))
+
+(defstruct Ext [name str, args (Vec i64), ret i64, variadic bool, std bool])
+(var g-exts (new (Vec Ext)))
+
+(defstruct Test [name str, fun i64])
+(var g-tests (new (Vec Test)))
+(var g-target "native")
+(var g-hot false)                   ; build a library whose functions can be replaced while it runs
+(var g-strict false)                ; --strict: every check must be proved
+
+;; capability bits
+(def C-RAW 64) (def C-IND 128)
+(def C-USER -256)                                          ; the bits of (defcap ...): these a handler can give
+(var g-capnames (new (Vec str)))
+(defn cap-bit [s str] -> i64
+  (cond ((= s "fs/Read") 1) ((= s "fs/Write") 2) ((= s "sys/Exec") 4) ((= s "sys/Args") 8)
+        ((= s "net/Connect") 16) ((= s "ffi/Raw") C-RAW) ((= s "pure") 0) (else -1)))
+(defn cap-names [bits i64] -> str
+  (def sb (new StringBuilder))
+  (var i 0)
+  (while (< i 64)
+    (when (!= (bit-and bits (<< 1 i)) 0)
+      (when (> (.len sb) 0) (.push sb ", "))
+      (.push sb (cond ((= i 0) "fs/Read") ((= i 1) "fs/Write") ((= i 2) "sys/Exec") ((= i 3) "sys/Args")
+                      ((= i 4) "net/Connect") ((= i 6) "ffi/Raw") ((= i 7) "an indirect call")
+                      ((>= i 8) (at g-capnames (- i 8))) (else "?"))))
+    (inc! i))
+  (if (= (.len sb) 0) "pure" (.finish sb)))
+
+(defn types-init []
+  (def names (new (Vec str)))
+  (.push names "void") (.push names "i64") (.push names "f64") (.push names "bool") (.push names "str")
+  (.push names "Ptr") (.push names "never") (.push names "i32")
+  (for [i 0 (.len names)] (add-ty K-PRIM (at names i) -1 (new (Vec i64)))))

@@ -1,0 +1,93 @@
+;; octagon.lun — checks the verifier's incremental closure (compiler/oct.lun)
+;; against the textbook integer closure, entry by entry, and against brute
+;; force over small integer points.
+(include "../compiler/reader.lun")
+(include "../compiler/macro.lun")
+(include "../compiler/types.lun")
+(include "../compiler/modules.lun")
+(include "../compiler/instance.lun")
+(include "../compiler/check.lun")
+(include "../compiler/forms.lun")
+(include "../compiler/program.lun")
+(include "../compiler/holds.lun")
+(include "../compiler/own.lun")
+(include "../compiler/caps.lun")
+(include "../compiler/oct.lun")
+(include "../compiler/places.lun")
+(include "../compiler/packs.lun")
+(include "../compiler/explain.lun")
+(include "../compiler/contracts.lun")
+(include "../compiler/verify.lun")
+
+(var seed 1)
+(defn rnd [n i64] -> i64
+  (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647))
+  (% (>> seed 7) n))
+
+(def NV 4)
+(def NC 14)
+
+;; Floyd-Warshall, tighten unary bounds, strengthen. False if unsatisfiable.
+(defn full-closure [m (Vec i64), d i64] -> bool
+  (for [k 0 d] (for [i 0 d] (for [j 0 d]
+                              (def a (at m (+ (* i d) k))) (def b (at m (+ (* k d) j)))
+                              (when (and (< a OINF) (< b OINF) (< (+ a b) (at m (+ (* i d) j)))) (set! (at m (+ (* i d) j)) (+ a b))))))
+  (for [i 0 d] (when (< (at m (+ (* i d) i)) 0) (return false)))
+  (for [i 0 d]
+    (def u (+ (* i d) (bit-xor i 1)))
+    (when (< (at m u) OINF) (set! (at m u) (- (at m u) (bit-and (at m u) 1)))))
+  (for [i 0 d]
+    (def a (at m (+ (* i d) (bit-xor i 1)))) (def b (at m (+ (* (bit-xor i 1) d) i)))
+    (when (and (< a OINF) (< b OINF) (< (+ a b) 0)) (return false)))
+  (for [i 0 d] (for [j 0 d]
+                 (def a (at m (+ (* i d) (bit-xor i 1)))) (def b (at m (+ (* (bit-xor j 1) d) j)))
+                 (when (and (< a OINF) (< b OINF) (< (+ (>> a 1) (>> b 1)) (at m (+ (* i d) j))))
+                   (set! (at m (+ (* i d) j)) (+ (>> a 1) (>> b 1))))))
+  true)
+
+(defn main [] -> i64
+  (set! seed (bit-or (bit-and (time/now-ns) 1073741823) 1))
+  (println "seed " seed)
+  (set! od (* 2 NV))
+  (var steps 0) (var looser 0) (var tighter 0) (var empty 0) (var disagree 0) (var lost 0) (var points 0) (var wrong 0)
+  (for [t 0 20000]
+    (set! om (os-top))
+    (def ref (os-top))
+    (def pt [(- (rnd 13) 6) (- (rnd 13) 6) (- (rnd 13) 6) (- (rnd 13) 6)])
+    (def honest (= (rnd 2) 0))                             ; half the systems are built around a known solution
+    (for [c 0 NC]
+      (def i (rnd od)) (def j (rnd od))
+      (when (= i j) (continue))
+      (def vi (if (= (bit-and i 1) 0) (at pt (/ i 2)) (- (at pt (/ i 2)))))
+      (def vj (if (= (bit-and j 1) 0) (at pt (/ j 2)) (- (at pt (/ j 2)))))
+      (def k (if honest (+ (- vj vi) (rnd 5)) (- (rnd 21) 7)))
+      (oadd i j k)
+      (def a (+ (* i od) j)) (def b (+ (* (bit-xor j 1) od) (bit-xor i 1)))
+      (when (< k (at ref a)) (set! (at ref a) k))
+      (when (< k (at ref b)) (set! (at ref b) k))
+      (def sat (full-closure ref od))
+      (inc! steps)
+      (when (!= sat (not (is-bot om))) (inc! disagree))
+      (when (and honest (is-bot om)) (inc! lost))
+      (unless sat (inc! empty) (break))
+      (when (is-bot om) (break))
+      (for [e 0 (* od od)]
+        (when (> (at om e) (at ref e)) (inc! looser))
+        (when (< (at om e) (at ref e)) (inc! tighter))))
+    (when (and honest (not (is-bot om)))                   ; the solution must satisfy every bound
+      (inc! points)
+      (for [i 0 od] (for [j 0 od]
+                      (def vi (if (= (bit-and i 1) 0) (at pt (/ i 2)) (- (at pt (/ i 2)))))
+                      (def vj (if (= (bit-and j 1) 0) (at pt (/ j 2)) (- (at pt (/ j 2)))))
+                      (when (> (- vj vi) (oget i j)) (inc! lost)))))
+    (unless (is-bot om)                                    ; "x, or x + c" is the join of both states
+      (def x (rnd NV)) (def c (if (= (rnd 2) 0) 1 -1))
+      (def both (os-copy om)) (def start (os-copy om))
+      (oshift x c) (join-into both om)
+      (use-state start) (oloosen x c)
+      (for [e 0 (* od od)] (when (!= (at om e) (at both e)) (inc! wrong)))
+      (os-free both))
+    (os-free ref) (os-free om))
+  (println steps " closures compared: " looser " looser, " tighter " tighter, " disagree " wrong emptiness ("
+           empty " empty systems), " points " known solutions, " lost " excluded, " wrong " wrong after oloosen")
+  (if (= (+ tighter disagree lost wrong) 0) 0 1))

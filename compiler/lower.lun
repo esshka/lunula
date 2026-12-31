@@ -1,0 +1,588 @@
+;; lower.lun — typed AST to MIR: expressions, drops and checks.
+;; Functions are lowered on demand from main, so unused code costs nothing.
+;; Code after something that never returns goes into blocks that m-finish removes; there a value can be -1.
+
+(var g-queue (new (Vec i64)))            ; functions still to lower
+(var g-dropq (new (Vec i64)))            ; types that need a drop function; -1 - f: the captures of the closure f
+(var g-lbrk (new (Vec i64))) (var g-lcont (new (Vec i64)))
+(var g-fi 0)
+(var g-loc (new (Vec i64)))              ; local id -> register
+(var g-moves (new (Vec bool)))           ; locals that are set again after their definition
+
+(var g-paranoid false)                    ; keep checks the verifier removed, and report any that fail
+(defn proved [n Node] -> bool (and (has-flag n F-PROVED) (not g-paranoid)))
+
+(defn has-val [t i64] -> bool (and (!= t TY-VOID) (!= t TY-NEVER)))
+(defn cls-of [t i64] -> i64                ; register class of a type
+  (cond ((= t TY-F64) T-F) ((not (has-val t)) -1)
+        ((or (= t TY-I64) (= t TY-BOOL) (= t TY-I32)) T-I) (else T-P)))
+
+(defn fld [t i64, i i64] -> i64 (+ A-FLD (+ (* t 1024) i))) ; alias class of field i of type t: objects never overlap
+
+;; --- symbols -------------------------------------------------------------------------------
+
+(defn fsym [fi i64] -> i64
+  (def f (at g-fns fi))
+  (def key (str "fn " fi))
+  (if (.reach f)
+      (sym-find key)
+      (do (set! (.reach f) true) (.push g-queue fi) (sym-add key (.name f) Y-FN))))
+
+;; In a hot build, calls between user functions go through a slot that a later
+;; version can redirect, and globals are reached through a pointer.
+(defn slot-sym [fi i64] -> i64
+  (def key (str "slot " fi))
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (def s (sym-add key (str "slot:" (.name (at g-fns fi))) Y-RW))
+  (put-addr s (fsym fi))
+  s)
+(defn has-slot [fi i64] -> bool (and g-hot (not (.std (at g-fns fi))) (< (.parent (at g-fns fi)) 0)))
+
+(defn str-const [s str] -> i64
+  (def key (str "str " s))
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (def y (sym-add key (str "s." (.len m-syms)) Y-RO))      ; the upper half of the length is the count: 0
+  (put-word y (str/len s))
+  (def b (.data (at m-syms y)))
+  (for [i 0 (str/len s)] (.push b (str/byte-at s i)))
+  (.push b 0)
+  y)
+
+(defn const-object [key str, name str, fn i64, w i64] -> i64 ; one word, or a function address and one word
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (def y (sym-add key name (if (>= fn 0) Y-REL Y-RO)))
+  (when (>= fn 0) (put-addr y fn))
+  (put-word y w)
+  y)
+
+(defn global-sym [gi i64] -> i64
+  (def g (at g-globals gi))
+  (def key (str "g " gi))
+  (when (.reach g) (return (sym-find key)))
+  (set! (.reach g) true)
+  (def y (sym-add key (str "g:" (.name g)) Y-RW))
+  (put-word y 0)
+  (when g-hot (put-addr (sym-add (str "gp " gi) (str "gp:" (.name g)) Y-RW) y))
+  y)
+(defn gaddr [gi i64] -> i64                                ; where the global lives, from inside a function
+  (def s (global-sym gi))
+  (if g-hot (ld-v T-P (adr-v (sym-find (str "gp " gi))) 0 8 A-ANY) (adr-v s)))
+(defn arg-sym [name str] -> i64                            ; "argc" or "argv"
+  (when (< (sym-find name) 0) (put-word (sym-add name (str "lunula." name) Y-RW) 0))
+  (sym-find name))
+
+(defn c-ext [name str, arg i64, n i64, ret i64] -> i64     ; a C function that the compiler calls itself
+  (for [i 0 (.len g-exts)] (when (= (.name (at g-exts i)) name) (return i)))
+  (def as (new (Vec i64)))
+  (for [i 0 n] (.push as arg))
+  (.push g-exts (Ext :name name :args as :ret ret :variadic false :std true))
+  (- (.len g-exts) 1))
+
+;; --- calls and checks --------------------------------------------------------------------------
+
+(defn c-call [x i64, args (Vec i64)] -> i64
+  (def c (cls-of (.ret (at g-exts x))))
+  (def d (if (< c 0) -1 (vreg c)))
+  (def i (ins M-EXT d -1 -1 -1 x 0)) (set! (.args i) args)
+  d)
+
+(defn poison [c i64] -> i64                                ; a value for code that never runs
+  (def d (vreg c)) (ins (if (= c T-F) M-FLT M-INT) d -1 -1 -1 0 0) d)
+
+(defn gen-discard [n Node] (release-temp n (gen n)))
+
+(defn place-of [n Node] -> str
+  (if (>= (.file n) 0) (str (if (has-flag n F-PROVED) "VERIFIER BUG: " "") (at g-files (.file n)) ":" (.line n) ":" (.col n)) "?"))
+(defn where [n Node] -> i64 (adr-v (str-const (place-of n))))
+(defn stop-with [name str, args (Vec i64)] (call-v (fsym (core-fn name)) -1 args) (ins M-DEAD -1 -1 -1 -1 0 0) (do))
+
+(defn after-call [t i64, r i64] -> i64 (when (= t TY-NEVER) (dead-end)) r)
+
+(defn gen-args [n Node, from i64, vals (Vec i64)] (for [i from (.len (.kids n))] (.push vals (gen-held (nk n i)))))
+(defn free-args [n Node, from i64, vals (Vec i64), skip i64]
+  (for [i from (.len (.kids n))] (release-temp (nk n i) (at vals (+ (- i from) skip)))))
+
+(defn call-code [op i64, code i64, c i64, args (Vec i64)] -> i64
+  (def d (if (< c 0) -1 (vreg c)))
+  (def i (ins op d code -1 -1 0 0)) (set! (.args i) args)
+  d)
+
+(defn gen-call [n Node, tail bool] -> i64
+  (def fi (.x n))
+  (def g (at g-fns fi))
+  (def vals (new (Vec i64)))
+  (def mark (.len g-held))
+  (gen-args n 0 vals)
+  (end-held mark)
+  (when tail (drop-held 0) (drop-owned 0))
+  (def c (if tail -1 (cls-of (.ret g))))
+  (var r -1)
+  (if (has-slot fi)
+      (set! r (call-code (if tail M-TAILI M-ICALL) (ld-v T-P (adr-v (slot-sym fi)) 0 8 A-ANY) c vals))
+      (if tail
+          (do (def i (ins M-TAIL -1 -1 -1 -1 (fsym fi) 0)) (set! (.args i) vals))
+          (set! r (call-v (fsym fi) c vals))))
+  (unless tail
+    (set! r (kept n (after-call (.ty n) r)))
+    (free-args n 0 vals 0))
+  r)
+
+(defn gen-icall [n Node, tail bool] -> i64
+  (def mark (.len g-held))
+  (def f (gen-held (nk n 0)))
+  (def vals (args1 f))
+  (gen-args n 1 vals)
+  (end-held mark)
+  (def code (ld-v T-P f 0 8 A-FIX))
+  (when tail (drop-held 0) (drop-owned 0))
+  (def r (call-code (if tail M-TAILI M-ICALL) code (if tail -1 (cls-of (.ty n))) vals))
+  (unless tail (kept n (after-call (.ty n) r)) (free-args n 1 vals 1) (release-temp (nk n 0) f))
+  r)
+
+(defn gen-ext [n Node] -> i64
+  (def vals (new (Vec i64)))
+  (def mark (.len g-held))
+  (gen-args n 0 vals)
+  (end-held mark)
+  (def r (c-call (.x n) vals))
+  (after-call (.ty n) r)
+  (free-args n 0 vals 0)
+  r)
+
+(defn check-index [n Node, p i64, i i64]                   ; stop unless i < length
+  (unless (proved n)
+    (def len (if (= (.ty (nk n 0)) TY-STR) (ld-v T-I p 0 4 A-EL) (ld-v T-I p 8 8 (fld (.ty (nk n 0)) 1))))
+    (def bad (blk)) (def ok (blk))
+    (brc O-UGE i len bad ok 1)
+    (at-blk bad)
+    (def as (two i len)) (.push as (where n))
+    (stop-with "bounds-fail" as)
+    (at-blk ok)))
+
+(defn alloc [bytes i64] -> i64 (c-call (c-ext "malloc" TY-I64 1 TY-PTR) (args1 (int-v bytes))))
+
+;; --- conditions ----------------------------------------------------------------------------------
+
+(defn gen-branch [n Node, t i64, f i64]                    ; jump on a condition
+  (def k (.k n))
+  (cond
+    ((= k N-NOT) (gen-branch (nk n 0) f t))
+    ((= k N-AND) (def m (blk)) (gen-branch (nk n 0) m f) (at-blk m) (gen-branch (nk n 1) t f))
+    ((= k N-OR) (def m (blk)) (gen-branch (nk n 0) t m) (at-blk m) (gen-branch (nk n 1) t f))
+    ((= k N-BOOL) (jmp (if (= (.x n) 1) t f)))
+    ((and (= k N-BIN) (>= (.x n) O-EQ))
+     (def ty (.ty (nk n 0)))
+     (def a (gen (nk n 0)))
+     (def b (gen (nk n 1)))
+     (def i (ins (if (= ty TY-F64) M-BRF M-BRC) -1 a b -1 (.x n) 0))
+     (set! (.args i) (two t f)))
+    (else
+     (def i (ins M-BR -1 (gen n) -1 -1 0 0))
+     (set! (.args i) (two t f)))))
+
+(defn gen-bool [n Node] -> i64                             ; `and` and `or` as a value
+  (def d (vreg T-I))
+  (def t (blk)) (def f (blk)) (def e (blk))
+  (gen-branch n t f)
+  (at-blk t) (ins M-INT d -1 -1 -1 1 0) (jmp e)
+  (at-blk f) (ins M-INT d -1 -1 -1 0 0) (jmp e)
+  (at-blk e)
+  d)
+
+(defn gen-bin [n Node] -> i64
+  (def op (.x n))
+  (def ty (.ty (nk n 0)))
+  (def a (gen (nk n 0)))
+  (def b (gen (nk n 1)))
+  (def fl (= ty TY-F64))
+  (when (>= op O-EQ)
+    (def d (vreg T-I)) (ins (if fl M-FCMP M-CMP) d a b -1 op 0) (return d))
+  (when fl
+    (when (= op O-REM) (return (c-call (c-ext "fmod" TY-F64 2 TY-F64) (two a b))))
+    (def d (vreg T-F)) (ins M-FBIN d a b -1 op 0) (return d))
+  (def d (vreg T-I))
+  (def div (or (= op O-DIV) (= op O-REM)))
+  (when (and div (not (proved n)))
+    (def bad (blk)) (def ok (blk))
+    (brc O-EQ b (int-v 0) bad ok 1)
+    (at-blk bad)
+    (stop-with "div-fail" (args1 (where n)))
+    (at-blk ok))
+  (ins M-BIN d a b -1 op (if (and div (proved n)) 1 0))
+  d)
+
+(defn gen-cast [n Node] -> i64
+  (def f (.ty (nk n 0))) (def t (.ty n))
+  (var v (gen (nk n 0)))
+  (cond
+    ((and (= t TY-PTR) (= f TY-I64)) (set! v (un-v U-I2P T-P v)))
+    ;; an arena can reuse memory at a new field position; keep old accesses before the new ones
+    ((and (= f TY-PTR) (= (ty-kind t) K-STRUCT)) (set! v (un-v U-FENCE T-P v)))
+    ((and (= t TY-I64) (= f TY-PTR)) (set! v (un-v U-P2I T-I v)))
+    ((and (= t TY-F64) (!= f TY-F64)) (set! v (un-v U-I2F T-F v)))
+    ((and (= t TY-BOOL) (= f TY-I64)) (def d (vreg T-I)) (ins M-CMP d v (int-v 0) -1 O-NE 0) (set! v d))
+    ((and (= t TY-BOOL) (= f TY-F64)) (def z (poison T-F)) (def d (vreg T-I)) (ins M-FCMP d v z -1 O-NE 0) (set! v d))
+    ((and (= t TY-I64) (= f TY-F64)) (set! v (un-v U-F2I T-I v)))
+    (else (do)))
+  (def y (.y n))
+  (cond ((= y 1) (bin-v O-AND v (int-v 255)))
+        ((= y 3) (bin-v O-AND v (int-v 4294967295)))
+        ((= y 2) (un-v U-SX32 T-I v))
+        (else v)))
+
+;; --- blocks and branches ------------------------------------------------------------------------------
+
+(defn gen-into [n Node, d i64]                             ; evaluate a branch; d = its value, or -1
+  (if (< d 0)
+      (gen-discard n)
+      (do (def v (gen n)) (when (>= v 0) (move-to d v)))))
+
+(defn gen-do [n Node] -> i64
+  (def mark (.len g-owned))
+  (def nn (.len (.kids n)))
+  (def val (has-val (.ty n)))
+  (var v -1)
+  (for [i 0 nn]
+    (if (and (= i (- nn 1)) val) (set! v (gen (nk n i))) (gen-discard (nk n i))))
+  (when (and val (< v 0)) (set! v (poison (cls-of (.ty n)))))
+  (when (!= (.ty n) TY-NEVER) (when (and (>= v 0) (> (.len g-owned) mark)) (set! (at m-named v) true)) (drop-owned mark))
+  (forget-owned mark)
+  v)
+
+(defn gen-if [n Node] -> i64
+  (def d (if (has-val (.ty n)) (vreg (cls-of (.ty n))) -1))
+  (def t (blk)) (def f (blk)) (def e (blk))
+  (def one (= (.len (.kids n)) 2))
+  (gen-branch (nk n 0) t (if one e f))
+  (at-blk t) (gen-into (nk n 1) d) (jmp e)
+  (unless one (at-blk f) (gen-into (nk n 2) d) (jmp e))
+  (at-blk e)
+  d)
+
+(defn gen-while [n Node]                                   ; the test is at the bottom too, so a trip has one jump
+  (def body (blk)) (def cont (blk)) (def end (blk))
+  (gen-branch (nk n 0) body end)
+  (inc! m-depth)
+  (at-blk body)
+  (.push g-lbrk end) (.push g-lcont cont) (.push g-lmark (.len g-owned)) (.push g-lheld (.len g-held))
+  (gen-discard (nk n 1))
+  (.pop g-lbrk) (.pop g-lcont) (.pop g-lmark) (.pop g-lheld)
+  (jmp cont)
+  (at-blk cont)
+  (when (= (.len (.kids n)) 3) (gen-discard (nk n 2)))
+  (gen-branch (nk n 0) body end)
+  (dec! m-depth)
+  (at-blk end)
+  (when (= (.ty n) TY-NEVER) (dead-end)))
+
+(defn gen-match [n Node] -> i64
+  (def d (if (has-val (.ty n)) (vreg (cls-of (.ty n))) -1))
+  (def x (nk n 0))
+  (def ty (at g-tys (.ty x)))
+  (def p (gen x))
+  (def nn (.len (.kids n)))
+  (def given (has-flag x F-FRESH))                         ; then the arms own what is inside
+  (def shared (.counted ty))
+  (when (>= p 0) (set! (at m-named p) true))
+  (def sel (ins M-SEL -1 (ld-v T-I p 0 4 A-FIX) -1 -1 0 0))
+  (set! (.args sel) (new (Vec i64)))
+  (def arms (new (Vec i64)))
+  (def end (blk)) (def none (blk))
+  (var other none)
+  (for [i 1 nn]
+    (def b (blk))
+    (.push arms b)
+    (if (< (.x (nk n i)) 0) (set! other b) (do (.push (.args sel) (.x (nk n i))) (.push (.args sel) b))))
+  (.push (.args sel) other)
+  (at-blk none) (ins M-DEAD -1 -1 -1 -1 0 0)
+  (for [i 1 nn]
+    (def arm (nk n i))
+    (def mark (.len g-owned))
+    (at-blk (at arms (- i 1)))
+    (for [j 0 (.len (.ids arm))]
+      (def id (at (.ids arm) j))
+      (def t (at (.fields ty) (+ (at (.voff ty) (.x arm)) j)))
+      (when (or (>= id 0) (and given (not shared) (managed t)))
+        (def v (ld-v (cls-of t) p (+ 8 (* j 8)) 8 A-FIX))
+        (when (>= id 0)
+          (bind id v)
+          (when (or (and given shared) (.keep (at (.locals (at g-fns g-fi)) id))) (unless (and given (not shared)) (count-more v t)))
+          (own-local id v))
+        (when (< id 0) (release v t false))))
+    (when given
+      (cond ((or shared (< (.x arm) 0)) (release p (.ty x) false))
+            ((> (.len (.ids arm)) 0) (c-call (c-ext "free" TY-PTR 1 TY-VOID) (args1 p)) (do)) ; its parts moved to the arm
+            (else (do))))
+    (gen-into (nk arm 0) d)
+    (unless (= (.ty (nk arm 0)) TY-NEVER) (drop-owned mark))
+    (forget-owned mark)
+    (jmp end))
+  (at-blk end)
+  d)
+
+;; --- locals ------------------------------------------------------------------------------------------------
+
+(defn find-moves [n Node]
+  (when (= (.k n) N-SET) (set! (at g-moves (.x n)) true))
+  (for [i 0 (.len (.kids n))] (find-moves (nk n i))))
+
+(defn bind [id i64, v i64]                                 ; a local that never changes is just a name for its value
+  (if (at g-moves id)
+      (do (when (< (at g-loc id) 0)
+            (def r (vreg (at (.cls mf) v)))
+            (set! (at m-named r) true)
+            (set! (at g-loc id) r))
+          (move-to (at g-loc id) v))
+      (do (set! (at m-named v) true)
+          (set! (at g-loc id) v))))
+
+(defn gen-local [id i64] -> i64                            ; a local that changes is copied: a later part of the same
+  (def r (at g-loc id))                                    ; expression can change it
+  (if (at g-moves id)
+      (do (def d (vreg (at (.cls mf) r))) (ins M-MOV d r -1 -1 0 0) d)
+      r))
+
+;; --- raw memory ----------------------------------------------------------------------------------------------
+
+(defn scale-of [off Node, w i64] -> i64                    ; off = x * w: the index x can be used directly
+  (if (and (= w 8) (= (.k off) N-BIN) (= (.x off) O-MUL) (= (.k (nk off 1)) N-INT) (= (.x (nk off 1)) 8)) 8 1))
+(var g-taken (new (Vec i64)))                              ; function, register, ...: values that `raw/take` moved out of memory, for owncheck.lun
+(defn gen-load [n Node] -> i64
+  (def v (gen-load-from n))
+  (when (and (= (.x n) 1) (>= v 0)) (.push g-taken (.sym mf)) (.push g-taken v))
+  v)
+(defn gen-load-from [n Node] -> i64
+  (def p (gen (nk n 0)))
+  (def off (nk n 1))
+  (def w (.y n))
+  (def c (cls-of (.ty n)))
+  (when (= (.k off) N-INT) (return (if (< c 0) -1 (ld-v c p (.x off) w A-EL))))
+  (def s (scale-of off w))
+  (def x (gen (if (= s 8) (nk off 0) off)))
+  (if (< c 0) -1 (ldx-v c p x s w A-EL)))
+(defn gen-store [n Node]
+  (def p (gen (nk n 0)))
+  (def off (nk n 1))
+  (def w (.y n))
+  (def s (scale-of off w))
+  (def x (cond ((= (.k off) N-INT) -1) ((= s 8) (gen (nk off 0))) (else (gen off))))
+  (def v (gen (nk n 2)))
+  (cond ((< v 0) (do))
+        ((< x 0) (st p (.x off) v w A-EL))
+        (else (stx p x s v w A-EL))))
+
+;; --- expressions: each returns a register, or -1 for no value ---------------------------------------------------
+
+(defn thunk [fi i64] -> i64                                ; the constant closure of a named function
+  (def key (str "clos " fi))
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (def f (at g-fns fi))
+  (def outer mf) (def ob mb) (def od m-depth) (def on m-named)
+  (def s (sym-add (str "thunk " fi) (str "thunk:" (.name f)) Y-FN))
+  (m-start s MK-FN (cls-of (.ret f)))
+  (param T-P)
+  (def as (new (Vec i64)))
+  (for [i 0 (.nparam f)] (.push as (param (cls-of (at (.ptys f) i)))))
+  (def i (if (has-slot fi)
+             (ins M-TAILI -1 (ld-v T-P (adr-v (slot-sym fi)) 0 8 A-ANY) -1 -1 0 0)
+             (ins M-TAIL -1 -1 -1 -1 (fsym fi) 0)))
+  (set! (.args i) as)
+  (m-finish)
+  (set! mf outer) (set! mb ob) (set! m-depth od) (set! m-named on)
+  (const-object key (str "clos:" (.name f)) s 0))
+
+(defn gen-closure [n Node] -> i64
+  (def nc (.len (.ids n)))
+  (def code (fsym (.x n)))
+  (when (= nc 0) (return (adr-v (const-object (str "sclos " (.x n)) (str "clos:" (.name (at g-fns (.x n)))) code 0))))
+  (def vals (new (Vec i64)))
+  (var own false)
+  (for [i 0 nc]
+    (.push vals (gen (at (.caps n) i)))
+    (when (managed (.ty (at (.caps n) i))) (set! own (.whole (at g-tys (.ty n))))))
+  (def p (alloc (+ CLOS (* 8 nc))))
+  (st p 0 (adr-v code) 8 A-HDR)
+  (st p 8 (int-v (+ FIRST nc)) 8 A-HDR)
+  (st p 16 (if own (adr-v (captures-sym (.x n))) (null-v)) 8 A-HDR)
+  (for [i 0 nc] (st p (+ CLOS (* 8 i)) (at vals i) 8 A-HDR))
+  p)
+
+(defn gen-object [n Node] -> i64                           ; a struct, or an enum variant with its tag in front
+  (def var (= (.k n) N-VARIANT))
+  (def nn (.len (.kids n)))
+  (when (and var (= nn 0)) (return (adr-v (const-object (str "tag " (.x n)) (str "tag." (.x n)) -1 (.x n)))))
+  (def vals (new (Vec i64)))
+  (def mark (.len g-held))
+  (for [i 0 nn] (.push vals -1))
+  (for [i 0 nn]
+    (def j (if var i (at (.ids n) i)))
+    (set! (at vals j) (gen-held (nk n j))))
+  (end-held mark)
+  (def base (if var 8 0))
+  (def counted (and (not var) (.counted (at g-tys (.ty n)))))
+  (def p (alloc (omax 8 (+ base (* 8 nn) (if var 0 (extra-words (.ty n)))))))
+  (when var (st p 0 (int-v (+ FIRST (.x n))) 8 A-HDR))
+  (when counted (st p (count-at (.ty n)) (int-v 1) 4 A-CNT))
+  (when (and (not var) (>= (.weak (at g-tys (.ty n))) 0)) (st p (side-at (.ty n)) (int-v 0) 8 A-EL))
+  (for [i 0 nn] (st p (+ base (* 8 i)) (at vals i) 8 A-HDR))
+  p)
+
+(defn gen-return [n Node]
+  (def none (= (.len (.kids n)) 0))
+  (def v (if none -1 (gen (nk n 0))))
+  (when (or none (>= v 0))
+    (unless none (set! (at m-named v) true))
+    (drop-held 0) (drop-owned 0)
+    (ins M-RET -1 v -1 -1 0 0)
+    (seal)))
+
+(defn gen [n Node] -> i64
+  (def v (gen-node n (.k n)))
+  (when (and (has-flag n F-LATE) (>= v 0) (not (.pin (at (.locals (at g-fns g-fi)) (.tmp n))))) (push-own v (.ty n) false))
+  v)
+(defn gen-node [n Node, k i64] -> i64
+  (cond
+    ((or (= k N-INT) (= k N-BOOL)) (int-v (.x n)))
+    ((= k N-FLT) (def d (vreg T-F)) (ins M-FLT d -1 -1 -1 (.x n) 0) d)
+    ((= k N-STR) (adr-v (str-const (.s n))))
+    ((or (= k N-LOCAL) (= k N-TAKE))
+     (def v (gen-local (.x n)))
+     (when (has-flag n F-MOVE) (set! (at m-named v) true) (give-local (.x n)))
+     (kept n v))
+    ((= k N-GLOBAL) (def a (gaddr (.x n))) (kept n (ld-v (cls-of (.ty n)) a 0 8 A-ANY)))
+    ((= k N-FNREF) (adr-v (thunk (.x n))))
+    ((= k N-CALL) (gen-call n false))
+    ((= k N-ICALL) (gen-icall n false))
+    ((= k N-EXT) (gen-ext n))
+    ((= k N-BIN) (gen-bin n))
+    ((= k N-NOT) (bin-v O-XOR (gen (nk n 0)) (int-v 1)))
+    ((or (= k N-AND) (= k N-OR)) (gen-bool n))
+    ((= k N-NEG)
+     (def v (gen (nk n 0)))
+     (if (= (.ty n) TY-F64) (un-v U-FNEG T-F v) (bin-v O-SUB (int-v 0) v)))
+    ((= k N-BITNOT) (bin-v O-XOR (gen (nk n 0)) (int-v -1)))
+    ((= k N-CAST) (kept n (gen-cast n)))
+    ((= k N-IF) (gen-if n))
+    ((= k N-WHILE) (gen-while n) -1)
+    ((= k N-DO) (gen-do n))
+    ((= k N-LET)
+     (def v (gen (nk n 0)))
+     (when (>= v 0) (bind (.x n) v) (own-local (.x n) (at g-loc (.x n))))
+     -1)
+    ((= k N-SET)
+     (def v (gen (nk n 0)))
+     (when (>= v 0)
+       (def r (at g-loc (.x n)))
+       (def own (at g-own (.x n)))
+       (if (and (has-flag n F-FREEOLD) (>= own 0))
+           (do (def old (vreg T-P))
+               (set! (at m-named v) true)
+               (ins M-MOV old own -1 -1 0 0) (ins M-MOV r v -1 -1 0 0)
+               (when (!= r own) (ins M-MOV own v -1 -1 0 0) (do))
+               (release old (.ty (nk n 0)) (!= r own)))
+           (move-to r v)))
+     -1)
+    ((= k N-GSET)
+     (def v (gen (nk n 0)))
+     (when (>= v 0)
+       (def a (gaddr (.x n)))
+       (def old (if (has-flag n F-FREEOLD) (ld-v T-P a 0 8 A-ANY) -1))
+       (st a 0 v 8 A-ANY)
+       (when (>= old 0) (release old (.ty (nk n 0)) true))) ; empty, if this runs before the global gets its first value
+     -1)
+    ((= k N-FIELD)
+     (def mark (.len g-held))
+     (def p (gen-held (nk n 0)))
+     (end-held mark)
+     (def v (kept n (ld-v (cls-of (.ty n)) p (* 8 (.x n)) 8 (fld (.ty (nk n 0)) (.x n)))))
+     (release-temp (nk n 0) p)
+     v)
+    ((= k N-FSET)
+     (def mark (.len g-held))
+     (def p (gen-held (nk n 0)))
+     (def v (gen (nk n 1)))
+     (end-held mark)
+     (when (>= v 0)
+       (def c (fld (.ty (nk n 0)) (.x n)))
+       (def old (if (has-flag n F-FREEOLD) (ld-v T-P p (* 8 (.x n)) 8 c) -1))
+       (st p (* 8 (.x n)) v 8 c)
+       (when (>= old 0) (release old (.ty (nk n 1)) false))
+       (release-temp (nk n 0) p))
+     -1)
+    ((= k N-STRLEN)
+     (def p (gen (nk n 0)))
+     (def v (ld-v T-I p 0 4 A-EL))
+     (release-temp (nk n 0) p)
+     v)
+    ((or (= k N-AT) (= k N-ATSET))
+     (def t (.ty (nk n 0)))
+     (def mark (.len g-held))
+     (def p (gen-held (nk n 0)))
+     (def i (gen (nk n 1)))
+     (def v (if (= k N-AT) -1 (gen (nk n 2))))
+     (end-held mark)
+     (when (and (= k N-ATSET) (< v 0)) (return -1))
+     (check-index n p i)
+     (def w (if (or (= t TY-STR) (is-bytes t)) 1 8))
+     (def base (if (= t TY-STR) (padd p 8) (ld-v T-P p 0 8 (fld t 0))))
+     (when (= k N-ATSET)
+       (def old (if (has-flag n F-FREEOLD) (ldx-v T-P base i w w A-EL) -1))
+       (stx base i w v w A-EL)
+       (when (>= old 0) (release old (.ty (nk n 2)) false))
+       (release-temp (nk n 0) p)
+       (return -1))
+     (def r (kept n (ldx-v (cls-of (.ty n)) base i w w A-EL)))
+     (release-temp (nk n 0) p)
+     r)
+    ((or (= k N-NEW) (= k N-VARIANT)) (gen-object n))
+    ((= k N-TAGEQ)
+     (def a (gen (nk n 0))) (def b (gen (nk n 1)))
+     (def x (ld-v T-I a 0 4 A-FIX)) (def y (ld-v T-I b 0 4 A-FIX))
+     (def d (vreg T-I)) (ins M-CMP d x y -1 O-EQ 0) d)
+    ((= k N-MATCH) (gen-match n))
+    ((= k N-CLOS) (gen-closure n))
+    ((= k N-RET) (gen-return n) -1)
+    ((= k N-BECOME)
+     (if (= (.k (nk n 0)) N-CALL) (gen-call (nk n 0) true) (gen-icall (nk n 0) true))
+     (seal)
+     -1)
+    ((or (= k N-BREAK) (= k N-CONT))
+     (def i (- (.len g-lmark) 1))
+     (drop-held (at g-lheld i)) (drop-owned (at g-lmark i))
+     (jmp (if (= k N-BREAK) (at g-lbrk i) (at g-lcont i)))
+     (seal)
+     -1)
+    ((= k N-ASSERT)
+     (def ok (blk)) (def bad (blk))
+     (gen-branch (nk n 0) ok bad)
+     (at-blk bad)
+     (set! (.cold (at (.blks mf) bad)) true)
+     (stop-with "assert-fail" (args1 (adr-v (str-const (.s n)))))
+     (at-blk ok)
+     -1)
+    ((= k N-LOAD) (kept n (gen-load n)))
+    ((= k N-STORE) (gen-store n) -1)
+    ((= k N-SIDE) (padd (gen (nk n 0)) (side-at (.ty (nk n 0)))))
+    ((= k N-PADD)
+     (def p (gen (nk n 0)))
+     (if (= (.k (nk n 1)) N-INT) (padd p (.x (nk n 1))) (padd-v p (gen (nk n 1)))))
+    ((or (= k N-COPY) (= k N-FILL))
+     (def a (gen (nk n 0))) (def b (gen (nk n 1))) (def c (gen (nk n 2)))
+     (ins (if (= k N-COPY) M-COPY M-FILL) -1 a b c 0 0)
+     -1)
+    ((= k N-FOP)
+     (def v (gen (nk n 0)))
+     (def x (.x n))
+     (cond ((= x 6) (un-v U-FBITS T-I v))
+           ((= x 7) (un-v U-BITSF T-F v))
+           ((= x 8) (un-v U-CTZ T-I v))
+           (else (un-v (cond ((= x 1) U-SQRT) ((= x 2) U-FLOOR) ((= x 3) U-CEIL) ((= x 4) U-FABS) (else U-FTRUNC)) T-F v))))
+    ((= k N-NULL) (null-v))
+    ((= k N-ARGV)
+     (if (= (.x n) 0) (ld-v T-I (adr-v (arg-sym "argc")) 0 8 A-ANY) (ld-v T-P (adr-v (arg-sym "argv")) 0 8 A-ANY)))
+    ((= k N-SWITCH) (def a (gen (nk n 0))) (ins M-SWITCH -1 a (gen (nk n 1)) -1 0 0) -1)
+    ((= k N-TRAP) (ins M-TRAP -1 -1 -1 -1 0 0) (dead-end) -1)
+    (else (dead-end) -1)))
+
+(defn padd-v [p i64, x i64] -> i64 (def d (vreg T-P)) (ins M-PADD d p x -1 0 0) d)
+(defn padd [p i64, n i64] -> i64 (padd-v p (int-v n)))

@@ -1,0 +1,99 @@
+;; recur.lun — functions that call themselves: a call at the end becomes a loop, also if its result is only
+;; added to something, and a small function gets copies of itself, so that most calls disappear.
+;; Works on plain code, without phis.
+
+(var tl-op 0) (var tl-with -1)                             ; result * tl-with is returned, where * is tl-op; -1: just the result
+
+(defn joins [op i64] -> bool (or (= op O-ADD) (= op O-MUL) (= op O-AND) (= op O-OR) (= op O-XOR))) ; (a * b) * c = a * (b * c), b * a = a * b
+
+(defn ends-with-call [f MFn, b0 Blk, k0 i64] -> bool       ; after the call at b0[k0], is there nothing to do except to return?
+  (var cur (.d (at (.code b0) k0)))
+  (var b b0) (var k (+ k0 1)) (var steps 0)
+  (def changed (new (Vec i64)))                            ; registers set after the call
+  (set! tl-op 0) (set! tl-with -1)
+  (while (< steps 40)
+    (inc! steps)
+    (def i (at (.code b) k))
+    (def op (.op i))
+    (inc! k)
+    (cond
+      ((= op M-JMP) (set! b (bk f (.n i))) (set! k 0))
+      ((= op M-RET) (return (= (.a i) cur)))
+      ((and (= op M-MOV) (>= cur 0) (= (.a i) cur)) (.push changed (.d i)) (set! cur (.d i)))
+      ((and (= op M-BIN) (>= cur 0) (joins (.n i)) (= (.k i) 0) (= tl-op 0) (!= (= (.a i) cur) (= (.b i) cur)))
+       (def x (if (= (.a i) cur) (.b i) (.a i)))
+       (when (has-i changed x) (return false))
+       (set! tl-op (.n i)) (set! tl-with x)
+       (.push changed (.d i))
+       (set! cur (.d i)))
+      (else (return false))))
+  false)
+
+(defn neutral [op i64] -> i64 (cond ((= op O-MUL) 1) ((= op O-AND) -1) (else 0)))
+
+(defn calls-to-loop [f MFn]                                ; needs tidy code
+  (when (!= (.kind f) MK-FN) (return))
+  (def where (new (Vec i64))) (def with (new (Vec i64)))
+  (var op 0)
+  (for [bi 0 (.len (.order f))]
+    (def b (bk f (at (.order f) bi)))
+    (var last -1)
+    (for [k 0 (.len (.code b))] (when (is-call (.op (at (.code b) k))) (set! last k)))
+    (when (and (>= last 0) (= (.op (at (.code b) last)) M-CALL) (= (.n (at (.code b) last)) (.sym f)) (ends-with-call f b last)
+               (or (= op 0) (= tl-op 0) (= tl-op op)))
+      (.push where (at (.order f) bi)) (.push with tl-with)
+      (when (!= tl-op 0) (set! op tl-op))
+      (.truncate (.code b) (+ last 1))))                   ; the call is the last one until its jump is made
+  (when (= (.len where) 0) (return))
+  (def acc (.len (.cls f)))
+  (when (!= op 0)
+    (.push (.cls f) T-I)
+    (for [bi 0 (.len (.order f))]
+      (def b (bk f (at (.order f) bi)))
+      (def e (block-end b))
+      (when (= (.op e) M-RET)
+        (.push (.cls f) T-I)
+        (def r (- (.len (.cls f)) 1))
+        (def i (new-ins M-BIN r acc op)) (set! (.b i) (.a e))
+        (before-end b i)
+        (set! (.a e) r))))
+  (for [j 0 (.len where)]
+    (def b (bk f (at where j)))
+    (def call (.pop (.code b)))
+    (when (>= (at with j) 0)
+      (def i (new-ins M-BIN acc acc op)) (set! (.b i) (at with j))
+      (.push (.code b) i))
+    (restart f b (.args call)))
+  (new-start f)
+  (when (!= op 0) (before-end (bk f (at (.order f) 0)) (new-ins M-INT acc -1 (neutral op))))
+  (tidy f))
+
+(defn clone-fn [f MFn] -> MFn
+  (def g (MFn :sym (.sym f) :kind (.kind f) :params (copy-i (.params f)) :ret (.ret f) :cls (copy-i (.cls f)) :blks (new (Vec Blk)) :order (copy-i (.order f))))
+  (def same (new (Vec i64)))
+  (for [b 0 (.len (.blks f))] (.push same b))
+  (for [b 0 (.len (.blks f))]
+    (def x (bk f b))
+    (def code (new (Vec Ins)))
+    (for [k 0 (.len (.code x))] (.push code (copy-ins (at (.code x) k) 0 same)))
+    (.push (.blks g) (Blk :code code :depth (.depth x) :cold (.cold x) :live (.live x))))
+  g)
+
+(defn copy-self [f MFn, g MFn] -> bool                     ; copies of g in place of the calls of f in f
+  (def out (new (Vec i64)))
+  (def old (.order f))
+  (var any false)
+  (for [bi 0 (.len old)]
+    (.push out (at old bi))
+    (var cur (at old bi)) (var k 0)
+    (while (< k (.len (.code (bk f cur))))
+      (def b (bk f cur))
+      (def i (at (.code b) k))
+      (inc! k)
+      (when (and (= (.op i) M-CALL) (= (.n i) (.sym f)) (not (.cold b)))
+        (copy-in f b (- k 1) g out)
+        (set! any true)
+        (set! cur (- (.len (.blks f)) 1))
+        (set! k 0))))
+  (set! (.order f) out)
+  any)

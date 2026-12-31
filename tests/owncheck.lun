@@ -1,0 +1,135 @@
+;; owncheck.lun — compiler/owncheck.lun must find errors that this program puts into MIR. Run from the repository root:
+;;   LUNULA_HOME=. bin/lunula run tests/owncheck.lun
+(use ../compiler/main :as lunula)
+
+(def SRC "(defstruct P [n i64, s str])
+(defstruct Q [p P, v (Vec i64)])
+(var kept (new (Vec P)))
+(defn make [n i64] -> P (P n (str \"p\" n)))
+(defn eat [p P] (.push kept p))
+(defn burn [p P] -> i64 (var q p) (set! q (make 2)) q.n)
+(defn one [n i64] -> i64 (def p (make n)) (+ p.n (.len p.s)))
+(defn text [n i64] -> i64 (def s (str \"t\" n)) (.len s))
+(defn branch [n i64] -> i64 (def s (str \"b\" n)) (when (> n 1) (println \"big\")) (.len s))
+(defn trips [n i64] -> i64 (def s (str \"l\" n)) (var k 0) (for [i 0 n] (+= k i)) (+ k (.len s)))
+(defn part [n i64] -> i64 (def q (Q (make n) [n])) (def p q.p) (+ p.n n))
+(defn gives [n i64] -> i64 (def p (make n)) (def r (burn p)) (+ r n))
+(defn change [n i64] -> str (var s (str \"a\" n)) (when (> n 1) (set! s (str s \"b\"))) s)
+(defn item [v (Vec i64), i i64] -> i64 (at v i))
+(defn byte [b Bytes, i i64] -> i64 (at b i))
+(defn value [m (Map str i64), i i64] -> i64 (at m.vals i))
+(defn grow-all [v (Vec i64), b Bytes, m (Map str i64)] (.push v 1) (.clear v) (.push b 1) (.clear b) (.put m \"k\" 1) (.clear m))
+(defn main []
+  (eat (make 1)) (println (one 1) (text 2) (branch 3) (trips 4) (part 5) (gives 6) (change 7))
+  (def v [1 2]) (def b (new Bytes)) (.push b 7) (def m (new (Map str i64))) (.put m \"a\" 1)
+  (println (item v 1) (byte b 0) (value m 0)) (grow-all v b m))")
+
+(var checks 0) (var failed 0)
+(defn check [ok bool, what str] (inc! checks) (unless ok (inc! failed) (println "  FAIL: " what)))
+
+(defn name-of [s i64] -> str (.name (at lunula/m-syms s)))
+(defn fn-of [name str] -> lunula/MFn
+  (each [f lunula/m-fns] (when (= (name-of f.sym) name) (return f)))
+  (panic (str "no function " name)))
+(defn is-call [i lunula/Ins, name str] -> bool (and (= i.op lunula/M-CALL) (str/starts-with (name-of i.n) name)))
+(defn copy-of [i lunula/Ins] -> lunula/Ins (lunula/Ins :op i.op :d -1 :a i.a :b i.b :c i.c :n i.n :w i.w :k i.k :args i.args))
+(defn call-of [name str, a i64, like lunula/Ins] -> lunula/Ins ; the call `like`, but for the register a
+  (def args (new (Vec i64)))
+  (each [j x like.args] (.push args (if (= j 0) a x)))
+  (lunula/Ins :op lunula/M-CALL :d -1 :a -1 :b -1 :c -1 :n like.n :w 0 :k 0 :args args))
+(defn find-call [in str, name str] -> lunula/Ins
+  (each [b (.blks (fn-of in))] (each [i b.code] (when (is-call i name) (return i))))
+  (panic (str in " has no call of " name)))
+
+;; put x before place k of the code, look for errors, and take it out again
+(defn with [code (Vec lunula/Ins), k i64, x lunula/Ins] -> str
+  (.insert code k x)
+  (def e (lunula/own-error))
+  (.remove code k)
+  e)
+(defn finds [e str, kind str, in str, what str]
+  (check (and (str/contains e kind) (str/contains e (str " in " in ", block b"))) (str what ": got `" e "`")))
+
+(def TWICE "released two times") (def LATE "used after its release")
+
+(defn all-twice []                                         ; each release of the program, done two times
+  (each [f lunula/m-fns]
+    (unless (str/starts-with (name-of f.sym) "drop:")
+      (each [b f.blks]
+        (when b.live
+          (var k 0)
+          (while (< k (.len b.code))
+            (def i (at b.code k))
+            (when (is-call i "drop:")
+              (def e (with b.code k (copy-of i)))
+              (check (str/contains e TWICE) (str "two times in " (name-of f.sym) ": " (lunula/show-ins f i) ": got `" e "`")))
+            (inc! k)))))))
+
+(defn early [name str, drop str]                           ; a release that comes directly after its value is made
+  (def f (fn-of name))
+  (def d (find-call name drop))
+  (def v (at d.args 0))
+  (each [b f.blks]
+    (each [k i b.code]
+      (when (and (= i.d v) b.live)
+        (def e (with b.code (+ k 1) (copy-of d)))
+        (check (and (!= e "") (str/contains e name)) (str "too early in " name ": got `" e "`"))
+        (return))))
+  (check false (str name " does not make " drop)))
+
+(defn in-block [name str, drop str, depth i64, want str]   ; one more release in a branch or in a loop
+  (def f (fn-of name))
+  (def d (find-call name drop))
+  (each [k b f.blks]
+    (when (and b.live (if (> depth 0) (= b.depth depth) (and (> k 0) (> (.len b.code) 1) (is-call (at b.code 1) "core/println"))))
+      (finds (with b.code 0 (copy-of d)) want name "one more release in a block")
+      (return)))
+  (check false (str name " has no such block")))
+
+(defn after-load [name str, by str]                        ; the container changes when an address inside it is already in use
+  (def f (fn-of name))
+  (def like (find-call "main/grow-all" by))
+  (for [n 0 (.len f.blks)]
+    (def b (at f.blks (- (.len f.blks) 1 n)))              ; the address is loaded last
+    (when b.live
+      (var last -1)
+      (each [k i b.code] (when (and (= i.op lunula/M-LD) (= (at f.cls i.d) lunula/T-P)) (set! last k)))
+      (when (>= last 0)
+        (def args (call-of by (at f.params 0) like))
+        (def e (with b.code (+ last 1) args))
+        (finds e LATE name (str by " in " name))
+        (return))))
+  (check false (str name " loads no address")))
+
+(defn main [] -> i64
+  (def path (str "/tmp/lunula-owncheck-" (sys/pid) ".lun"))
+  (assert (fs/write-text path SRC))
+  (def ok (lunula/front path true))
+  (sys/exec (str "rm -f " path))
+  (assert ok)
+  (lunula/lower-program false)
+  (check (= (lunula/own-error) "") (str "no error in the program itself, got `" (lunula/own-error) "`"))
+  (all-twice)
+  (early "main/one" "drop:main/P") (early "main/text" "drop:str")
+  (in-block "main/branch" "drop:str" 0 LATE) (in-block "main/trips" "drop:str" 1 TWICE)
+  ;; the called function already released it
+  (def g (fn-of "main/gives"))
+  (each [b g.blks]
+    (each [k i b.code]
+      (when (is-call i "main/burn")
+        (def d (find-call "main/one" "drop:main/P"))
+        (finds (with b.code (+ k 1) (call-of "drop" (at i.args 0) d)) TWICE "main/gives" "a release after the called function did it")
+        (break))))
+  ;; a part of a value, after the value itself went away
+  (def h (fn-of "main/part"))
+  (each [b h.blks]
+    (each [k i b.code]
+      (when (and (= i.op lunula/M-LD) (= (at h.cls i.d) lunula/T-P) b.live)
+        (finds (with b.code (+ k 1) (copy-of (find-call "main/part" "drop:main/Q"))) LATE "main/part" "a field after the release of its struct")
+        (break))))
+  (each [by ["core/Vec.push" "core/Vec.clear"]] (after-load "main/item" by))
+  (each [by ["core/Bytes.push" "core/Bytes.clear"]] (after-load "main/byte" by))
+  (each [by ["core/Map.put" "core/Map.clear"]] (after-load "main/value" by))
+  (check (= (lunula/own-error) "") "no error at the end")
+  (println "ownership check: " checks " checks, " failed " failed")
+  (if (= failed 0) 0 1))

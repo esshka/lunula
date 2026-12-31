@@ -1,0 +1,212 @@
+;; packs.lun — which variables the prover follows at the same time. The cost of the octagon grows with the square
+;; of their number, so each check gets the variables that can matter for it. If they do not fit
+;; together, the function is analysed more than once, with a different set each time. Each proof is valid alone.
+
+(def PACK-RUNS 16)                                         ; a limit for functions with hundreds of variables
+
+(var gr-strong (new (Vec (Vec i64))))                      ; entity -> entities that its value was made from or compared with
+(var gr-weak (new (Vec (Vec i64))))                        ; the other direction of an assignment
+(var ck-need (new (Vec (Vec i64))))                        ; check -> the entities in it
+(var ck-node (new (Vec Node)))
+(var ck-bit (new (Vec i64)))                               ; the flag that says it is proved; 0: always look
+(var pk-in (new (Vec bool)))
+(var pk (new (Vec i64)))
+
+(defn flow [n Node, out (Vec i64)]                         ; the variables that the value of n depends on
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond ((or (= k N-LOCAL) (= k N-TAKE)) (when (is-var-ty (.ty n)) (.push out (.x n))))
+        ((is-len n) (flow (nk n 0) out))
+        ((= k N-FIELD) (def e (ent-of n)) (when (and (>= e 0) (is-var-ty (.ty n))) (.push out e)))
+        ((= k N-DO) (when (> nn 0) (flow (nk n (- nn 1)) out)))
+        ((= k N-MATCH) (for [i 1 nn] (flow (nk (nk n i) 0) out)))
+        ((= k N-CALL) (when (> (.len (.enss (at g-fns (.x n)))) 0) (for [i 0 nn] (flow (nk n i) out))))
+        ((or (= k N-BIN) (= k N-NEG) (= k N-IF) (= k N-AND) (= k N-OR) (= k N-NOT) (= k N-CAST)
+             (and (= k N-NEW) (has-len (.ty n))))
+         (for [i 0 nn] (flow (nk n i) out)))
+        (else (do))))
+(defn flow-of [n Node] -> (Vec i64) (def out (new (Vec i64))) (flow n out) out)
+
+(defn put-new [v (Vec i64), x i64]
+  (for [i 0 (.len v)] (when (= (at v i) x) (return)))
+  (.push v x))
+(defn relate [a i64, b i64] (unless (= a b) (put-new (at gr-strong a) b) (put-new (at gr-strong b) a)))
+(defn link-all [v (Vec i64)] (for [i 1 (.len v)] (relate (at v 0) (at v i)))) ; a star is enough: the rest is two steps away
+(defn link-made [d i64, s i64] (unless (= d s) (put-new (at gr-strong d) s) (put-new (at gr-weak s) d)))
+
+;; the variables of a contract clause of g, for a call with these arguments
+(defn clause-flow [g Fn, c Node, call Node, ents (Vec i64), res i64, out (Vec i64)]
+  (def k (.k c))
+  (cond ((= k N-LOCAL)
+         (cond ((= (.x c) (.resl g)) (when (and (>= res 0) (is-var-ty (ent-ty res))) (.push out res)))
+               ((< (.x c) (.len (.kids call))) (flow (nk call (.x c)) out))))
+        ((and (= k N-FIELD) (not (is-len c)))
+         (def e (sub-ent g c ents res false))
+         (when (and (>= e 0) (is-var-ty (ent-ty e))) (.push out e)))
+        (else (for [i 0 (.len (.kids c))] (clause-flow g (nk c i) call ents res out)))))
+(defn call-ents [n Node] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (for [i 0 (.len (.kids n))] (.push out (ent-of (nk n i))))
+  out)
+(defn link-promises [n Node, res i64]
+  (def g (at g-fns (.x n)))
+  (def ents (call-ents n))
+  (for [i 0 (.len (.enss g))]
+    (def v (new (Vec i64)))
+    (clause-flow g (at (.enss g) i) n ents res v)
+    (link-all v)))
+
+(defn link-copy [d i64, s i64]
+  (when (< s 0) (return))
+  (when (is-var-ty (ent-ty d)) (link-made d s))
+  (for [i 0 (.len pl)]
+    (when (= (.base (at pl i)) d) (link-copy (+ pl-n i) (field-place s (.fi (at pl i)))))))
+(defn link-from [d i64, v Node]                            ; d := v
+  (when (is-var-ty (ent-ty d))
+    (def fs (flow-of v))
+    (for [i 0 (.len fs)] (link-made d (at fs i))))
+  (def ls (leaves-of v))
+  (for [j 0 (.len ls)]
+    (def l (at ls j))
+    (cond ((= (.k l) N-CALL) (link-promises l d))
+          ((has-len (.ty l)) (do))
+          ((= (.k l) N-NEW)
+           (for [i 0 (.len pl)]
+             (when (= (.base (at pl i)) d) (link-from (+ pl-n i) (nk l (.fi (at pl i)))))))
+          ((= (.k l) N-TAKE) (link-copy d (.x l)))
+          ((!= (.ty l) TY-I64) (link-copy d (ent-of l)))
+          (else (do)))))
+
+;; Two counters of one loop, or a counter and the length of a container that gets one more element each time, move
+;; together, and no expression has both of them. The same is true for what the branches of an `if` change.
+(defn moved [n Node, out (Vec i64)]
+  (def k (.k n))
+  (when (= k N-SET) (when (is-var-ty (ent-ty (.x n))) (.push out (.x n))))
+  (when (= k N-FSET) (def t (target-of n)) (when (and (>= t 0) (is-var-ty (ent-ty t))) (.push out t)))
+  (when (= k N-CALL)
+    (for [i 0 (.len (.kids n))]
+      (def e (if (can-resize (.ty (nk n i))) (ent-of (nk n i)) -1))
+      (when (and (>= e 0) (at (.mutp (at g-fns (.x n))) i)) (.push out e))))
+  (for [i 0 (.len (.kids n))] (moved (nk n i) out)))
+(defn link-moved [n Node]
+  (def v (flow-of (nk n 0)))
+  (for [i 1 (.len (.kids n))] (moved (nk n i) v))
+  (for [i 1 (.len v)]
+    (when (!= (at v 0) (at v i)) (put-new (at gr-weak (at v 0)) (at v i)) (put-new (at gr-weak (at v i)) (at v 0)))))
+
+(defn add-check [n Node, bit i64, need (Vec i64)] (.push ck-node n) (.push ck-bit bit) (.push ck-need need) (.push ck-done false))
+(defn req-bit [i i64] -> i64 (if (< i 20) (<< 65536 i) 0)) ; flag bits of a call or a result: clause i is proved
+(defn ens-bit [i i64] -> i64 (if (< i 20) (<< 68719476736 i) 0))
+
+(defn find-links [f Fn, n Node]
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond
+    ((and (= k N-BIN) (>= (.x n) O-EQ)) (link-all (flow-of n)))
+    ((and (= k N-BIN) (or (= (.x n) O-DIV) (= (.x n) O-REM)) (= (.ty n) TY-I64)) (add-check n F-PROVED (flow-of (nk n 1))))
+    ((is-assign n) (def t (target-of n)) (when (>= t 0) (link-from t (assigned n))))
+    ((or (= k N-AT) (= k N-ATSET))
+     (def v (flow-of (nk n 0)))
+     (flow (nk n 1) v)
+     (add-check n F-PROVED v))
+    ((= k N-CALL)
+     (def g (at g-fns (.x n)))
+     (def ents (call-ents n))
+     (for [i 0 (.len (.reqs g))]
+       (def v (new (Vec i64)))
+       (clause-flow g (at (.reqs g) i) n ents -1 v)
+       (link-all v)
+       (add-check n (req-bit i) v))
+     (link-promises n -1))
+    ((and (or (= k N-RET) (= k N-BECOME)) (= nn 1) (>= (.resl f) 0) (> (.len (.enss f)) 0)) (link-from (.resl f) (nk n 0)))
+    ((or (= k N-WHILE) (= k N-IF)) (link-moved n))
+    (else (do)))
+  (for [i 0 nn] (find-links f (nk n i))))
+
+(defn link-function [f Fn]
+  (.clear gr-strong) (.clear gr-weak) (.clear ck-need) (.clear ck-node) (.clear ck-bit) (.clear ck-done)
+  (for [i 0 (ent-count)] (.push gr-strong (new (Vec i64))) (.push gr-weak (new (Vec i64))))
+  (find-links f (.body f))
+  (for [i 0 (.len (.reqs f))] (link-all (flow-of (at (.reqs f) i))))
+  (for [i 0 (.len (.enss f))]
+    (def v (flow-of (at (.enss f) i)))
+    (link-all v)
+    (add-check g-dummy 0 v))
+  (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0)) (link-from (.resl f) (.body f))))
+
+(defn pack-add [e i64] (unless (at pk-in e) (set! (at pk-in e) true) (.push pk e)))
+(defn pack-grow [weak bool, most i64, limit i64]           ; the nearest variables first, but not through one with more than `most` others
+  (var i 0)
+  (while (and (< i (.len pk)) (< (.len pk) limit))
+    (def s (at gr-strong (at pk i))) (def w (at gr-weak (at pk i)))
+    (when (<= (.len s) most)
+      (for [j 0 (.len s)] (when (< (.len pk) limit) (pack-add (at s j))))
+      (when weak (for [j 0 (.len w)] (when (< (.len pk) limit) (pack-add (at w j))))))
+    (inc! i)))
+(def HUB 8) (def ANY 1000000)
+(defn pack-fill [cap i64] (pack-grow false HUB cap) (pack-grow false ANY cap) (pack-grow true ANY cap))
+(defn pack-clear [] (.clear pk) (.clear pk-in) (for [i 0 (ent-count)] (.push pk-in false)))
+(defn pack-seed [c i64] (def v (at ck-need c)) (for [i 0 (.len v)] (pack-add (at v i))))
+(defn pack-cut [n i64] (while (> (.len pk) n) (set! (at pk-in (.pop pk)) false)))
+
+(defn number-pack [f Fn]                                   ; gives the variables of the pack their place in the octagon; 0 is the result
+  (def resz (has-resizing-drop (.body f)))                 ; then a shared container can change its length at the end of any scope
+  (for [e 0 (ent-count)] (ent-set-oct e -1))
+  (var n 1)
+  (for [e 0 (ent-count)]
+    (when (= e pl-n) (set! pl-first n))
+    (def t (ent-ty e))
+    (def shared (or (>= e pl-n) (.alias (ofn-local e))))
+    (when (and (at pk-in e) (!= e (.resl f)) (not (and resz shared (can-resize t))))
+      (ent-set-oct e n) (inc! n)))
+  (when (= (.len pl) 0) (set! pl-first n))
+  (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0) (is-var-ty (.ret f))) (ent-set-oct (.resl f) 0))
+  (set! od (* n 2)))
+
+(defn analyse-packs [f Fn]
+  (link-function f)
+  (def cap (- OVARS 1))
+  (pack-clear)
+  (for [c 0 (.len ck-need)] (pack-seed c))
+  (pack-grow true ANY (+ cap 1))
+  (set! oc-first true)
+  (when (<= (.len pk) cap) (number-pack f) (analyse f) (return))
+  (def runs (pack-many f cap))
+  (pack-single f cap runs))
+(var ck-done (new (Vec bool)))                             ; a run had all that this check depends on
+(defn is-open [c i64] -> bool (not (or (at ck-done c) (has-flag (at ck-node c) (at ck-bit c)))))
+(defn note-done []
+  (def cut (new (Vec bool)))                               ; variables that depend on one outside the pack
+  (for [e 0 (ent-count)] (.push cut (not (at pk-in e))))
+  (var again true)
+  (while again
+    (set! again false)
+    (for [i 0 (.len pk)]
+      (def e (at pk i)) (def s (at gr-strong e))
+      (unless (at cut e)
+        (for [j 0 (.len s)] (when (at cut (at s j)) (set! (at cut e) true) (set! again true))))))
+  (for [c 0 (.len ck-need)]
+    (def v (at ck-need c))
+    (var all true)
+    (for [j 0 (.len v)] (when (at cut (at v j)) (set! all false)))
+    (when all (set! (at ck-done c) true))))
+(defn pack-run [f Fn, cap i64] (pack-fill cap) (note-done) (number-pack f) (analyse f) (set! oc-first false))
+
+(defn pack-many [f Fn, cap i64] -> i64                     ; checks that follow each other share a run; half of the room is for what they depend on
+  (var runs 0) (var c 0)
+  (while (and (< c (.len ck-need)) (< runs PACK-RUNS))
+    (pack-clear)
+    (def from c)
+    (while (and (< c (.len ck-need)) (or (= c from) (<= (+ (.len pk) (.len (at ck-need c))) (/ cap 2))))
+      (when (is-open c) (pack-seed c))
+      (inc! c))
+    (pack-cut cap)
+    (when (or (= runs 0) (> (.len pk) 0)) (pack-run f cap) (inc! runs)))
+  runs)
+(defn pack-single [f Fn, cap i64, done i64]                ; then each open check gets all the room
+  (var runs done)
+  (for [c 0 (.len ck-need)]
+    (when (and (< runs PACK-RUNS) (is-open c) (> (.len (at ck-need c)) 0))
+      (pack-clear) (pack-seed c) (pack-cut cap)
+      (pack-run f cap)
+      (inc! runs))))

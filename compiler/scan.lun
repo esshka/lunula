@@ -1,0 +1,229 @@
+;; scan.lun — loops that search: `while (a[i] < p) i += 1`. Where such a loop ends is hard to predict for the
+;; processor, and a wrong guess costs more than ten instructions. In front of the loop comes a step that tests SCAN
+;; elements without a branch and moves the counter over those that pass. The old loop does the rest.
+;; The index has a check that stops the program, or the loop has a test of its own, such as `(<= i hi)`, that proved the
+;; check. A step reads ahead of that test, so then it also looks at the real length of the array.
+
+(def SCAN 4)
+(var sc-from -1) (var sc-j -1)                             ; the counter in front of the loop, and the register that replaces it; or -1
+(var sc-low -1) (var sc-lim -1) (var sc-all -1)            ; the step can run if sc-low < sc-lim, unsigned; 1 if all elements passed
+(var sc-top (new (Vec Ins))) (var sc-low-code (new (Vec Ins))) (var sc-test (new (Vec Ins))) (var sc-rest (new (Vec Ins)))
+
+(defn is-index-test [i Ins, x i64] -> bool                 ; a rare way out if x is not below a length
+  (and (= (.op i) M-BRC) (= (.a i) x) (or (and (= (.w i) 1) (= (.n i) O-UGE)) (and (= (.w i) 2) (= (.n i) O-ULT)))))
+(defn go-op [e Ins, b i64] -> i64                          ; the operation that is true if e goes to block b; -1: none
+  (cond ((= (at (.args e) 0) b) (.n e)) ((= (.op e) M-BRF) -1) (else (not-op (.n e)))))
+(defn reads-at [v i64, x i64] -> bool                      ; is v the element x of an array?
+  (when (< v 0) (return false))
+  (def i (at vn-def v))
+  (and (= (.op i) M-LDX) (= (.b i) x) (= (.n i) (.w i))))
+
+(defn swap-use [f MFn, b i64, old i64, neu i64]            ; block b reads neu, not old
+  (def m (same-regs f))
+  (set! (at m old) neu)
+  (def code (.code (bk f b)))
+  (for [k 0 (.len code)] (when (!= (.op (at code k)) M-PHI) (each-read (at code k) m))))
+(defn same-regs [f MFn] -> (Vec i64) (def m (new (Vec i64))) (for [v 0 (.len (.cls f))] (.push m v)) m)
+
+(defn early [f MFn, v i64, c i64, from i64] -> i64         ; v as it is before the first use of `from` in block c, or -1
+  (def i (at vn-def v))
+  (def n (at df-num v))
+  (when (and (!= n (num-of c)) (dominates n (num-of c))) (return v))
+  (when (= n (num-of c))
+    (def code (.code (bk f c)))
+    (for [k 0 (.len code)]
+      (when (= (.d (at code k)) v) (return v))
+      (reads (at code k))
+      (when (has-i ra-read from) (return (again f i c from)))))
+  (again f i c from))
+(defn again [f MFn, i Ins, c i64, from i64] -> i64         ; make a constant or the field of a struct one more time
+  (def field (and (= (.op i) M-LD) (>= (.k i) A-FLD)))
+  (unless (or field (= (.op i) M-INT) (= (.op i) M-FLT)) (return -1))
+  (def a (if field (early f (.a i) c from) -1))
+  (when (and field (< a 0)) (return -1))
+  (vc-put (Ins :op (.op i) :d (vn-reg (at (.cls f) (.d i))) :a a :b -1 :c -1 :n (.n i) :w (.w i) :k (.k i) :args g-noints)))
+
+;; the loop is two blocks: a test of the counter against a value that stays, and the read. True: `chain` has them.
+(defn own-test [f MFn, l i64, s i64, next i64, chain (Vec i64)] -> bool
+  (def h (at lo-seq (at lp-head l)))
+  (def e (block-end (bk f h)))
+  (when (or (!= (.len (at lp-body l)) 2) (= h iv-latch) (!= (.op e) M-BRC) (!= (.w e) 0) (!= (.a e) next) (not (stays l (.b e)))) (return false))
+  (def op (go-op e iv-latch))
+  (when (not (or (and (= s 1) (or (= op O-LE) (= op O-LT))) (and (= s -1) (= op O-GE)))) (return false))
+  (.clear chain)
+  (.push chain h) (.push chain iv-latch)
+  true)
+(defn other-way [e Ins, b i64] -> i64 (if (= (at (.args e) 0) b) (at (.args e) 1) (at (.args e) 0)))
+(defn len-load [i Ins, c i64, f MFn, from i64] -> i64      ; i reads the address of the elements: the length, read in block c; or -1
+  (def k (- (.k i) A-FLD))
+  (when (or (!= (.op i) M-LD) (< k 0) (!= (% k 1024) 0) (!= (.n i) 0) (not (can-resize (/ k 1024)))) (return -1))
+  (def a (early f (.a i) c from))
+  (when (< a 0) (return -1))
+  (vc-put (Ins :op M-LD :d (vn-reg T-I) :a a :b -1 :c -1 :n 8 :w 8 :k (+ (.k i) 1) :args g-noints)))
+(defn same-ways [f MFn, out i64, h i64, c i64, g i64, next i64, from i64] -> bool ; does it make no difference which of the two copies of a test leaves?
+  (def oc (.code (bk f out)))
+  (var k 0)
+  (while (= (.op (at oc k)) M-PHI)
+    (def i (at oc k))
+    (def x (phi-from i h)) (def y (phi-from i iv-latch))
+    (unless (and (if (= x next) (= (phi-from i c) from) (= (phi-from i c) x))
+                 (if (= y next) (= (phi-from i g) from) (= (phi-from i g) y))) (return false))
+    (inc! k))
+  true)
+(defn pick-of [a i64, op i64, b i64] -> i64                ; a if a (op) b, else b
+  (def i (new-ins M-PICK (vn-reg T-I) a op))
+  (set! (.b i) b) (set! (.args i) (two a b))
+  (vc-put i))
+
+(defn scan-loop [f MFn, l i64] -> bool
+  (def h (at lo-seq (at lp-head l)))
+  (def ps (at lo-pre h))
+  (def p (pre-of l))
+  (when (or (< p 0) (!= (.len ps) 2)) (return false))
+  (def code (.code (bk f h)))
+  (when (or (!= (.op (at code 0)) M-PHI) (= (.op (at code 1)) M-PHI)) (return false)) ; one counter, nothing else
+  (set! iv-latch (if (= (at ps 0) p) (at ps 1) (at ps 0)))
+  (def e (block-end (bk f iv-latch)))
+  (when (or (and (!= (.op e) M-BRC) (!= (.op e) M-BRF)) (= (at (.args e) 0) (at (.args e) 1))) (return false))
+  (def s (step-of l (at code 0)))
+  (def next (phi-from (at code 0) iv-latch))
+  (def from (phi-from (at code 0) p))
+  (def chain (new (Vec i64)))
+  (when (and (!= s 1) (!= s -1)) (return false))
+  (def own (own-test f l s next chain))
+  (when (and (not own) (or (not (chain-of f l chain)) (> (.len chain) 2))) (return false))
+  (var len -1)
+  (for [bi 0 (.len chain)]                                 ; nothing in the loop except the index test, the read and the comparison
+    (def b (bk f (at chain bi)))
+    (for [k 0 (- (.len (.code b)) 1)]
+      (def i (at (.code b) k))
+      (unless (or (= (.op i) M-PHI) (= (.d i) next) (= (.op i) M-INT) (reads-at (.d i) next)) (return false)))
+    (when (< bi (- (.len chain) 1))
+      (unless (or own (is-index-test (block-end b) next)) (return false))
+      (set! len (.b (block-end b)))))
+  (def turned (stays l (.a e)))                            ; p > a[i]
+  (def x (if turned (.b e) (.a e))) (def lim (if turned (.a e) (.b e)))
+  (def op (go-op e h))
+  (when (or (< len 0) (not (stays l len)) (not (stays l lim)) (< op 0) (not (reads-at x next))) (return false))
+  (def rd (at vn-def x))
+  ;; the same test in front of the loop, with the first value of the counter
+  (var g p)
+  (when (and (= (.len (.code (bk f p))) 1) (= (.len (at lo-pre p)) 1)) (set! g (at (at lo-pre p) 0)))
+  (def ge (block-end (bk f g)))
+  (when (or (= g p) (!= (.op ge) (.op e)) (!= (go-op ge p) op) (.cold (bk f g))) (return false))
+  (def gx (if turned (.b ge) (.a ge)))
+  (when (or (!= (if turned (.a ge) (.b ge)) lim) (not (reads-at gx from)) (!= (.a (at vn-def gx)) (.a rd))
+            (!= (at df-num gx) (num-of g)) (is-k from)) (return false))
+  (def cs (at lo-pre g))
+  (def pe (block-end (bk f (if (= (.len cs) 1) (at cs 0) g))))
+  (def c (if (and (= (.len cs) 1) (or own (is-index-test pe from))) (at cs 0) g)) ; the block where the test starts
+  (def he (block-end (bk f h)))
+  (def out (other-way ge p))
+  (when own
+    (when (or (= c g) (!= (.op pe) M-BRC) (!= (.a pe) from) (!= (.b pe) len) (!= (go-op pe g) (go-op he iv-latch))) (return false))
+    (when (or (!= (other-way he iv-latch) out) (!= (other-way pe g) out) (!= (other-way e h) out) (not (same-ways f out h c g next from)))
+      (return false)))
+  (for [k 0 (.len (.code (bk f g)))]                       ; only the test itself reads the counter there
+    (def i (at (.code (bk f g)) k))
+    (reads i)
+    (when (and (has-i ra-read from) (!= (.d i) gx)) (return false)))
+  ;; what the step reads must be known where the test starts
+  (set! sc-top (new (Vec Ins)))
+  (set! vc-to sc-top)
+  (def len2 (early f len c from)) (def lim2 (early f lim c from)) (def base (early f (.a rd) c from))
+  (when (or (< len2 0) (< lim2 0) (< base 0)) (return false))
+  (def size (if own (len-load (at vn-def (.a rd)) c f from) len2))
+  (when (< size 0) (return false))
+  ;; the counter gets a new register from the start of the test on
+  (def j (vn-reg T-I))
+  (def e1 (block-end (bk f c)))
+  (when (!= c g)
+    (set! (.a e1) j)
+    (unless own
+      (def bad (at (.args e1) (- (.w e1) 1)))
+      (when (= (.len (at lo-pre bad)) 1) (swap-use f bad from j))))
+  (set! (.b (at vn-def gx)) j)
+  (def pc (at code 0))
+  (for [k 0 (/ (.len (.args pc)) 2)] (when (= (at (.args pc) (* k 2)) p) (set! (at (.args pc) (+ (* k 2) 1)) j)))
+  (def oc (.code (bk f out)))
+  (var k 0)
+  (while (= (.op (at oc k)) M-PHI)                         ; the counter after the loop
+    (def i (at oc k))
+    (when (and (has-i (.args i) iv-latch) (has-i (.args i) g))
+      (when (= (phi-from i iv-latch) next)
+        (for [q 0 (/ (.len (.args i)) 2)] (when (= (at (.args i) (* q 2)) g) (set! (at (.args i) (+ (* q 2) 1)) j)))))
+    (when (and own (= (phi-from i h) next))
+      (for [q 0 (/ (.len (.args i)) 2)] (when (= (at (.args i) (* q 2)) c) (set! (at (.args i) (+ (* q 2) 1)) j))))
+    (inc! k))
+  (set! sc-from from) (set! sc-j j)
+  ;; the code of the step
+  (set! sc-low-code (new (Vec Ins))) (set! sc-test (new (Vec Ins))) (set! sc-rest (new (Vec Ins)))
+  (def zero (vk 0))
+  (def op1 (go-op he (if own iv-latch h)))
+  (def least (if (and own (< s 0)) (pick-of (pick-of len2 O-GT zero) O-LT size) -1)) ; going down: the lowest index that the test lets through
+  (def most (if (and own (> s 0)) (pick-of (pick-of (if (= op1 O-LE) (vplus size -1) size) O-LT len2) O-GT zero) size))
+  (def room (if (>= least 0) (vbin O-SUB (vplus size (- 1 SCAN)) least)
+                (vplus most (- (if (and own (= op1 O-LE)) 2 1) SCAN)))) ; the limit is 0 if there are less than SCAN elements
+  (set! sc-lim (vn-reg T-I))
+  (def pick (new-ins M-PICK sc-lim room O-GT)) (set! (.b pick) zero) (set! (.args pick) (two room zero))
+  (.push sc-top pick)
+  (set! vc-to sc-low-code)
+  (set! sc-low (if (> s 0) j (vplus j (- 1 SCAN))))
+  (when (>= least 0) (set! sc-low (vbin O-SUB sc-low least)))
+  (set! vc-to sc-test)
+  (var all -1) (var sum -1)
+  (for [u 0 SCAN]
+    (def r (Ins :op M-LDX :d (vn-reg (at (.cls f) x)) :a base :b (vplus j (* u s)) :c -1 :n (.n rd) :w (.w rd) :k (.k rd) :args g-noints))
+    (vc-put r) (do)
+    (def t (new-ins (if (= (.op e) M-BRF) M-FCMP M-CMP) (vn-reg T-I) (if turned lim2 (.d r)) op))
+    (set! (.b t) (if turned (.d r) lim2))
+    (vc-put t) (do)
+    (set! all (if (< all 0) (.d t) (vbin O-AND all (.d t))))
+    (when (< u (- SCAN 1)) (set! sum (if (< sum 0) all (vbin O-ADD sum all)))))
+  (set! sc-all all)
+  (set! vc-to sc-rest)
+  (def i (new-ins M-BIN j j (if (> s 0) O-ADD O-SUB))) (set! (.b i) sum)
+  (.push sc-rest i)
+  (set! sc-step s)
+  (set! (.k (block-end (bk f c))) MARK)
+  true)
+(var sc-step 0)
+(var sc-done (new (Vec i64)))                              ; first blocks of loops that need no second look
+
+(defn plan-scan [f MFn] -> bool                            ; SSA form, with the tables of gvn
+  (find-dominators f) (find-loops f) (find-defs f) (vn-cover f)
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (unless (or (has-i sc-done h) (has-i lp-up l) (.cold (bk f h)))
+      (.push sc-done h)
+      (when (scan-loop f l) (return true))))
+  false)
+
+(defn add-scan [f MFn]                                     ; plain code
+  (find-order f)
+  (var c -1)
+  (for [i 0 (.len lo-seq)] (def e (block-end (bk f (at lo-seq i)))) (when (= (.k e) MARK) (set! (.k e) 0) (set! c (at lo-seq i))))
+  (def x (bk f c))
+  (def up (new (Vec Ins))) (def down (new (Vec Ins)))      ; the block before and after the first use of the counter
+  (for [k 0 (.len (.code x))]
+    (def i (at (.code x) k))
+    (reads i)
+    (.push (if (or (> (.len down) 0) (has-i ra-read sc-j)) down up) i))
+  (def b (add-block f down x))
+  (def same (same-blocks f))
+  (def t1 (add-block f sc-test x)) (def t2 (add-block f (new (Vec Ins)) x)) (def t3 (add-block f sc-rest x))
+  (def enter (new-ins M-BRC -1 sc-low O-ULT)) (set! (.b enter) sc-lim) (set! (.args enter) (two t1 b))
+  (.push up (new-ins M-MOV sc-j sc-from 0))
+  (for [k 0 (.len sc-top)] (.push up (at sc-top k)))
+  (def again (.code (bk f t2)))
+  (.push again (new-ins M-INT (more-reg f) -1 (* SCAN sc-step)))
+  (def add (new-ins M-BIN sc-j sc-j O-ADD)) (set! (.b add) (- (.len (.cls f)) 1))
+  (.push again add)
+  (for [k 0 (.len sc-low-code)] (.push up (copy-ins (at sc-low-code k) 0 same)) (.push again (at sc-low-code k)))
+  (.push up enter) (.push again (copy-ins enter 0 (same-blocks f)))
+  (def br (new-ins M-BR -1 sc-all 0)) (set! (.args br) (two t2 t3))
+  (.push sc-test br)
+  (.push sc-rest (new-ins M-JMP -1 -1 b))
+  (set! (.code x) up)
+  (set! (.order f) (put-after (put-after (put-after (put-after (.order f) c b) c t3) c t2) c t1)))
+(defn more-reg [f MFn] -> i64 (.push (.cls f) T-I) (- (.len (.cls f)) 1))

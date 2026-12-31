@@ -1,0 +1,22 @@
+;; Multiplies two 400 x 400 matrices of f64, stored as one Vec each.
+(def N 400)
+(defn matrix [seed f64] -> (Vec f64)
+  :ensures (= (.len result) (* N N))
+  (def m (new (Vec f64) (* N N)))
+  (for [i 0 (* N N)] (.push m (* seed (as f64 (% (* i 7) 100)))))
+  m)
+(defn mul [a (Vec f64), b (Vec f64)] -> (Vec f64)
+  :requires (and (= (.len a) (* N N)) (= (.len b) (* N N)))
+  :ensures (= (.len result) (* N N))
+  (def c (new (Vec f64) (* N N)))
+  (for [i 0 (* N N)] (.push c 0.0))
+  (for [i 0 N]
+    (for [k 0 N]
+      (def x (at a (+ (* i N) k)))
+      (for [j 0 N] (+= (at c (+ (* i N) j)) (* x (at b (+ (* k N) j)))))))
+  c)
+(defn main []
+  (def c (mul (matrix 0.5) (matrix 0.25)))
+  (var trace 0.0)
+  (for [i 0 N] (+= trace (at c (+ (* i N) i))))
+  (println trace))

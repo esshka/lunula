@@ -1,0 +1,5 @@
+;; become is a guaranteed tail call: 50M steps, constant stack.
+(defn count [left i64, sum i64] -> i64
+  (when (<= left 0) (return sum))
+  (become (count (- left 1) (+ sum (bit-and left 7)))))
+(defn main [] (println (count 50000000 0)))

@@ -1,0 +1,61 @@
+;; explain.lun — what a failed proof tells the user: what is known at this place, and which fact is missing.
+
+(defstruct Fail [n Node, bit i64, code str, msg str, known str, missing str])
+(var fails (new (Vec Fail)))                               ; from the first run; a later run can still set the flag `bit` of n
+
+(defn unproved [n Node, bit i64, code str, msg str, known str, missing str]
+  (.push fails (Fail :n n :bit bit :code code :msg msg :known known :missing missing)))
+(defn report-fails []
+  (for [i 0 (.len fails)]
+    (def x (at fails i))
+    (def n (.n x))
+    (unless (has-flag n (.bit x))
+      (diag (.file n) (.line n) (.col n) (.code x) (.msg x))
+      (note (str "known:   " (.known x)))
+      (note (str "missing: " (.missing x))))))
+
+(defn show-op [op i64] -> str
+  (cond ((= op O-ADD) "+") ((= op O-SUB) "-") ((= op O-MUL) "*") ((= op O-DIV) "/") ((= op O-REM) "%")
+        ((= op O-AND) "bit-and") ((= op O-OR) "bit-or") ((= op O-XOR) "bit-xor") ((= op O-SHL) "<<") ((= op O-SHR) ">>") ((= op O-USHR) ">>>")
+        ((= op O-EQ) "=") ((= op O-NE) "!=") ((= op O-LT) "<") ((= op O-LE) "<=") ((= op O-GT) ">") (else ">=")))
+
+(defn show-node [f Fn, n Node, args (Vec str)] -> str      ; args: the text for the parameters of f, or nothing
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond ((= k N-INT) (str (.x n)))
+        ((or (= k N-LOCAL) (= k N-TAKE))
+         (if (< (.x n) (.len args)) (at args (.x n)) (.name (at (.locals f) (.x n)))))
+        ((= k N-GLOBAL) (fn-short (.name (at g-globals (.x n)))))
+        ((is-len n) (str "(.len " (show-node f (nk n 0) args) ")"))
+        ((= k N-FIELD)
+         (def o (show-node f (nk n 0) args))
+         (def name (at (.fnames (at g-tys (.ty (nk n 0)))) (.x n)))
+         (if (= (str/byte-at o 0) 40) (str "(." name " " o ")") (str o "." name)))
+        ((= k N-BIN) (str "(" (show-op (.x n)) " " (show-node f (nk n 0) args) " " (show-node f (nk n 1) args) ")"))
+        ((= k N-NEG) (str "(- " (show-node f (nk n 0) args) ")"))
+        ((= k N-AT) (str "(at " (show-node f (nk n 0) args) " " (show-node f (nk n 1) args) ")"))
+        ((= k N-CALL)
+         (def sb (new StringBuilder))
+         (.push sb (str "(" (fn-short (.name (at g-fns (.x n))))))
+         (for [i 0 nn] (.push sb (str " " (show-node f (nk n i) args))))
+         (.push sb ")")
+         (.finish sb))
+        (else "...")))
+(defn show-expr [n Node] -> str
+  (def s (show-node (at g-fns ofn) n (new (Vec str))))
+  (if (> (str/len s) 60) "..." s))
+
+(defn tell [name str, f Form] -> str
+  (def lo (f-lo f)) (def hi (f-hi f))
+  (cond ((= lo hi) (if (= name (str lo)) (str "the value is " lo) (str name " = " lo)))
+        ((and (<= lo (- OINF)) (>= hi OINF)) (str "nothing about " name))
+        ((>= hi OINF) (str name " >= " lo))
+        ((<= lo (- OINF)) (str name " <= " hi))
+        (else (str lo " <= " name " <= " hi))))
+(defn tell-pair [a str, x Form, b str, y Form] -> str     ; also how x and y are related
+  (def both (cond ((is-const y) (tell a x)) ((and (is-const x) (= a (str (.lo x)))) (tell b y)) (else (str (tell a x) "; " (tell b y)))))
+  (unless (and (>= (.v x) 0) (>= (.v y) 0) (!= (.v x) (.v y))) (return both))
+  (def up (diff-hi x y)) (def down (diff-hi y x))
+  (str both (if (< up OINF) (str "; " a " <= " (plus b up)) "") (if (< down OINF) (str "; " b " <= " (plus a down)) "")))
+(defn plus [s str, c i64] -> str
+  (cond ((= c 0) s) ((< c 0) (str s " - " (- c))) (else (str s " + " c))))

@@ -1,0 +1,33 @@
+;; Contracts are proved at compile time.
+;;   lunula verify examples/contracts.lun   shows how many checks were removed
+
+(defn clamp [x i64, lo i64, hi i64] -> i64
+  :requires (<= lo hi)
+  :ensures (and (>= result lo) (<= result hi))
+  (cond ((< x lo) lo)
+        ((> x hi) hi)
+        (else x)))
+
+(defn mean [v (Vec i64), from i64, to i64] -> i64
+  :requires (and (>= from 0) (< from to) (<= to (.len v)))
+  (var sum 0)
+  (for [i from to] (+= sum (at v i)))                      ; no bounds check in the binary
+  (/ sum (- to from)))                                     ; and no zero check
+
+;; The mean of the readings around `i`. What `clamp` ensures is what `mean` requires.
+(defn smooth [v (Vec i64), i i64] -> i64
+  :requires (and (>= i 0) (< i (.len v)))
+  (def last (- (.len v) 1))
+  (def from (clamp (- i 1) 0 i))
+  (def to (clamp (+ i 1) i last))
+  (mean v from (+ to 1)))
+
+(defn main []
+  (def readings [10 12 50 11 13 9])
+  (for [i 0 (.len readings)] (print (smooth readings i) " "))
+  (println)
+  (def asked (clamp 99 0 (- (.len readings) 1)))
+  (println "reading 99 is not there, so take " asked ": " (at readings asked)))
+
+;; Uncomment to see it rejected: a Vec can be empty.
+;; (defn mean-of-all [v (Vec i64)] -> i64 (mean v 0 (.len v)))

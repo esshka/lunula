@@ -1,0 +1,94 @@
+;; sha256.lun — SHA-256, for the signature that macOS wants in each program.
+;; std/crypto has a faster one, but the compiler can use only the subset that boot/seed.py knows.
+
+(var sh-k (new (Vec i64)))
+(var sh-h (new (Vec i64)))
+(var sh-w (new (Vec i64)))
+
+(defn sh-prime-roots []                                    ; the constants: fraction bits of cube roots of the first 64 primes
+  (var n 2)
+  (while (< (.len sh-k) 64)
+    (var prime true) (var d 2)
+    (while (<= (* d d) n) (when (= (% n d) 0) (set! prime false)) (inc! d))
+    (when prime (.push sh-k (root-bits n)))
+    (inc! n)))
+(defn root-bits [n i64] -> i64                             ; floor(cbrt(n) * 2^32) mod 2^32
+  (var r 0) (var bit 34)
+  (while (>= bit 0)
+    (def t (+ r (<< 1 bit)))
+    (when (cube-fits t n) (set! r t))
+    (dec! bit))
+  (bit-and r 4294967295))
+(defn cube-fits [t i64, n i64] -> bool                     ; t^3 <= n * 2^96, in 24-bit digits
+  (def a (new (Vec i64)))
+  (.push a (bit-and t 16777215)) (.push a (>> t 24))
+  (def p (big-mul (big-mul a a) a))
+  (def q (new (Vec i64)))
+  (for [i 0 4] (.push q 0))
+  (.push q n)
+  (while (< (.len p) 8) (.push p 0))
+  (while (< (.len q) 8) (.push q 0))
+  (var i 7)
+  (while (>= i 0)
+    (when (!= (at p i) (at q i)) (return (< (at p i) (at q i))))
+    (dec! i))
+  true)
+(defn big-mul [a (Vec i64), b (Vec i64)] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (for [i 0 (+ (.len a) (.len b))] (.push out 0))
+  (for [i 0 (.len a)]
+    (var carry 0)
+    (for [j 0 (.len b)]
+      (def x (+ (at out (+ i j)) (+ carry (* (at a i) (at b j)))))
+      (set! (at out (+ i j)) (bit-and x 16777215))
+      (set! carry (>> x 24)))
+    (set! (at out (+ i (.len b))) carry))
+  out)
+
+(defn ror32 [x i64, n i64] -> i64 (bit-and (bit-or (>> x n) (<< x (- 32 n))) 4294967295))
+
+(defn sh-block [b Bytes, from i64, end i64, total i64, last bool] ; 64 bytes at `from`; after `end` comes the padding
+  (.clear sh-w)
+  (for [i 0 16]
+    (var x 0)
+    (for [j 0 4]
+      (def p (+ from (+ (* i 4) j)))
+      (set! x (bit-or (<< x 8) (cond ((< p end) (at b p)) ((= p end) 128) (else 0)))))
+    (.push sh-w x))
+  (when last (set! (at sh-w 14) (bit-and (>> total 29) 4294967295)) (set! (at sh-w 15) (bit-and (<< total 3) 4294967295)))
+  (for [i 16 64]
+    (def p (at sh-w (- i 15))) (def q (at sh-w (- i 2)))
+    (def s0 (bit-xor (ror32 p 7) (bit-xor (ror32 p 18) (>> p 3))))
+    (def s1 (bit-xor (ror32 q 17) (bit-xor (ror32 q 19) (>> q 10))))
+    (.push sh-w (bit-and (+ (+ (at sh-w (- i 16)) s0) (+ (at sh-w (- i 7)) s1)) 4294967295)))
+  (var a (at sh-h 0)) (var bb (at sh-h 1)) (var c (at sh-h 2)) (var d (at sh-h 3))
+  (var e (at sh-h 4)) (var f (at sh-h 5)) (var g (at sh-h 6)) (var h (at sh-h 7))
+  (for [i 0 64]
+    (def s1 (bit-xor (ror32 e 6) (bit-xor (ror32 e 11) (ror32 e 25))))
+    (def ch (bit-xor (bit-and e f) (bit-and (bit-xor e 4294967295) g)))
+    (def t1 (+ (+ (+ h s1) (+ ch (at sh-k i))) (at sh-w i)))
+    (def s0 (bit-xor (ror32 a 2) (bit-xor (ror32 a 13) (ror32 a 22))))
+    (def maj (bit-xor (bit-and a bb) (bit-xor (bit-and a c) (bit-and bb c))))
+    (set! h g) (set! g f) (set! f e)
+    (set! e (bit-and (+ d t1) 4294967295))
+    (set! d c) (set! c bb) (set! bb a)
+    (set! a (bit-and (+ t1 (+ s0 maj)) 4294967295)))
+  (sh-add 0 a) (sh-add 1 bb) (sh-add 2 c) (sh-add 3 d) (sh-add 4 e) (sh-add 5 f) (sh-add 6 g) (sh-add 7 h))
+(defn sh-add [i i64, x i64] (set! (at sh-h i) (bit-and (+ (at sh-h i) x) 4294967295)))
+
+(var sh-none (new Bytes))
+(def SH-START "6a09e667bb67ae853c6ef372a54ff53a510e527f9b05688c1f83d9ab5be0cd19")
+(defn sha256 [b Bytes, from i64, end i64, out Bytes]       ; appends 32 bytes
+  (when (= (.len sh-k) 0) (sh-prime-roots))
+  (.clear sh-h)
+  (for [i 0 8]
+    (var x 0)
+    (for [j 0 8] (def c (at SH-START (+ (* i 8) j))) (set! x (+ (* x 16) (if (< c 58) (- c 48) (- c 87)))))
+    (.push sh-h x))
+  (def n (- end from))
+  (var p from)
+  (while (<= (+ p 64) end) (sh-block b p end n false) (+= p 64))
+  (if (< (- end p) 56)
+      (sh-block b p end n true)
+      (do (sh-block b p end n false) (sh-block sh-none 1 0 n true))) ; a last block with only zeros and the length
+  (for [i 0 8] (for [j 0 4] (.push out (bit-and (>> (at sh-h i) (- 24 (* 8 j))) 255)))))

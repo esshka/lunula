@@ -1,0 +1,139 @@
+;; heap.lun — the allocators: for native programs, for tests, and for wasm32. A part of core.lun.
+
+;; Small blocks, for programs from our own code generator (see compiler/heap.lun): it calls these functions
+;; in place of malloc, free and realloc. There is a list of free blocks for each 16 bytes of size, up to 512.
+;; All small blocks are in one region, so an address alone shows whether a block came from here.
+;; The region starts with its size and the lists (at 8 * class), the first page without a class (at 512) and the
+;; next new block of each class, the end of its page (from 1024), and the class of each page of 64 KiB (from 2048).
+(extern calloc [i64 i64] -> Ptr)
+(var small-base (small-region))                            ; the compiler sets it before every other global
+(defn small-region [] -> Ptr
+  (var n 68719476736)                                      ; addresses only: a page gets memory when it is used
+  (var p (calloc 1 n))
+  (while (and (= p (raw/null)) (> n 65536)) (set! n (/ n 4)) (set! p (calloc 1 n)))
+  (when (= p (raw/null)) (panic "out of memory"))
+  (raw/store p 0 n)
+  (raw/store p 512 (+ (/ (+ 2048 (/ n 65536)) 65536) 1))
+  p)
+(defn small-alloc [n i64] -> Ptr
+  (when (or (< n 1) (> n 512)) (return (malloc n)))
+  (def c (* (>> (+ n 15) 4) 8))
+  (def p (raw/load Ptr small-base c))
+  (when (= p (raw/null)) (return (small-more c)))
+  (raw/store small-base c (raw/load Ptr p 0))
+  p)
+(defn small-more [c i64] -> Ptr                            ; the list is empty: up to 32 new blocks
+  (def size (* c 2))
+  (var a (raw/load i64 small-base (+ 512 c)))
+  (var end (raw/load i64 small-base (+ 1024 c)))
+  (when (< (- end a) size)
+    (def page (raw/load i64 small-base 512))
+    (when (>= (* (+ page 1) 65536) (raw/load i64 small-base 0)) (return (malloc size)))
+    (set! a (+ (as i64 small-base) (* page 65536)))
+    (set! end (+ a 65536))
+    (raw/store small-base (+ 1024 c) end)
+    (raw/store8 small-base (+ 2048 page) (>> c 3))
+    (raw/store small-base 512 (+ page 1)))
+  (def first a)
+  (var n 1)
+  (while (and (< n 32) (<= (+ a (* size 2)) end))
+    (raw/store (as Ptr a) 0 (+ a size))
+    (+= a size)
+    (inc! n))
+  (raw/store (as Ptr a) 0 0)
+  (raw/store small-base (+ 512 c) (+ a size))
+  (raw/store small-base c (raw/load i64 (as Ptr first) 0))
+  (as Ptr first))
+(defn small-free [p Ptr]
+  (def off (- (as i64 p) (as i64 small-base)))
+  (when (or (< off 0) (>= off (raw/load i64 small-base 0))) (free p) (return))
+  (def c (* (raw/load8 small-base (+ 2048 (>> off 16))) 8))
+  (raw/store p 0 (raw/load Ptr small-base c))
+  (raw/store small-base c p))
+(defn small-realloc [p Ptr, n i64] -> Ptr
+  (when (= p (raw/null)) (return (small-alloc n)))
+  (def off (- (as i64 p) (as i64 small-base)))
+  (when (or (< off 0) (>= off (raw/load i64 small-base 0))) (return (realloc p n)))
+  (def have (* (raw/load8 small-base (+ 2048 (>> off 16))) 16))
+  (when (<= n have) (return p))
+  (def q (small-alloc n))
+  (unless (= q (raw/null))
+    (raw/copy q p have)
+    (small-free p))
+  q)
+
+;; The same for tests, in programs that were built with LUNULA_HEAP=check. A block never comes back after its
+;; release: it is filled with 0xDD, and nobody may write to it. At the end, no block may be in use.
+(var check-all (raw/null))                                 ; all blocks: size, state, next, content
+(def IN-USE 81985529216486895)
+(defn check-stop [what str] (eprintln "memory: " what) (if-target wasm32 (do) (exit 86)) (raw/trap))
+(defn check-alloc [n i64] -> Ptr
+  (def p (if-target wasm32 (wasm-alloc (+ n 24)) (malloc (+ n 24))))
+  (raw/store p 0 n) (raw/store p 8 IN-USE) (raw/store p 16 check-all)
+  (raw/fill (raw/add p 24) 165 n)
+  (set! check-all p)
+  (raw/add p 24))
+(defn check-free [q Ptr]
+  (when (= q (raw/null)) (return))
+  (def p (raw/add q -24))
+  (when (!= (raw/load i64 p 8) IN-USE) (check-stop "a block is released twice"))
+  (raw/store p 8 0)
+  (raw/fill q 221 (raw/load i64 p 0)))
+(defn check-nothing [q Ptr])
+(defn check-realloc [q Ptr, n i64] -> Ptr
+  (def r (check-alloc n))
+  (unless (= q (raw/null))
+    (def old (raw/load i64 (raw/add q -24) 0))
+    (raw/copy r q (if (< old n) old n))
+    (check-free q))
+  r)
+(defn check-resize [q Ptr, old i64, n i64] -> Ptr (check-realloc q n))
+(defn check-end []
+  (if-target wasm32 (do) (do (flush-out) (check-free out-buf)))
+  (var p check-all) (var left 0) (var bytes 0)
+  (while (!= p (raw/null))
+    (def n (raw/load i64 p 0))
+    (if (= (raw/load i64 p 8) IN-USE)
+        (do (inc! left) (+= bytes n))
+        (for [i 0 n] (when (!= (raw/load8 p (+ 24 i)) 221) (check-stop "a block changed after its release"))))
+    (set! p (raw/load Ptr p 16)))
+  (when (> left 0)
+    (eprintln-str (str "memory: " left " block(s) with " bytes " bytes are never released"))
+    (if-target wasm32 (raw/trap) (exit 87))))
+
+;; wasm32 allocator: power-of-two size classes with free lists.
+;; Each block has an 8-byte header holding its class.
+(var heap-top 0)
+(var heap-end 0)
+(var free-lists 0)
+(defn wasm-alloc [n i64] -> Ptr
+  (when (= heap-top 0)
+    (set! free-lists (as i64 (raw/heap-base)))
+    (raw/fill (raw/heap-base) 0 512)
+    (set! heap-top (+ free-lists 512))
+    (set! heap-end (* (raw/grow 0) 65536)))
+  (var c 4)
+  (while (< (<< 1 c) (+ n 8)) (inc! c))
+  (def fl (as Ptr free-lists))
+  (def head (raw/load i64 fl (* c 8)))
+  (if (!= head 0)
+      (do (raw/store fl (* c 8) (raw/load i64 (as Ptr head) 8))
+          (as Ptr (+ head 8)))
+      (do (def p heap-top)
+          (+= heap-top (<< 1 c))
+          (when (> heap-top heap-end)
+            (def pages (+ (/ (- heap-top heap-end) 65536) 1))
+            (def extra (if (< pages 16) 16 pages))
+            (if (< (raw/grow extra) 0)
+                (when (< (raw/grow pages) 0) (eprint-raw "panic: out of memory\n") (raw/trap))
+                (do))
+            (set! heap-end (* (raw/grow 0) 65536)))
+          (raw/store (as Ptr p) 0 c)
+          (as Ptr (+ p 8)))))
+(defn wasm-free [p Ptr]
+  (when (= p (raw/null)) (return))
+  (def b (- (as i64 p) 8))
+  (def c (raw/load i64 (as Ptr b) 0))
+  (def fl (as Ptr free-lists))
+  (raw/store (as Ptr b) 8 (raw/load i64 fl (* c 8)))
+  (raw/store fl (* c 8) b))

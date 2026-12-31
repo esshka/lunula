@@ -1,0 +1,66 @@
+;; crypto — SHA-256 (FIPS 180-4), portable.
+(def K [
+        1116352408 1899447441 3049323471 3921009573 961987163 1508970993
+        2453635748 2870763221 3624381080 310598401 607225278 1426881987
+        1925078388 2162078206 2614888103 3248222580 3835390401 4022224774
+        264347078 604807628 770255983 1249150122 1555081692 1996064986
+        2554220882 2821834349 2952996808 3210313671 3336571891 3584528711
+        113926993 338241895 666307205 773529912 1294757372 1396182291
+        1695183700 1986661051 2177026350 2456956037 2730485921 2820302411
+        3259730800 3345764771 3516065817 3600352804 4094571909 275423344
+        430227734 506948616 659060556 883997877 958139571 1322822218
+        1537002063 1747873779 1955562222 2024104815 2227730452 2361852424
+        2428436474 2756734187 3204031479 3329325298])
+
+(defmacro rotr [x n] `(bit-or (>>> ~x ~n) (<< ~x (- 32 ~n))))
+(defmacro m32 [x] `(bit-and ~x 4294967295))
+
+(defn- block [h Ptr, w Ptr, p Ptr]
+  (for [i 0 16]
+    (def q (raw/add p (* i 4)))
+    (raw/store w (* i 8) (bit-or (bit-or (<< (raw/load8 q 0) 24) (<< (raw/load8 q 1) 16))
+                                 (bit-or (<< (raw/load8 q 2) 8) (raw/load8 q 3)))))
+  (for [i 16 64]
+    (def a (raw/load i64 w (* 8 (- i 15))))
+    (def b (raw/load i64 w (* 8 (- i 2))))
+    (def s0 (m32 (bit-xor (rotr a 7) (rotr a 18) (>>> a 3))))
+    (def s1 (m32 (bit-xor (rotr b 17) (rotr b 19) (>>> b 10))))
+    (raw/store w (* i 8) (m32 (+ (raw/load i64 w (* 8 (- i 16))) s0 (raw/load i64 w (* 8 (- i 7))) s1))))
+  (def k (.data K))
+  (var a (raw/load i64 h 0)) (var b (raw/load i64 h 8)) (var c (raw/load i64 h 16)) (var d (raw/load i64 h 24))
+  (var e (raw/load i64 h 32)) (var f (raw/load i64 h 40)) (var g (raw/load i64 h 48)) (var hh (raw/load i64 h 56))
+  (for [i 0 64]
+    (def s1 (m32 (bit-xor (rotr e 6) (rotr e 11) (rotr e 25))))
+    (def ch (bit-xor (bit-and e f) (bit-and (bit-xor e 4294967295) g)))
+    (def t1 (m32 (+ hh s1 ch (raw/load i64 k (* i 8)) (raw/load i64 w (* i 8)))))
+    (def s0 (m32 (bit-xor (rotr a 2) (rotr a 13) (rotr a 22))))
+    (def maj (bit-xor (bit-and a b) (bit-and a c) (bit-and b c)))
+    (def t2 (+ s0 maj))
+    (set! hh g) (set! g f) (set! f e) (set! e (m32 (+ d t1)))
+    (set! d c) (set! c b) (set! b a) (set! a (m32 (+ t1 t2))))
+  (raw/store h 0 (m32 (+ (raw/load i64 h 0) a))) (raw/store h 8 (m32 (+ (raw/load i64 h 8) b)))
+  (raw/store h 16 (m32 (+ (raw/load i64 h 16) c))) (raw/store h 24 (m32 (+ (raw/load i64 h 24) d)))
+  (raw/store h 32 (m32 (+ (raw/load i64 h 32) e))) (raw/store h 40 (m32 (+ (raw/load i64 h 40) f)))
+  (raw/store h 48 (m32 (+ (raw/load i64 h 48) g))) (raw/store h 56 (m32 (+ (raw/load i64 h 56) hh))))
+
+(defn sha256-raw [p Ptr, n i64] -> str                     ; lowercase hex digest
+  (def h [1779033703 3144134277 1013904242 2773480762 1359893119 2600822924 528734635 1541459225])
+  (def w (Bytes/zeroed 512))
+  (var off 0)
+  (while (<= (+ off 64) n)
+    (block (.data h) (.data w) (raw/add p off))
+    (+= off 64))
+  (def tail (Bytes/zeroed 128))
+  (def rest (- n off))
+  (raw/copy (.data tail) (raw/add p off) rest)
+  (raw/store8 (.data tail) rest 128)
+  (def total (if (< rest 56) 64 128))
+  (for [i 0 8] (raw/store8 (.data tail) (- total 1 i) (bit-and (>>> (* n 8) (* i 8)) 255)))
+  (block (.data h) (.data w) (.data tail))
+  (when (= total 128) (block (.data h) (.data w) (raw/add (.data tail) 64)))
+  (def sb (new StringBuilder 64))
+  (each [x h]
+    (for [i 0 8] (.push-byte sb (at "0123456789abcdef" (bit-and (>> x (- 28 (* i 4))) 15)))))
+  (.finish sb))
+(defn sha256 [b Bytes] -> str (sha256-raw (.data b) (.len b)))
+(defn sha256-str [s str] -> str (sha256-raw (core/cstr s) (.len s)))

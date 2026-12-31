@@ -1,0 +1,8 @@
+(defn- offset [] -> i64 -1)
+(defn before-first [] -> i64 (offset))
+(defn count-if [v (Vec i64), ok (fn [i64] bool)] -> i64
+  (var n 0)
+  (each [x v] (when (ok x) (inc! n)))
+  n)
+(defn chain [f (fn [i64] i64), g (fn [i64] i64)] -> (fn [i64] i64)
+  (fn [x i64] -> i64 (g (f x))))

@@ -1,0 +1,15 @@
+;; lunula build --target wasm32 examples/calendar.lun -o calendar.wasm
+;; JavaScript can call each public function: `days-in-month` is `days_in_month`.
+(defn- leap? [year i64] -> bool
+  (and (= (% year 4) 0) (or (!= (% year 100) 0) (= (% year 400) 0))))
+
+(defn days-in-month [year i64, month i64] -> i64
+  (match month
+    (2 (if (leap? year) 29 28))
+    (_ (if (= (% (+ month (/ month 8)) 2) 1) 31 30))))     ; the pattern starts again in August
+
+(defn weekday [year i64, month i64, day i64] -> i64        ; 0 is Monday
+  (var days day)
+  (for [y 1 year] (+= days (if (leap? y) 366 365)))
+  (for [m 1 month] (+= days (days-in-month year m)))
+  (% (- days 1) 7))

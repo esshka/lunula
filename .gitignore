@@ -1,0 +1,12 @@
+# build output
+/bin/
+/build/
+*.wasm
+__pycache__/
+
+# local tools
+.DS_Store
+.elench/
+.codegraph/
+.claude/settings.local.json
+.claude/worktrees/

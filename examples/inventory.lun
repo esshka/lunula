@@ -1,0 +1,64 @@
+;; A small stock book: enums, match, generics, Option, Result and JSON at work.
+(defenum Event
+  (Arrive str i64)
+  (Ship str i64)
+  Audit)
+
+(defstruct (Best T) [score i64, item (Option T)])
+(impl (Best T)
+  (defn offer [self, score i64, item T]
+    (when (or (not (.some? self.item)) (> score self.score))
+      (set! self.score score)
+      (set! self.item (Some item)))))
+
+(defn (best-of T) [items (Vec T), score (fn [T] i64)] -> (Option T)
+  (def best (the (Best T) (Best 0 None)))
+  (each [x items] (.offer best (score x) x))
+  best.item)
+
+(defn event [doc json/JsonDoc, i i64] -> (Result Event str)
+  (def what (.at-get-str doc i "what"))
+  (def n (.at-get-i64 doc i "n" 0))
+  (def item (.at-get-str doc i "item"))
+  (cond ((= what "audit") (Ok Audit))
+        ((<= n 0) (Err (str "line " i ": how many?")))
+        ((= what "arrive") (Ok (Arrive item n)))
+        ((= what "ship") (Ok (Ship item n)))
+        (else (Err (str "line " i ": what is `" what "`?")))))
+
+(defn apply-event [stock (Map str i64), e Event] -> (Result i64 str)
+  (match e
+    ((Arrive item n) (.put stock item (+ (.get-or stock item 0) n)) (Ok n))
+    ((Ship item n)
+     (def have (.get-or stock item 0))
+     (when (< have n) (return (Err (str "only " have " " item))))
+     (.put stock item (- have n))
+     (Ok (- n)))
+    (Audit (Ok 0))))
+
+(defn step [stock (Map str i64), doc json/JsonDoc, i i64] -> (Result i64 str)
+  (def e (try! (event doc i)))                             ; an Err leaves the function here
+  (apply-event stock e))
+
+(def BOOK "[{\"what\":\"arrive\",\"item\":\"lamp\",\"n\":12},
+            {\"what\":\"arrive\",\"item\":\"globe\",\"n\":30},
+            {\"what\":\"ship\",\"item\":\"globe\",\"n\":25},
+            {\"what\":\"ship\",\"item\":\"lamp\",\"n\":40},
+            {\"what\":\"paint\",\"item\":\"lamp\",\"n\":1},
+            {\"what\":\"audit\"}]")
+
+(defn main []
+  (def doc (json/parse BOOK))
+  (assert (.valid? doc))
+  (def stock (new (Map str i64)))
+  (var total 0)
+  (for [i 0 (.count doc)]
+    (match (step stock doc i)
+      ((Ok change) (+= total change))
+      ((Err why) (println "refused: " why))))
+  (each [item (.keys stock)] (println item ": " (.get-or stock item 0)))
+  (assert= total 17)
+  (match (best-of (.keys stock) (fn [item str] -> i64 (.get-or stock item 0)))
+    ((Some item) (println "most of all: " item))
+    (None (println "the store is empty")))
+  (println "longest word: " (.or-else (best-of ["sun" "eclipse" "moon"] (fn [w str] -> i64 (str/len w))) "none")))

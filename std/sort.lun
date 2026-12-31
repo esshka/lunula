@@ -1,0 +1,88 @@
+;; sort — radix sort for integers, stable merge sort for everything else.
+
+;; Sort i64s in place. Skips byte positions where every key agrees.
+(defn asc [v (Vec i64)]
+  (def n (.len v))
+  (when (< n 64) (insertion v) (return))
+  (def tmp (Bytes/zeroed (* n 8)))
+  (def counts (Bytes/zeroed 2048))
+  (def c (.data counts))
+  (var a (.data v)) (var b (.data tmp))
+  (var all-or 0) (var all-and -1)
+  (for [i 0 n]
+    (def x (raw/load i64 a (* i 8)))
+    (set! all-or (bit-or all-or x)) (set! all-and (bit-and all-and x)))
+  (def diff (bit-xor all-or all-and))
+  (var passes 0)
+  (for [p 0 8]
+    (def sh (* p 8))
+    (when (!= (bit-and (>>> diff sh) 255) 0)
+      (def flip (if (= p 7) 128 0))                        ; the sign byte sorts negative first
+      (raw/fill c 0 2048)
+      (for [i 0 n]
+        (def k (* (bit-xor (bit-and (>>> (raw/load i64 a (* i 8)) sh) 255) flip) 8))
+        (raw/store c k (+ (raw/load i64 c k) 1)))
+      (var sum 0)
+      (for [k 0 256]
+        (def t (raw/load i64 c (* k 8)))
+        (raw/store c (* k 8) sum)
+        (+= sum t))
+      (for [i 0 n]
+        (def x (raw/load i64 a (* i 8)))
+        (def k (* (bit-xor (bit-and (>>> x sh) 255) flip) 8))
+        (def to (raw/load i64 c k))
+        (raw/store b (* to 8) x)
+        (raw/store c k (+ to 1)))
+      (def t a) (set! a b) (set! b t)
+      (inc! passes)))
+  (when (= (bit-and passes 1) 1) (raw/copy (.data v) a (* n 8))))
+
+(defn- insertion [v (Vec i64)]
+  (for [i 1 (.len v)]
+    (def x (at v i))
+    (var j i)
+    (while (and (> j 0) (> (at v (- j 1)) x))
+      (set! (at v j) (at v (- j 1)))
+      (dec! j))
+    (set! (at v j) x)))
+
+;; Stable sort by a "comes before" function; works for any element type.
+;; `all` keeps the elements alive while only their bits move between two buffers.
+(defn (by T) [v (Vec T), before (fn [T T] bool)]
+  (def n (.len v))
+  (def all (new (Vec T) n))
+  (for [i 0 n] (.push all (at v i)))
+  (def one (Bytes/zeroed (* n 8))) (def two (Bytes/zeroed (* n 8)))
+  (var a (.data one)) (var b (.data two))
+  (raw/copy a (.data all) (* n 8))
+  (var w 1)
+  (while (< w n)
+    (var lo 0)
+    (while (< lo n)
+      (def mid (if (< (+ lo w) n) (+ lo w) n))
+      (def hi (if (< (+ mid w) n) (+ mid w) n))
+      (var i lo) (var j mid) (var k lo)
+      (while (< k hi)
+        (if (and (< i mid) (or (>= j hi) (not (before (raw/load T a (* j 8)) (raw/load T a (* i 8))))))
+            (do (raw/store b (* k 8) (raw/load i64 a (* i 8))) (inc! i))
+            (do (raw/store b (* k 8) (raw/load i64 a (* j 8))) (inc! j)))
+        (inc! k))
+      (set! lo hi))
+    (def t a) (set! a b) (set! b t)
+    (*= w 2))
+  (when (or (!= (.len v) n) (not (core/mem= (.data v) (.data all) (* n 8)))) (panic "sort/by: the comparison changed the Vec"))
+  (raw/copy (.data v) a (* n 8)))
+(defn (natural T) [v (Vec T)] (by v (fn [a T, b T] -> bool (< a b))))
+
+(defn sorted? [v (Vec i64)] -> bool
+  (for [i 1 (.len v)] (when (> (at v (- i 1)) (at v i)) (return false)))
+  true)
+(defn binary-search [v (Vec i64), x i64] -> i64            ; index, or -1
+  (var lo 0) (var hi (.len v))
+  (while (< lo hi)
+    (def mid (+ lo (/ (- hi lo) 2)))
+    (def cur (at v mid))
+    (cond ((= cur x) (return mid))
+          ((< cur x) (set! lo (+ mid 1)))
+          (else (set! hi mid))))
+  -1)

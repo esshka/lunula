@@ -1,0 +1,228 @@
+;; macho.lun — a program or a shared library for macOS: Mach-O layout, imports and the ad hoc signature.
+;; Every segment starts at the same offset in the file and in memory.
+
+(def PAGE 16384)
+(def HEAD 2048)                                            ; room for the header and the load commands
+(var mo (new Bytes))                                       ; the file
+(var y-at (new (Vec i64)))                                 ; symbol -> offset from the start of the image, or -1
+(var fx-at (new (Vec i64)))                                ; words that the loader fills in, in order
+(var fx-to (new (Vec i64)))                                ; offset of the target, or -1 - n for import number n
+
+(defn pad-to [b Bytes, n i64] (while (!= (% (.len b) n) 0) (.push b 0)))
+(defn u32 [b Bytes, v i64] (put-n b v 4))
+(defn u64 [b Bytes, v i64] (put-n b v 8))
+(defn be32 [b Bytes, v i64] (for [k 0 4] (.push b (bit-and (>> v (- 24 (* k 8))) 255))))
+(defn text [b Bytes, s str] (for [i 0 (str/len s)] (.push b (str/byte-at s i))))
+(defn text-16 [b Bytes, s str] (text b s) (for [i (str/len s) 16] (.push b 0)))
+(defn patch [b Bytes, at-byte i64, v i64, n i64] (for [k 0 n] (set! (at b (+ at-byte k)) (bit-and (>> v (* k 8)) 255))))
+
+(defn put-data [kind i64, shift i64]                       ; all data symbols of one kind; shift: from the file to memory
+  (for [s 0 (.len m-syms)]
+    (def y (at m-syms s))
+    (when (= (.kind y) kind)
+      (pad-to mo 8)
+      (set! (at y-at s) (+ (.len mo) shift))
+      (for [i 0 (.len (.roff y))]
+        (.push fx-at (+ (+ (.len mo) shift) (at (.roff y) i)))
+        (.push fx-to (at (.rsym y) i)))
+      (.append mo (.data y)))))
+
+(defn link-code [code-at i64]                              ; write the instructions, now that all addresses are known
+  (for [k 0 (.len ar-at)]
+    (def word (at ar-at k))
+    (a-link word (at ar-kind k) (+ code-at (* 4 word)) (at y-at (at ar-sym k))))
+  (for [i 0 (.len ac)] (patch mo (+ code-at (* 4 i)) (at ac i) 4)))
+(defn put-stub [here i64, slot i64]                        ; jump to the address that the loader stored in a slot
+  (.clear ac)
+  (def p (- (>> slot 12) (>> here 12)))
+  (w (bit-or 0x90000010 (bit-or (<< (bit-and p 3) 29) (<< (bit-and (>> p 2) 0x7FFFF) 5))))
+  (a2 (bit-or 0xF9400000 (<< (/ (bit-and slot 4095) 8) 10)) 16 16)
+  (a-jumpr 16)
+  (for [k 0 3] (patch mo (+ here (* 4 k)) (at ac k) 4)))
+
+(defn segment [c Bytes, name str, base i64, from i64, to i64, prot i64, nsect i64, flags i64]
+  (u32 c 0x19) (u32 c (+ 72 (* 80 nsect))) (text-16 c name)
+  (u64 c (+ base from)) (u64 c (- to from)) (u64 c from) (u64 c (- to from))
+  (u32 c prot) (u32 c prot) (u32 c nsect) (u32 c flags))
+(defn section-64 [c Bytes, name str, seg str, base i64, from i64, to i64, align i64, flags i64, r2 i64]
+  (text-16 c name) (text-16 c seg) (u64 c (+ base from)) (u64 c (- to from)) (u32 c from) (u32 c align)
+  (u32 c 0) (u32 c 0) (u32 c flags) (u32 c 0) (u32 c r2) (u32 c 0))
+(defn with-name [c Bytes, cmd i64, name str, words (Vec i64)] ; a command that ends with a string
+  (def size (bit-and (+ (+ (+ 12 (* 4 (.len words))) (str/len name)) 8) -8))
+  (u32 c cmd) (u32 c size) (u32 c (+ 12 (* 4 (.len words))))
+  (for [i 0 (.len words)] (u32 c (at words i)))
+  (text c name)
+  (.push c 0) (while (!= (% (.len c) 8) 0) (.push c 0)))
+(defn linkedit [c Bytes, cmd i64, from i64, to i64] (u32 c cmd) (u32 c 16) (u32 c from) (u32 c (- to from)))
+
+(defn chain-segment [b Bytes, from i64, to i64, k0 i64] -> i64 ; how the loader finds the words of one segment; next k
+  (def pages (/ (- to from) PAGE))
+  (u32 b (+ 22 (* 2 pages))) (put-n b PAGE 2) (put-n b 6 2) (u64 b from) (u32 b 0) (put-n b pages 2)
+  (var k k0)
+  (for [p 0 pages]
+    (def lo (+ from (* p PAGE)))
+    (put-n b (if (and (< k (.len fx-at)) (< (at fx-at k) (+ lo PAGE))) (- (at fx-at k) lo) 0xFFFF) 2)
+    (while (and (< k (.len fx-at)) (< (at fx-at k) (+ lo PAGE)))
+      (def more (and (< (+ k 1) (.len fx-at)) (< (at fx-at (+ k 1)) (+ lo PAGE))))
+      (def next (if more (/ (- (at fx-at (+ k 1)) (at fx-at k)) 4) 0))
+      (def t (at fx-to k))
+      (patch mo (at fx-at k) (bit-or (<< next 51) (if (< t 0) (bit-or (<< 1 63) (- -1 t)) t)) 8)
+      (inc! k)))
+  k)
+
+(defn fixups [imps (Vec i64), lib bool, c0 i64, d0 i64, l0 i64]
+  (def b (new Bytes))
+  (def nseg (if lib 4 5))                                  ; a program also has __PAGEZERO
+  (def starts (new Bytes))
+  (u32 starts nseg)
+  (def table (.len starts))
+  (for [i 0 nseg] (u32 starts 0))
+  (pad-to starts 8)
+  (patch starts (+ table (* 4 (- nseg 3))) (.len starts) 4)
+  (def k (chain-segment starts c0 d0 0))
+  (pad-to starts 8)
+  (patch starts (+ table (* 4 (- nseg 2))) (.len starts) 4)
+  (chain-segment starts d0 l0 k)
+  (pad-to starts 8)
+  (def names (new Bytes))
+  (.push names 0)
+  (def table2 (new Bytes))
+  (for [i 0 (.len imps)]
+    (u32 table2 (bit-or 1 (<< (.len names) 9)))
+    (text names (str "_" (.name (at m-syms (at imps i)))))
+    (.push names 0))
+  (def at-imports (+ 32 (.len starts)))
+  (u32 b 0) (u32 b 32) (u32 b at-imports) (u32 b (+ at-imports (.len table2))) (u32 b (.len imps)) (u32 b 1) (u32 b 0) (u32 b 0)
+  (.append b starts) (.append b table2) (.append b names)
+  (pad-to b 8)
+  (.append mo b))
+
+(defn exports [s i64]                                      ; a trie with one name, or none
+  (when (< s 0) (u64 mo 0) (return))
+  (def name (str "_" (.name (at m-syms s))))
+  (def node (new Bytes))
+  (.push node 0) (uleb node (at y-at s))
+  (.push mo 0) (.push mo 1) (text mo name) (.push mo 0)
+  (uleb mo (+ (str/len name) 4))
+  (uleb mo (.len node)) (.append mo node) (.push mo 0)
+  (pad-to mo 8))
+
+(defn sign [ident str, code-end i64, uuid-at i64, lib bool]
+  (def end (.len mo))
+  (def pages (/ (+ end 4095) 4096))
+  (def head (+ 88 (+ (str/len ident) 1)))
+  (def rest (new Bytes))                                   ; page 0 holds the uuid, which is made from the other pages
+  (for [p 1 pages] (sha256 mo (* p 4096) (omin end (* (+ p 1) 4096)) rest))
+  (def id (new Bytes))
+  (sha256 rest 0 (.len rest) id)
+  (for [k 0 16] (set! (at mo (+ uuid-at k)) (at id k)))
+  (set! (at mo (+ uuid-at 6)) (bit-or (bit-and (at mo (+ uuid-at 6)) 15) 48))
+  (set! (at mo (+ uuid-at 8)) (bit-or (bit-and (at mo (+ uuid-at 8)) 63) 128))
+  (def b (new Bytes))
+  (def size (+ head (* 32 pages)))
+  (be32 b 0xFADE0CC0) (be32 b (+ 20 size)) (be32 b 1) (be32 b 0) (be32 b 20)
+  (be32 b 0xFADE0C02) (be32 b size) (be32 b 0x20400) (be32 b 0x20002) (be32 b head) (be32 b 88)
+  (be32 b 0) (be32 b pages) (be32 b end)
+  (.push b 32) (.push b 2) (.push b 0) (.push b 12)
+  (for [i 0 9] (be32 b 0))                                 ; no scatter, team or large limit; the code starts at 0
+  (be32 b code-end) (be32 b 0) (be32 b (if lib 0 1))
+  (text b ident) (.push b 0)
+  (sha256 mo 0 (omin end 4096) b)
+  (.append b rest)
+  (.append mo b))
+
+(defn macho [ident str, lib bool] -> Bytes
+  (def base (if lib 0 0x100000000))
+  (def imps (new (Vec i64)))
+  (for [s 0 (.len m-syms)] (.push y-at -1) (when (= (.kind (at m-syms s)) Y-IMP) (.push imps s)))
+  (def ni (.len imps))
+  (def code-end (+ HEAD (* 4 (.len ac))))
+  (def stub-end (+ code-end (* 12 ni)))
+  (for [s 0 (.len m-syms)] (when (>= (at g-start s) 0) (set! (at y-at s) (+ HEAD (* 4 (at g-start s))))))
+  (for [i 0 ni] (set! (at y-at (at imps i)) (+ code-end (* 12 i))))
+  (for [i 0 stub-end] (.push mo 0))
+  (pad-to mo 16)
+  (def ro (.len mo))
+  (put-data Y-RO 0)
+  (def ro-end (.len mo))
+  (pad-to mo PAGE)
+  (def c0 (.len mo))                                       ; __DATA_CONST: addresses of imports, then data with addresses
+  (for [i 0 ni] (.push fx-at (.len mo)) (.push fx-to (- -1 i)) (u64 mo 0))
+  (def got-end (.len mo))
+  (def nbind (.len fx-at))
+  (put-data Y-REL 0)
+  (def c-end (.len mo))
+  (when (= c-end c0) (u64 mo 0))
+  (pad-to mo PAGE)
+  (def d0 (.len mo))
+  (put-data Y-RW 0)
+  (def d-end (.len mo))
+  (when (= d-end d0) (u64 mo 0))
+  (pad-to mo PAGE)
+  (def l0 (.len mo))
+  (for [k nbind (.len fx-to)] (set! (at fx-to k) (at y-at (at fx-to k))))
+  ;; code, now that all addresses are known
+  (link-code HEAD)
+  (for [i 0 ni] (put-stub (+ code-end (* 12 i)) (+ c0 (* 8 i))))
+  ;; tables for the loader and for debuggers
+  (fixups imps lib c0 d0 l0)
+  (def fix-end (.len mo))
+  (var pub -1)
+  (for [s 0 (.len m-syms)] (when (.pub (at m-syms s)) (set! pub s)))
+  (exports pub)
+  (def exp-end (.len mo))
+  (def names (new Bytes))
+  (.push names 0)
+  (var nsym 0)
+  (for [s 0 (.len m-syms)]
+    (when (= (.kind (at m-syms s)) Y-FN)
+      (u32 mo (.len names)) (.push mo 14) (.push mo 1) (put-n mo 0 2) (u64 mo (+ base (at y-at s)))
+      (text names (.name (at m-syms s))) (.push names 0)
+      (inc! nsym)))
+  (def sym-end (.len mo))
+  (pad-to names 8)
+  (.append mo names)
+  (def str-end (.len mo))
+  (pad-to mo 16)
+  (def sig (.len mo))
+  (def sig-size (+ 20 (+ 88 (+ (+ (str/len ident) 1) (* 32 (/ (+ sig 4095) 4096))))))
+  (def c (new Bytes))
+  (def ncmd (if lib 14 16))
+  (unless lib
+    (u32 c 0x19) (u32 c 72) (text-16 c "__PAGEZERO") (u64 c 0) (u64 c base) (for [i 0 4] (u64 c 0)))
+  (segment c "__TEXT" base 0 c0 5 3 0)
+  (section-64 c "__text" "__TEXT" base HEAD code-end 4 0x80000400 0)
+  (section-64 c "__stubs" "__TEXT" base code-end stub-end 2 0x80000408 12)
+  (section-64 c "__const" "__TEXT" base ro ro-end 4 0 0)
+  (segment c "__DATA_CONST" base c0 d0 3 2 16)
+  (section-64 c "__got" "__DATA_CONST" base c0 got-end 3 6 0)
+  (section-64 c "__const" "__DATA_CONST" base got-end c-end 3 0 0)
+  (segment c "__DATA" base d0 l0 3 1 0)
+  (section-64 c "__data" "__DATA" base d0 d-end 3 0 0)
+  (def seg-at (.len c))
+  (segment c "__LINKEDIT" base l0 (+ sig sig-size) 1 0 0)
+  (patch c (+ seg-at 32) (bit-and (+ (- (+ sig sig-size) l0) (- PAGE 1)) (- PAGE)) 8) ; whole pages in memory
+  (when lib
+    (def v (new (Vec i64))) (.push v 1) (.push v 0) (.push v 0)
+    (with-name c 0xD ident v))
+  (linkedit c 0x80000034 l0 fix-end)
+  (linkedit c 0x80000033 fix-end exp-end)
+  (u32 c 2) (u32 c 24) (u32 c exp-end) (u32 c nsym) (u32 c sym-end) (u32 c (- str-end sym-end))
+  (u32 c 0xB) (u32 c 80) (u32 c 0) (u32 c nsym) (u32 c nsym) (u32 c 0) (u32 c nsym) (for [i 0 13] (u32 c 0))
+  (unless lib (with-name c 0xE "/usr/lib/dyld" (new (Vec i64))))
+  (u32 c 0x1B) (u32 c 24)
+  (def uuid-at (+ 32 (.len c)))
+  (u64 c 0) (u64 c 0)
+  (u32 c 0x32) (u32 c 24) (u32 c 1) (u32 c 0xB0000) (u32 c 0xE0000) (u32 c 0) ; for macOS 11 and later
+  (u32 c 0x2A) (u32 c 16) (u64 c 0)
+  (unless lib (u32 c 0x80000028) (u32 c 24) (u64 c (at y-at (sym-find "main"))) (u64 c 0))
+  (def v (new (Vec i64))) (.push v 2) (.push v 0x5470000) (.push v 0x10000)
+  (with-name c 0xC "/usr/lib/libSystem.B.dylib" v)
+  (linkedit c 0x1D sig (+ sig sig-size))
+  (def h (new Bytes))
+  (u32 h 0xFEEDFACF) (u32 h 0x100000C) (u32 h 0) (u32 h (if lib 6 2)) (u32 h ncmd) (u32 h (.len c)) (u32 h (if lib 0x100085 0x200085)) (u32 h 0)
+  (.append h c)
+  (when (> (.len h) HEAD) (eprintln "internal error: the Mach-O header is too large") (sys/exit 1))
+  (for [i 0 (.len h)] (set! (at mo i) (at h i)))
+  (sign ident c0 uuid-at lib)
+  mo)

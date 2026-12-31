@@ -1,0 +1,168 @@
+;; inline.lun — copies of functions in place of calls, and loops in place of recursion at the end of a function.
+;; Works on plain code, without phis.
+
+(var in-refs (new (Vec i64)))                              ; symbol -> number of calls; 1000 more if its address is used
+
+(defn count-refs []
+  (fill in-refs (.len m-syms) 0)
+  (for [s 0 (.len m-syms)]
+    (def to (.rsym (at m-syms s)))
+    (for [k 0 (.len to)] (set! (at in-refs (at to k)) 1000)))
+  (for [i 0 (.len m-fns)]
+    (def f (at m-fns i))
+    (for [bi 0 (.len (.order f))]
+      (def code (.code (bk f (at (.order f) bi))))
+      (for [k 0 (.len code)]
+        (def x (at code k))
+        (cond ((or (= (.op x) M-CALL) (= (.op x) M-TAIL)) (set! (at in-refs (.n x)) (+ (at in-refs (.n x)) 1)))
+              ((= (.op x) M-ADR) (set! (at in-refs (.n x)) (+ (at in-refs (.n x)) 1000)))
+              (else (do)))))))
+
+(defn fn-size [f MFn] -> i64                               ; -1: it cannot be copied
+  (when (!= (.kind f) MK-FN) (return -1))
+  (var n 0)
+  (for [bi 0 (.len (.order f))]
+    (def b (bk f (at (.order f) bi)))
+    (def code (.code b))
+    (+= n (if (.cold b) 1 (.len code)))
+    (for [k 0 (.len code)]
+      (def op (.op (at code k)))
+      (when (or (= op M-TAIL) (= op M-TAILI) (= op M-SWITCH)) (return -1))
+      (when (and (= op M-CALL) (= (.n (at code k)) (.sym f))) (return -1))))
+  n)
+
+(defn shift [v i64, by i64] -> i64 (if (< v 0) v (+ v by)))
+(defn copy-ins [i Ins, by i64, bmap (Vec i64)] -> Ins      ; registers move by `by`, blocks go through bmap
+  (def op (.op i))
+  (def as (new (Vec i64)))
+  (def jump (and (>= op M-BR) (<= op M-SEL)))
+  (def n (.len (.args i)))
+  (for [k 0 n]
+    (def x (at (.args i) k))
+    (.push as (cond ((not jump) (+ x by)) ((and (= op M-SEL) (= (% k 2) 0) (!= k (- n 1))) x) (else (at bmap x)))))
+  (Ins :op op :d (shift (.d i) by) :a (shift (.a i) by) :b (shift (.b i) by) :c (shift (.c i) by)
+       :n (if (= op M-JMP) (at bmap (.n i)) (.n i)) :w (.w i) :k (.k i) :args as))
+
+(defn copy-in [f MFn, b Blk, k i64, g MFn, out (Vec i64)]  ; replace the call at b[k]; out: the order of blocks so far
+  (def call (at (.code b) k))
+  (def by (.len (.cls f)))
+  (for [v 0 (.len (.cls g))] (.push (.cls f) (at (.cls g) v)))
+  (def bmap (new (Vec i64)))
+  (for [i 0 (.len (.blks g))] (.push bmap (+ (.len (.blks f)) i)))
+  (for [i 0 (.len (.blks g))]
+    (def x (at (.blks g) i))
+    (.push (.blks f) (Blk :code (new (Vec Ins)) :depth (+ (.depth b) (.depth x)) :cold (or (.cold b) (.cold x)) :live (.live x))))
+  (def rest (.len (.blks f)))
+  (def tail (new (Vec Ins)))
+  (for [i (+ k 1) (.len (.code b))] (.push tail (at (.code b) i)))
+  (.push (.blks f) (Blk :code tail :depth (.depth b) :cold (.cold b) :live true))
+  (.truncate (.code b) k)
+  (for [i 0 (.len (.params g))] (.push (.code b) (new-ins M-MOV (+ by (at (.params g) i)) (at (.args call) i) 0)))
+  (.push (.code b) (new-ins M-JMP -1 -1 (at bmap (at (.order g) 0))))
+  (for [bi 0 (.len (.order g))]
+    (def from (.code (at (.blks g) (at (.order g) bi))))
+    (def to (.code (at (.blks f) (at bmap (at (.order g) bi)))))
+    (.push out (at bmap (at (.order g) bi)))
+    (for [i 0 (.len from)]
+      (def x (at from i))
+      (if (= (.op x) M-RET)
+          (do (when (>= (.d call) 0) (.push to (new-ins M-MOV (.d call) (+ by (.a x)) 0)))
+              (.push to (new-ins M-JMP -1 -1 rest)))
+          (.push to (copy-ins x by bmap)))))
+  (.push out rest))
+
+(defn is-drop-fn [s i64] -> bool (str/starts-with (.name (at m-syms s)) "drop:")) ; there are many calls, and few of them are worth a copy
+(var in-only false)                                        ; only the functions of our allocator
+(defn inline-calls [f MFn] -> bool
+  (find-dominators f)
+  (find-loops f)
+  (def out (new (Vec i64)))
+  (var size 0)
+  (def old (.order f))
+  (for [bi 0 (.len old)]
+    (.push out (at old bi))
+    (var cur (at old bi))
+    (var k 0)
+    (while (< k (.len (.code (bk f cur))))                 ; the rest of a block after a call is a new block
+      (def b (bk f cur))
+      (def i (at (.code b) k))
+      (inc! k)
+      (when (and (= (.op i) M-CALL) (not (.cold b)) (< size 4000) (>= (at in-fn (.n i)) 0) (!= (.n i) (.sym f)) (not (and g-check (is-heap-fn (.n i))))
+                 (or (not in-only) (= (.n i) hp-alloc) (= (.n i) hp-free)))
+        (def g (at m-fns (at in-fn (.n i))))
+        (def n (fn-size g))
+        (when (and (>= n 0) (<= n (cond (in-only (if (< size 200) 60 0)) ((= (at in-refs (.n i)) 1) 600) ((> (.depth b) 0) 60)
+                                        ((is-drop-fn (.n i)) 0) (else 16))))
+          (copy-in f b (- k 1) g out)
+          (+= size n)
+          (set! cur (- (.len (.blks f)) 1))
+          (set! k 0)))))
+  (set! (.order f) out)
+  (and (> size 0) (< (.len (.cls f)) 20000)))
+
+(defn new-start [f MFn]                                    ; other passes need a first block that nothing jumps to
+  (def code (new (Vec Ins)))
+  (.push code (new-ins M-JMP -1 -1 (at (.order f) 0)))
+  (def b (add-block f code (bk f (at (.order f) 0))))
+  (set! (.order f) (put-before (.order f) (at (.order f) 0) b)))
+
+(defn restart [f MFn, b Blk, args (Vec i64)]               ; the end of b: go to the start of f with new parameters
+  (def tmp (new (Vec i64)))
+  (for [k 0 (.len args)]                                   ; all arguments are read before the first parameter changes
+    (.push tmp (.len (.cls f)))
+    (.push (.cls f) (at (.cls f) (at args k)))
+    (.push (.code b) (new-ins M-MOV (at tmp k) (at args k) 0)))
+  (for [k 0 (.len tmp)] (.push (.code b) (new-ins M-MOV (at (.params f) k) (at tmp k) 0)))
+  (.push (.code b) (new-ins M-JMP -1 -1 (at (.order f) 0))))
+
+(defn tails-to-loop [f MFn]                                ; a tail call of the function itself is a jump to its start
+  (var any false)
+  (for [bi 0 (.len (.order f))]
+    (def b (bk f (at (.order f) bi)))
+    (def e (block-end b))
+    (when (and (= (.op e) M-TAIL) (= (.n e) (.sym f)))
+      (set! any true)
+      (.pop (.code b))
+      (restart f b (.args e))))
+  (when any (new-start f)))
+
+(var oo-seen (new (Vec bool)))
+(defn order-from [i i64, out (Vec i64)]                    ; the functions that f calls come before f
+  (set! (at oo-seen i) true)
+  (def f (at m-fns i))
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (def x (at code k))
+      (when (or (= (.op x) M-CALL) (= (.op x) M-TAIL)) (order-sym (.n x) out))
+      (when (= (.op x) M-ADR)                              ; a function value, or a closure that captures nothing
+        (order-sym (.n x) out)
+        (def y (at m-syms (.n x)))
+        (when (= (.kind y) Y-REL) (for [q 0 (.len (.rsym y))] (order-sym (at (.rsym y) q) out))))))
+  (.push out i))
+(defn order-sym [s i64, out (Vec i64)]
+  (def g (if (< s (.len in-fn)) (at in-fn s) -1))
+  (when (and (>= g 0) (not (at oo-seen g))) (order-from g out)))
+(defn call-order [] -> (Vec i64)
+  (fill in-fn (.len m-syms) -1)
+  (for [i 0 (.len m-fns)] (set! (at in-fn (.sym (at m-fns i))) i))
+  (set! oo-seen (falses (.len m-fns)))
+  (def out (new (Vec i64)))
+  (for [i 0 (.len m-fns)] (unless (at oo-seen i) (order-from i out)))
+  out)
+
+(defn drop-unused []                                       ; functions whose calls were all copied
+  (count-refs)
+  (var again true)
+  (while again
+    (set! again false)
+    (def keep (new (Vec MFn)))
+    (for [i 0 (.len m-fns)]
+      (def f (at m-fns i))
+      (if (or (= (.kind f) MK-MAIN) (.pub (at m-syms (.sym f))) (> (at in-refs (.sym f)) 0) (is-heap-fn (.sym f)))
+          (.push keep f)
+          (set! again true)))
+    (set! m-fns keep)
+    (fill in-fn (.len m-syms) -1)
+    (for [i 0 (.len m-fns)] (set! (at in-fn (.sym (at m-fns i))) i))
+    (when again (count-refs))))

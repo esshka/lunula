@@ -1,0 +1,40 @@
+;; lunula build --strict examples/strict.lun
+;; Every index and divisor here is proved: the binary has no bounds or zero checks.
+;; Data from outside is tested once, where it enters; after that it is a contract.
+
+(defn average [v (Vec i64)] -> i64
+  :requires (> (.len v) 0)
+  (var sum 0)
+  (each [x v] (+= sum x))
+  (/ sum (.len v)))
+
+(defn find [v (Vec i64), x i64] -> i64                     ; binary search
+  :ensures (>= result -1)
+  (var lo 0) (var hi (.len v))
+  (while (< lo hi)
+    (def mid (+ lo (/ (- hi lo) 2)))
+    (def cur (at v mid))
+    (cond ((= cur x) (return mid))
+          ((< cur x) (set! lo (+ mid 1)))
+          (else (set! hi mid))))
+  -1)
+
+(defn bucket [hash i64, slots i64] -> i64
+  :requires (> slots 0)
+  :ensures (and (>= result 0) (< result slots))
+  (def h (bit-and hash 9223372036854775807))
+  (def r (% h slots))
+  r)
+
+(defn main []
+  (def v (new (Vec i64)))
+  (each [s (str/split "10 20 30 40" \space)] (.push v (str/to-i64 s)))
+  (if (> (.len v) 0)                                       ; the one runtime test
+      (println "average " (average v) ", last " (.last v))
+      (println "no data"))
+  (println "30 is at " (find v 30))
+  (def table (Bytes/zeroed 64))
+  (for [i 0 200] (def b (bucket (hash/mix i) (.len table))) (set! (at table b) 1))
+  (var used 0)
+  (for [i 0 (.len table)] (+= used (at table i)))
+  (println "buckets used: " used))

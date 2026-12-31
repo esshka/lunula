@@ -1,0 +1,9 @@
+;; hot — for programs with their own main loop under `lunula watch`.
+;; Call (hot/poll) once per iteration; new code is swapped in there.
+;; In an ordinary build it does nothing.
+(var hook (raw/null))
+(defn poll [] :performs []
+  (unless (= hook (raw/null))
+    (core/flush-out)
+    ((as (fn [] i64) hook))
+    (do)))

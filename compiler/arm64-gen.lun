@@ -1,0 +1,544 @@
+;; arm64-gen.lun — MIR to ARM64 instructions.
+;;
+;; Calls follow the C rules for the first 8 integers (x0-x7) and 8 floats (d0-d7). Between Lunula
+;; functions, argument number 9 and later wait right below the stack pointer, where the called function
+;; makes its frame. So a tail call needs no more stack than the caller had.
+;;
+;; Frame, from x29 = sp up: x29 and x30, saved registers, stack slots, arguments number 9 and later.
+;; x15, x16, x17, d29, d30 and d31 are never given to a value; x18 belongs to the system.
+
+(var g-apple true)                                         ; variadic arguments of C functions go on the stack
+(var gf mf)                                                ; the function being written
+(var g-frame 0)                                            ; its frame in bytes, or 0 for none
+(var g-save 0)                                             ; offset of the first slot
+(var g-lab (new (Vec i64)))                                ; block -> its first word, or -1
+(var g-fix (new (Vec i64)))                                ; words with a branch to patch, and the block they go to
+(var g-fixb (new (Vec i64)))
+(var g-saved (new (Vec i64)))                              ; saved registers, integers first
+(var g-start (new (Vec i64)))                              ; symbol -> first word of the function, or -1
+
+(defn regs-init []
+  (bits-init)
+  (set! ra-all-i 0x1FF87FFF) (set! ra-call-i 0x7FFF)       ; x0-x14 and x19-x28
+  (set! ra-all-f 0x1FFFFFFF) (set! ra-call-f 0x1FFF00FF)   ; a call keeps d8-d15, but not the high half of v8-v15
+  (set! ra-half-f 0xFF00)
+  (for [i 0 15] (.push ra-first-i i))
+  (for [i 19 29] (.push ra-first-i i))
+  (for [i 16 29] (.push ra-first-f i))
+  (for [i 0 16] (.push ra-first-f i)))
+
+;; --- places of values ---------------------------------------------------------------------------
+
+(defn is-flt [v i64] -> bool (>= (at (.cls gf) v) T-F))    ; is its register in the float file?
+(defn is-wide [v i64] -> bool (= (at (.cls gf) v) T-V))
+(defn slot-size [v i64] -> i64 (if (is-wide v) 16 8))
+(defn slot-off [v i64] -> i64 (+ g-save (* 8 (at ra-s v))))
+(defn is-num [v i64] -> bool (and (at ra-isc v) (= (.op (at ra-c v)) M-INT)))
+(defn num [v i64] -> i64 (.n (at ra-c v)))
+
+(defn put-in [r i64, v i64]                                ; load value v into register r
+  (cond ((at ra-isc v)
+         (def i (at ra-c v))
+         (cond ((= (.op i) M-INT) (a-int r (.n i))) ((= (.op i) M-ADR) (a-addr r (.n i))) (else (a-float (- r 32) (.n i) 15))))
+        ((>= (at ra-r v) 0) (if (>= r 32) (when (!= r (at ra-r v)) (if (is-wide v) (a-vmov (- r 32) (- (at ra-r v) 32)) (a2 FMOVD (- r 32) (- (at ra-r v) 32)))) (a-mov r (at ra-r v))))
+        ((>= (at ra-s v) 0) (a-mem true r FP (slot-off v) (slot-size v) (if (>= r 32) 15 r)))
+        (else (eprintln "internal error: %" v " of " (.name (at m-syms (.sym gf))) " has no place") (sys/exit 1))))
+(defn a-float [d i64, bits i64, tmp i64] (if (= bits 0) (a2 FMOVDX d ZR) (do (a-int tmp bits) (a2 FMOVDX d tmp))))
+(defn use-i [v i64, tmp i64] -> i64                        ; the register that holds v; tmp if it has none
+  (if (>= (at ra-r v) 0) (at ra-r v) (do (put-in tmp v) tmp)))
+(defn use-z [v i64, tmp i64] -> i64                        ; the same, but zero is the zero register
+  (if (and (is-num v) (= (num v) 0)) ZR (use-i v tmp)))
+(defn use-f [v i64, tmp i64] -> i64                        ; the number of the float register that holds v
+  (if (>= (at ra-r v) 0) (- (at ra-r v) 32) (do (put-in (+ tmp 32) v) tmp)))
+(defn dst [d i64, tmp i64] -> i64                          ; where to compute d
+  (if (>= (at ra-r d) 0) (if (is-flt d) (- (at ra-r d) 32) (at ra-r d)) tmp))
+(defn done [d i64, tmp i64]                                ; d was computed: store it if it lives on the stack
+  (when (>= (at ra-s d) 0) (a-mem false (if (is-flt d) (+ tmp 32) tmp) FP (slot-off d) (slot-size d) 15)))
+
+;; --- moving many values at the same time ------------------------------------------------------------
+
+(var pm-d (new (Vec i64)))                                 ; register to register
+(var pm-s (new (Vec i64)))
+(defn move-reg [d i64, s i64] (if (>= d 32) (a2 FMOVD (- d 32) (- s 32)) (a-mov d s)))
+(defn move-all []
+  (var left (.len pm-d))
+  (while (> left 0)
+    (var pick -1)
+    (for [i 0 (.len pm-d)]
+      (when (and (< pick 0) (>= (at pm-d i) 0))
+        (var free true)
+        (for [j 0 (.len pm-d)] (when (and (!= i j) (>= (at pm-d j) 0) (= (at pm-s j) (at pm-d i))) (set! free false)))
+        (when free (set! pick i))))
+    (when (< pick 0)                                       ; only cycles are left: put one register aside
+      (for [i 0 (.len pm-d)] (when (and (< pick 0) (>= (at pm-d i) 0)) (set! pick i)))
+      (def d (at pm-d pick))
+      (def tmp (if (>= d 32) 63 17))
+      (move-reg tmp d)
+      (for [j 0 (.len pm-d)] (when (= (at pm-s j) d) (set! (at pm-s j) tmp))))
+    (when (!= (at pm-d pick) (at pm-s pick)) (move-reg (at pm-d pick) (at pm-s pick)))
+    (set! (at pm-d pick) -1) (set! (at pm-s pick) -1)
+    (dec! left))
+  (.clear pm-d) (.clear pm-s))
+
+;; Which register each argument travels in; -1 - n for number n of those that have none.
+(defn places [args (Vec i64), limit i64] -> (Vec i64)
+  (var ni 0) (var nf 0) (var no 0)
+  (def out (new (Vec i64)))
+  (for [k 0 (.len args)]
+    (def fl (is-flt (at args k)))
+    (cond ((>= k limit) (.push out (- -1 no)) (inc! no))
+          ((and fl (< nf 8)) (.push out (+ 32 nf)) (inc! nf))
+          ((and (not fl) (< ni 8)) (.push out ni) (inc! ni))
+          (else (.push out (- -1 no)) (inc! no))))
+  out)
+
+(defn pass [args (Vec i64), pl (Vec i64)]                  ; put the arguments with a register into it
+  (for [k 0 (.len args)]
+    (def v (at args k))
+    (when (and (>= (at pl k) 0) (>= (at ra-r v) 0)) (.push pm-d (at pl k)) (.push pm-s (at ra-r v))))
+  (move-all)
+  (for [k 0 (.len args)]
+    (def v (at args k))
+    (when (and (>= (at pl k) 0) (< (at ra-r v) 0)) (put-in (at pl k) v))))
+
+(defn pass-below [args (Vec i64), pl (Vec i64)]            ; the others go below the stack pointer
+  (for [k 0 (.len args)]
+    (when (< (at pl k) 0)
+      (def v (at args k))
+      (def r (if (is-flt v) (+ 32 (use-f v 31)) (use-z v 17)))
+      (a-mem false r SP (* 8 (at pl k)) 8 15))))
+
+(defn take-result [d i64]
+  (when (>= d 0)
+    (def r (if (is-flt d) 32 0))
+    (cond ((>= (at ra-r d) 0) (when (!= (at ra-r d) r) (move-reg (at ra-r d) r)))
+          ((>= (at ra-s d) 0) (a-mem false r FP (slot-off d) 8 15)))))
+
+(defn save-rare [i Ins, store bool]                        ; the registers that a rare call saves and loads again
+  (def vs (new (Vec i64)))
+  (saved-by i vs)
+  (for [k 0 (.len vs)] (a-mem (not store) (at ra-r (at vs k)) FP (+ g-save (* 8 (+ rc-slots (* 2 k)))) (slot-size (at vs k)) 17)))
+
+(defn emit-call [i Ins]
+  (def by-reg (= (.op i) M-ICALL))
+  (def pl (places (.args i) 1000))
+  (save-rare i true)
+  (when by-reg (put-in 16 (.a i)))
+  (pass-below (.args i) pl)
+  (pass (.args i) pl)
+  (if by-reg (a-callr 16) (a-call (.n i)))
+  (take-result (.d i))
+  (save-rare i false))
+
+(defn emit-tail [i Ins]
+  (def by-reg (= (.op i) M-TAILI))
+  (def args (.args i))
+  (def pl (places args 1000))
+  (when by-reg (put-in 16 (.a i)))
+  (pass-below args pl)
+  (pass args pl)
+  (leave)
+  (when (> g-frame 0)                                      ; the arguments below the old sp move below the new one
+    (var k 1)
+    (for [j 0 (.len pl)]
+      (when (< (at pl j) 0)
+        (a-mem true 17 SP (- (* -8 k) g-frame) 8 15)
+        (a-mem false 17 SP (* -8 k) 8 15)
+        (inc! k))))
+  (if by-reg (a-jumpr 16) (a-jump (.n i))))
+
+(defn imp-sym [name str] -> i64                            ; the symbol of a C function
+  (def key (str "c " name))
+  (if (>= (sym-find key) 0) (sym-find key) (sym-add key name Y-IMP)))
+
+(defn emit-ext [i Ins]
+  (def x (at g-exts (.n i)))
+  (def args (.args i))
+  (def named (.len (.args x)))
+  (save-rare i true)
+  (def pl (places args (if (and g-apple (.variadic x)) named 1000)))
+  (var size 0)                                             ; bytes on the stack; Apple packs the named ones
+  (def off (new (Vec i64)))
+  (def wide (new (Vec i64)))
+  (for [k 0 (.len args)]
+    (def b (if (and g-apple (< k named) (= (at (.args x) k) TY-I32)) 4 8))
+    (when (< (at pl k) 0)
+      (when (!= (% size b) 0) (set! size (+ size (- b (% size b))))))
+    (.push off size) (.push wide b)
+    (when (< (at pl k) 0) (+= size b)))
+  (set! size (bit-and (+ size 15) -16))
+  (when (> size 0)
+    (a-addi SP SP (- size))
+    (for [k 0 (.len args)]
+      (when (< (at pl k) 0)
+        (def v (at args k))
+        (a-mem false (if (is-flt v) (+ 32 (use-f v 31)) (use-z v 17)) SP (at off k) (at wide k) 15))))
+  (pass args pl)
+  (a-call (imp-sym (.name x)))
+  (when (> size 0) (a-addi SP SP size))
+  (when (= (.ret x) TY-I32) (a2 SXTW 0 0))
+  (take-result (.d i))
+  (save-rare i false))
+
+(defn emit-libc [name str, i Ins]                          ; memmove and memset
+  (def args (two (.a i) (.b i)))
+  (.push args (.c i))
+  (save-rare i true)
+  (pass args (places args 1000))
+  (a-call (imp-sym name))
+  (save-rare i false))
+
+;; --- calculations -------------------------------------------------------------------------------------
+
+(defn power-of-2 [n i64] -> i64                            ; its exponent, or -1
+  (when (or (<= n 0) (!= (bit-and n (- n 1)) 0)) (return -1))
+  (var k 0)
+  (while (< (<< 1 k) n) (inc! k))
+  k)
+
+(defn emit-bin [i Ins]
+  (def op (.n i))
+  (def flip (and (= (.k i) 0) (is-num (.a i)) (not (is-num (.b i))) (or (= op O-ADD) (= op O-MUL) (= op O-AND) (= op O-OR) (= op O-XOR))))
+  (def a (if flip (.b i) (.a i))) (def b (if flip (.a i) (.b i)))
+  (def d (dst (.d i) 16))
+  (def k (is-num b))
+  (def n (if k (num b) 0))
+  (def logic (or (= op O-AND) (= op O-OR) (= op O-XOR)))
+  (def field (if (and k logic) (bit-mask n) -1))
+  (cond
+    ((!= (.k i) 0)
+     (def x (use-i a 16)) (def y (use-i b 17))
+     (a3 (a-shift (cond ((= op O-ADD) ADD) ((= op O-SUB) SUB) ((= op O-AND) AND) ((= op O-OR) ORR) (else EOR)) (.k i)) d x y))
+    ((and k (or (= op O-ADD) (= op O-SUB)) (is-addi n)) (a-addi d (use-i a 16) (if (= op O-ADD) n (- n))))
+    ((and k (= op O-MUL) (>= (power-of-2 n) 0)) (def x (use-i a 16)) (if (= n 1) (a-mov d x) (a-lsl d x (power-of-2 n))))
+    ((>= field 0) (a-logic (cond ((= op O-AND) AND) ((= op O-OR) ORR) (else EOR)) d (use-i a 16) field))
+    ((and k (= op O-XOR) (= n -1)) (a3 ORN d ZR (use-i a 16)))
+    ((and k (>= op O-SHL) (<= op O-USHR))
+     (def x (use-i a 16))
+     (def s (bit-and n 63))
+     (cond ((= s 0) (a-mov d x)) ((= op O-SHL) (a-lsl d x s)) ((= op O-SHR) (a-asr d x s)) (else (a-lsr d x s))))
+    ((= op O-REM)
+     (def x (use-i a 16)) (def y (use-i b 17))
+     (a3 SDIV 15 x y)
+     (a-msub d 15 y x))
+    (else
+     (def x (use-z a 16)) (def y (use-z b 17))
+     (a3 (cond ((= op O-ADD) ADD) ((= op O-SUB) SUB) ((= op O-MUL) MUL) ((= op O-MULH) SMULH) ((= op O-DIV) SDIV) ((= op O-AND) AND) ((= op O-OR) ORR)
+               ((= op O-XOR) EOR) ((= op O-SHL) LSLV) ((= op O-SHR) ASRV) (else LSRV)) d x y)))
+  (done (.d i) 16))
+
+(defn emit-cmp [i Ins]                                     ; set the flags for a (O-n) b
+  (def b (.b i))
+  (if (and (is-num b) (is-cmpi (num b)))
+      (a-cmpi (use-i (.a i) 16) (num b))
+      (a3 SUBS ZR (use-z (.a i) 16) (use-z b 17))))
+(defn emit-fcmp [i Ins] (a3 FCMP 0 (use-f (.a i) 30) (use-f (.b i) 31)))
+
+(defn emit-pick [i Ins]
+  (def t (at (.args i) 0)) (def u (at (.args i) 1))
+  (def c (if (= (.w i) 1) (do (emit-fcmp i) (fcond-of (.n i))) (do (emit-cmp i) (cond-of (.n i)))))
+  (if (is-flt (.d i))
+      (do (def x (use-f t 30)) (def y (use-f u 31))
+          (a-csel FCSEL (dst (.d i) 30) x y c)
+          (done (.d i) 30))
+      (do (def x (use-z t 16)) (def y (use-z u 17))
+          (a-csel CSEL (dst (.d i) 16) x y c)
+          (done (.d i) 16))))
+(defn emit-madd [i Ins]
+  (def a (use-i (.a i) 16)) (def b (use-i (.b i) 17)) (def c (use-z (.c i) 15))
+  (if (= (.n i) 0) (a-madd (dst (.d i) 16) a b c) (a-msub (dst (.d i) 16) a b c))
+  (done (.d i) 16))
+
+(defn emit-unary [i Ins]
+  (def u (.n i))
+  (cond
+    ((<= u U-FTRUNC)
+     (def d (dst (.d i) 30))
+     (a2 (cond ((= u U-FNEG) FNEG) ((= u U-SQRT) FSQRT) ((= u U-FLOOR) FLOOR) ((= u U-CEIL) FCEIL) ((= u U-FABS) FABS) (else FTRUNC))
+         d (use-f (.a i) 30))
+     (done (.d i) 30))
+    ((or (= u U-BITSF) (= u U-I2F))
+     (def d (dst (.d i) 30))
+     (a2 (if (= u U-BITSF) FMOVDX SCVTF) d (use-i (.a i) 16))
+     (done (.d i) 30))
+    ((or (= u U-FBITS) (= u U-F2I))
+     (def d (dst (.d i) 16))
+     (a2 (if (= u U-FBITS) FMOVXD FCVTZS) d (use-f (.a i) 30))
+     (done (.d i) 16))
+    (else
+     (def d (dst (.d i) 16))
+     (def a (use-i (.a i) 16))
+     (cond ((= u U-SX32) (a2 SXTW d a)) ((= u U-CTZ) (a2 RBIT d a) (a2 CLZ d d)) (else (a-mov d a)))
+     (done (.d i) 16))))
+
+(defn emit-memory [i Ins]
+  (def op (.op i))
+  (def load (or (= op M-LD) (= op M-LDX)))
+  (def x (if (or (= op M-LDX) (= op M-STX)) (.b i) -1))
+  (when (and (at ra-isc (.a i)) (not (is-num (.a i))) (< x 0) (= (.n i) 0) (= (.w i) 8)) ; a global
+    (def s (.n (at ra-c (.a i))))
+    (def v (if load (.d i) (.b i)))
+    (def fl (is-flt v))
+    (def r (if load (dst v (if fl 30 17)) (if fl (use-f v 30) (use-z v 17))))
+    (reloc R-PAGE s) (w 0x90000010)
+    (reloc R-LOW8 s) (a2 (mem-op load (if fl (+ r 32) r) 8) r 16)
+    (when load (done v (if fl 30 17)))
+    (return))
+  (def base (use-i (.a i) 16))
+  (def v (cond (load (.d i)) ((= op M-ST) (.b i)) (else (.c i))))
+  (def direct (or (< x 0) (and (is-num x) (is-addi (num x)))))
+  (def xr (if direct -1 (use-i x 17)))
+  (def r (if load
+             (if (is-flt v) (+ 32 (dst v 30)) (dst v 16))
+             (if (is-flt v) (+ 32 (use-f v 30)) (use-z v 15))))
+  (if direct
+      (a-mem load r base (if (< x 0) (.n i) (* (num x) (.n i))) (.w i) 17)
+      (a-memx load r base xr (> (.n i) 1) (.w i)))
+  (when load (done v (if (is-flt v) 30 16))))
+
+(defn emit-move [i Ins]
+  (def d (.d i))
+  (def a (.a i))
+  (when (and (>= (at ra-s d) 0) (= (at ra-s d) (at ra-s a))) (return))
+  (if (is-flt d)
+      (if (>= (at ra-r d) 0) (put-in (at ra-r d) a) (do (def r (use-f a 30)) (a-mem false (+ r 32) FP (slot-off d) (slot-size d) 15)))
+      (if (>= (at ra-r d) 0) (put-in (at ra-r d) a) (do (def r (use-z a 16)) (a-mem false r FP (slot-off d) 8 15)))))
+
+;; Save where to continue and the stack pointer, then continue on the other stack. A stack that
+;; never ran holds the address of a function there. No register keeps its value.
+(defn emit-switch [i Ins]
+  (def a (use-i (.a i) 16)) (def b (use-i (.b i) 17))
+  (w (bit-or 0x1000000F (<< 9 5)))                         ; adr x15, the word after the jump
+  (a-pair STP-PRE FP 19 SP -16)
+  (a-pair STP-PRE 15 ZR SP -16)
+  (a-addi 15 SP 0)
+  (a-mem false 15 a 0 8 15)
+  (a-addi SP b 0)
+  (a-pair LDP-POST 16 17 SP 16)
+  (a-pair LDP-POST FP 19 SP 16)
+  (a-jumpr 16))
+
+;; --- jumps ---------------------------------------------------------------------------------------------------
+
+(defn to-block [op i64, b i64] (.push g-fix (.len ac)) (.push g-fixb b) (w op))
+(defn go-to [b i64, next i64] (when (!= b next) (to-block 0x14000000 b)))
+(defn split [yes i64, no i64, i Ins, next i64]             ; yes, no: instructions that jump if the condition holds, or not
+  (def t (at (.args i) 0)) (def f (at (.args i) 1))
+  (if (= t next)
+      (to-block no f)
+      (do (to-block yes t) (go-to f next))))
+
+(defn emit-branch [i Ins, next i64]
+  (def op (.op i))
+  (def zero (or (= op M-BR) (and (= op M-BRC) (is-num (.b i)) (= (num (.b i)) 0) (or (= (.n i) O-EQ) (= (.n i) O-NE)))))
+  (if zero
+      (do (def r (use-i (.a i) 16))
+          (def eq (bit-or 0xB4000000 r)) (def ne (bit-or 0xB5000000 r))
+          (if (and (= op M-BRC) (= (.n i) O-EQ)) (split eq ne i next) (split ne eq i next)))
+      (do (def c (if (= op M-BRF) (fcond-of (.n i)) (cond-of (.n i))))
+          (if (= op M-BRF) (emit-fcmp i) (emit-cmp i))
+          (split (bit-or 0x54000000 c) (bit-or 0x54000000 (bit-xor c 1)) i next))))
+
+(defn emit-select [i Ins, next i64]
+  (def r (use-i (.a i) 16))
+  (def n (.len (.args i)))
+  (for [k 0 (/ n 2)]
+    (def x (at (.args i) (* k 2)))
+    (if (and (>= x 0) (< x 4096)) (a-cmpi r x) (do (a-int 17 x) (a3 SUBS ZR r 17)))
+    (to-block 0x54000000 (at (.args i) (+ (* k 2) 1))))
+  (go-to (at (.args i) (- n 1)) next))
+
+;; --- functions -------------------------------------------------------------------------------------------------
+
+(defn each-saved [store bool]
+  (var k 0)
+  (while (< k (.len g-saved))
+    (def r (at g-saved k))
+    (def off (+ 16 (* 8 k)))
+    (if (and (< (+ k 1) (.len g-saved)) (= (>= r 32) (>= (at g-saved (+ k 1)) 32)))
+        (do (a-pair (if (>= r 32) (if store STPD LDPD) (if store STP LDP)) r (at g-saved (+ k 1)) FP off) (+= k 2))
+        (do (a-mem (not store) r FP off 8 15) (inc! k)))))
+
+(defn enter []
+  (when (> g-frame 0)
+    (if (<= g-frame 504)
+        (a-pair STP-PRE FP LR SP (- g-frame))
+        (do (a-addi SP SP (- g-frame)) (a-pair STP FP LR SP 0)))
+    (a-addi FP SP 0)
+    (each-saved true)))
+(defn leave []                                             ; keeps x16 and the registers of arguments and results
+  (when (> g-frame 0)
+    (each-saved false)
+    (if (<= g-frame 504)
+        (a-pair LDP-POST FP LR SP g-frame)
+        (do (a-pair LDP FP LR SP 0) (a-addi SP SP g-frame)))))
+
+(defn find-hints [f MFn]                                   ; registers that save a move
+  (def nv (.len (.cls f)))
+  (fill ra-hint nv -1)
+  (def pl (places (.params f) 1000))
+  (for [k 0 (.len pl)] (when (>= (at pl k) 0) (set! (at ra-hint (at (.params f) k)) (at pl k))))
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (at (.blks f) (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (def op (.op i))
+      (cond
+        ((and (= op M-RET) (>= (.a i) 0)) (set! (at ra-hint (.a i)) (if (is-flt (.a i)) 32 0)))
+        ((or (and (>= op M-CALL) (<= op M-EXT)) (= op M-TAIL) (= op M-TAILI))
+         (def ap (places (.args i) 1000))
+         (for [j 0 (.len ap)] (when (>= (at ap j) 0) (set! (at ra-hint (at (.args i) j)) (at ap j))))
+         (when (>= (.d i) 0) (set! (at ra-hint (.d i)) (if (is-flt (.d i)) 32 0))))
+        (else (do))))))
+
+(defn load-params [f MFn]
+  (def ps (.params f))
+  (def pl (places ps 1000))
+  (for [k 0 (.len ps)]
+    (def v (at ps k))
+    (when (>= (at pl k) 0)
+      (cond ((>= (at ra-s v) 0) (a-mem false (at pl k) FP (slot-off v) 8 15))
+            ((>= (at ra-r v) 0) (.push pm-d (at ra-r v)) (.push pm-s (at pl k))))))
+  (move-all)
+  (for [k 0 (.len ps)]
+    (def v (at ps k))
+    (when (< (at pl k) 0)
+      (def off (+ g-frame (* 8 (at pl k))))
+      (cond ((>= (at ra-r v) 0) (a-mem true (at ra-r v) FP off 8 15))
+            ((>= (at ra-s v) 0) (def r (if (is-flt v) 62 16)) (a-mem true r FP off 8 15) (a-mem false r FP (slot-off v) 8 15))))))
+
+(defn plan-frame [f MFn]
+  (.clear g-saved)
+  (var wipes false)
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (at (.blks f) (at (.order f) bi))))
+    (for [k 0 (.len code)] (when (= (.op (at code k)) M-SWITCH) (set! wipes true))))
+  (for [r 19 29] (when (or wipes (!= (bit-and ra-used-i (<< 1 r)) 0)) (.push g-saved r)))
+  (for [r 8 16] (when (or wipes (!= (bit-and ra-used-f (<< 1 r)) 0)) (.push g-saved (+ 32 r))))
+  (var over 0)
+  (def pl (places (.params f) 1000))
+  (for [k 0 (.len pl)] (when (< (at pl k) 0) (inc! over)))
+  (set! g-save (bit-and (+ 16 (* 8 (.len g-saved)) 15) -16)) ; vectors need multiples of 16
+  (set! g-frame
+        (if (or ra-calls (> (.len g-saved) 0) (> ra-slots 0) (> over 0))
+            (bit-and (+ g-save (* 8 (+ ra-slots over)) 15) -16)
+            0)))
+
+(defn emit-ins [i Ins, next i64]
+  (def op (.op i))
+  (cond
+    ((or (= op M-INT) (= op M-ADR))                        ; one that is made again at each use needs nothing here
+     (unless (at ra-isc (.d i))
+       (def d (dst (.d i) 16))
+       (if (= op M-INT) (a-int d (.n i)) (a-addr d (.n i)))
+       (done (.d i) 16)))
+    ((= op M-FLT) (unless (at ra-isc (.d i)) (a-float (dst (.d i) 30) (.n i) 16) (done (.d i) 30)))
+    ((= op M-MOV) (emit-move i))
+    ((= op M-BIN) (emit-bin i))
+    ((= op M-PADD)
+     (def d (dst (.d i) 16))
+     (def a (use-i (.a i) 16))
+     (if (and (= (.k i) 0) (is-num (.b i)) (is-addi (num (.b i)))) (a-addi d a (num (.b i))) (a3 (a-shift ADD (.k i)) d a (use-i (.b i) 17)))
+     (done (.d i) 16))
+    ((or (= op M-CMP) (= op M-FCMP))
+     (if (= op M-CMP) (emit-cmp i) (emit-fcmp i))
+     (a-cset (dst (.d i) 16) (if (= op M-CMP) (cond-of (.n i)) (fcond-of (.n i))))
+     (done (.d i) 16))
+    ((= op M-FBIN)
+     (def o (.n i))
+     (def a (use-f (.a i) 30)) (def b (use-f (.b i) 31))
+     (a3 (cond ((= o O-ADD) FADD) ((= o O-SUB) FSUB) ((= o O-MUL) FMUL) (else FDIV)) (dst (.d i) 30) a b)
+     (done (.d i) 30))
+    ((= op M-UN) (emit-unary i))
+    ((= op M-PICK) (emit-pick i))
+    ((= op M-V) (emit-vec i))
+    ((or (= op M-VLD) (= op M-VST)) (emit-vec-memory i))
+    ((= op M-MADD) (emit-madd i))
+    ((and (>= op M-LD) (<= op M-STX)) (emit-memory i))
+    ((or (= op M-CALL) (= op M-ICALL)) (emit-call i))
+    ((= op M-EXT) (emit-ext i))
+    ((= op M-COPY) (emit-libc "memmove" i))
+    ((= op M-FILL) (emit-libc "memset" i))
+    ((= op M-SWITCH) (emit-switch i))
+    ((= op M-TRAP) (a-brk))
+    ((= op M-JMP) (go-to (.n i) next))
+    ((and (>= op M-BR) (<= op M-BRF)) (emit-branch i next))
+    ((= op M-SEL) (emit-select i next))
+    ((= op M-RET)
+     (when (>= (.a i) 0) (put-in (if (is-flt (.a i)) 32 0) (.a i)))
+     (leave) (a-ret))
+    ((or (= op M-TAIL) (= op M-TAILI)) (emit-tail i))
+    (else (a-brk))))                                       ; M-DEAD: after a call that never returns
+
+(defn is-empty [b i64] -> bool                             ; no instruction except a jump: its copies have one register on both sides
+  (def code (.code (at (.blks gf) b)))
+  (def n (- (.len code) 1))
+  (when (!= (.op (at code n)) M-JMP) (return false))
+  (for [k 0 n]
+    (def i (at code k))
+    (unless (or (and (= (.op i) M-MOV) (not (at ra-isc (.a i))) (= (at ra-r (.d i)) (at ra-r (.a i))) (= (at ra-s (.d i)) (at ra-s (.a i))))
+                (and (>= (.op i) M-INT) (<= (.op i) M-ADR) (at ra-isc (.d i))))
+      (return false)))
+  true)
+(var g-end (new (Vec i64)))                                ; block -> the block that a jump to it reaches
+(defn end-of [b i64] -> i64 (at g-end b))
+(defn find-ends [f MFn]
+  (fill g-end (.len (.blks f)) -1)
+  (for [bi 0 (.len (.order f))]
+    (def path (new (Vec i64)))
+    (var x (at (.order f) bi))
+    (while (and (< (at g-end x) 0) (is-empty x) (not (has-i path x))) (.push path x) (set! x (.n (block-end (at (.blks f) x)))))
+    (when (>= (at g-end x) 0) (set! x (at g-end x)))
+    (set! (at g-end x) x)                                  ; also in a loop of empty blocks
+    (for [k 0 (.len path)] (set! (at g-end (at path k)) x))))
+
+(defn arm64-fn [f MFn]
+  (set! gf f)
+  (find-hints f)
+  (allocate f)
+  (plan-frame f)
+  (while (!= (% (.len ac) 4) 0) (a-brk))
+  (def start (.len ac))
+  (set! (at g-start (.sym f)) start)
+  (fill g-lab (.len (.blks f)) -1)
+  (.clear g-fix) (.clear g-fixb)
+  (enter)
+  (load-params f)
+  (find-ends f)
+  (def order (new (Vec i64)))                              ; rare blocks go to the end
+  (for [k 0 2]
+    (for [bi 0 (.len (.order f))]
+      (def b (at (.order f) bi))
+      (when (and (= (.cold (at (.blks f) b)) (= k 1)) (= (end-of b) b)) (.push order b))))
+  (def first (end-of (at (.order f) 0)))
+  (when (!= (at order 0) first) (to-block 0x14000000 first))
+  (for [bi 0 (.len order)]
+    (def b (at order bi))
+    (def next (if (< (+ bi 1) (.len order)) (at order (+ bi 1)) -1))
+    (set! (at g-lab b) (.len ac))
+    (def code (.code (at (.blks f) b)))
+    (def e (at code (- (.len code) 1)))
+    (cond ((= (.op e) M-JMP) (set! (.n e) (end-of (.n e))))
+          ((and (>= (.op e) M-BR) (<= (.op e) M-BRF))
+           (set! (.args e) (two (end-of (at (.args e) 0)) (end-of (at (.args e) 1)))))
+          (else (do)))
+    (for [k 0 (.len code)] (emit-ins (at code k) next)))
+  (when (> (- (.len ac) start) 260000) (eprintln "lunula: the function " (.name (at m-syms (.sym f))) " is too large") (sys/exit 1))
+  (for [k 0 (.len g-fix)]
+    (def at-word (at g-fix k))
+    (set! (at ac at-word) (a-near (at ac at-word) at-word (at g-lab (end-of (at g-fixb k))))))
+  (set! (at fc-i (.sym f)) (bit-or 1 (bit-and ra-used-i ra-call-i)))
+  (set! (at fc-f (.sym f)) (bit-or 1 (bit-and ra-used-f ra-call-f)))
+  (def pl (places (.params f) 1000))                       ; the caller fills these registers
+  (for [k 0 (.len pl)]
+    (def r (at pl k))
+    (cond ((>= r 32) (set! (at fc-f (.sym f)) (bit-or (at fc-f (.sym f)) (<< 1 (- r 32)))))
+          ((>= r 0) (set! (at fc-i (.sym f)) (bit-or (at fc-i (.sym f)) (<< 1 r))))
+          (else (do)))))
+
+(defn arm64-program [order (Vec i64)]                      ; the places of the functions in m-fns, called ones first
+  (regs-init)
+  (fill g-start (.len m-syms) -1)
+  (fill fc-i (.len m-syms) -1) (fill fc-f (.len m-syms) -1)
+  (for [i 0 (.len order)] (arm64-fn (at m-fns (at order i))))
+  (while (< (.len g-start) (.len m-syms)) (.push g-start -1)))

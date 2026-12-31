@@ -1,0 +1,3 @@
+;; The price of a call: 200M of them.
+(defn fib [n i64] -> i64 (if (< n 2) n (+ (fib (- n 1)) (fib (- n 2)))))
+(defn main [] (println (fib 40)))

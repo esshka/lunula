@@ -1,0 +1,392 @@
+;; regs.lun — which register or stack slot holds each value. Values that live at the same time are neighbors in a
+;; graph; neighbors get different registers. Copies disappear where both sides can share a register.
+;; A code generator describes its registers in the masks below. Bit r of a mask is register r of a file:
+;; integers and addresses are one file, floats and vectors the other.
+
+(var ra-all-i 0) (var ra-all-f 0)                          ; registers that values can use
+(var ra-call-i 0) (var ra-call-f 0)                        ; the ones that a call can change
+(var ra-first-i (new (Vec i64)))                           ; order of preference
+(var ra-first-f (new (Vec i64)))
+(var ra-half-f 0)                                          ; registers of which a call keeps only the low half
+
+(var ra-r (new (Vec i64)))                                 ; result: the register of a value, or -1; floats are 32 + number
+(var ra-s (new (Vec i64)))                                 ; result: its stack slot, or -1
+(var ra-c (new (Vec Ins)))                                 ; the instruction that makes it, for constants made again at each use
+(var ra-isc (new (Vec bool)))                              ; is it such a constant?
+(var ra-used-i 0) (var ra-used-f 0)                        ; registers that the function changes, its calls included
+(var ra-slots 0)
+(var ra-calls false)                                       ; does it make calls that return?
+(var ra-hint (new (Vec i64)))                              ; a register that would save a move, or -1
+
+(var fc-i (new (Vec i64))) (var fc-f (new (Vec i64)))      ; symbol of a function -> registers that a call of it changes, or -1
+
+(defn fill [v (Vec i64), n i64, x i64] (.clear v) (for [i 0 n] (.push v x)))
+
+(defn never-returns [b Blk, k i64] -> bool                 ; a call right before the end of the program
+  (def next (.op (at (.code b) (+ k 1))))
+  (or (= next M-DEAD) (= next M-TRAP)))
+(defn is-real-call [b Blk, k i64] -> bool (and (is-call (.op (at (.code b) k))) (not (never-returns b k))))
+
+(var ra-read (new (Vec i64)))                              ; the values an instruction reads
+(defn reads [i Ins]
+  (.clear ra-read)
+  (when (>= (.a i) 0) (.push ra-read (.a i)))
+  (when (>= (.b i) 0) (.push ra-read (.b i)))
+  (when (>= (.c i) 0) (.push ra-read (.c i)))
+  (def op (.op i))
+  (cond ((= op M-PHI) (for [k 0 (/ (.len (.args i)) 2)] (.push ra-read (at (.args i) (+ (* k 2) 1)))))
+        ((or (< op M-BR) (> op M-SEL)) (for [k 0 (.len (.args i))] (.push ra-read (at (.args i) k))))))
+
+;; --- small sets of numbers as bits -------------------------------------------------------------------
+
+(def BRUIJN 0x03F79D71B4CB0A89)
+(var bit-num (new (Vec i64)))
+(defn low-bit [x i64] -> i64 (at bit-num (bit-and (>> (* (bit-and x (- x)) BRUIJN) 58) 63))) ; number of the lowest 1 in x
+(defn bits-init [] (fill bit-num 64 0) (for [i 0 64] (set! (at bit-num (bit-and (>> (* (<< 1 i) BRUIJN) 58) 63)) i)))
+(defn count-bits [x0 i64] -> i64 (var x x0) (var n 0) (while (!= x 0) (set! x (bit-and x (- x 1))) (inc! n)) n)
+(defn bit-at [v (Vec i64), base i64, x i64] -> bool (!= (bit-and (at v (+ base (/ x 64))) (<< 1 (% x 64))) 0))
+(defn bit-on [v (Vec i64), base i64, x i64]
+  (def k (+ base (/ x 64)))
+  (set! (at v k) (bit-or (at v k) (<< 1 (% x 64)))))
+(defn bit-off [v (Vec i64), base i64, x i64]
+  (def k (+ base (/ x 64)))
+  (set! (at v k) (bit-and (at v k) (bit-not (<< 1 (% x 64))))))
+
+;; --- the graph -------------------------------------------------------------------------------------------
+
+(var rg-w 0)                                               ; words in a row of the graph
+(var rg-m (new (Vec i64)))                                 ; the rows: bit y of row x: x and y are neighbors
+(var rg-deg (new (Vec i64)))                               ; number of neighbors
+(var rg-to (new (Vec i64)))                                ; value -> the value that it shares a register with, or itself
+(var rg-bad (new (Vec i64)))                               ; registers it must not use
+(var rg-cost (new (Vec i64)))                              ; reads and writes, more in loops
+(var rg-remake (new (Vec bool)))                           ; a constant: cheaper to make again than to keep on the stack
+(var rg-in (new (Vec bool)))                               ; is it in the graph?
+(var rg-cls (new (Vec i64)))
+
+(defn same-file [a i64, b i64] -> bool (= (>= (at rg-cls a) T-F) (>= (at rg-cls b) T-F)))
+(defn leader [v i64] -> i64 (var x v) (while (!= (at rg-to x) x) (set! x (at rg-to x))) x)
+(defn linked [a i64, b i64] -> bool (bit-at rg-m (* a rg-w) b))
+(defn link [a i64, b i64]
+  (when (and (!= a b) (not (linked a b)))
+    (bit-on rg-m (* a rg-w) b) (bit-on rg-m (* b rg-w) a)
+    (set! (at rg-deg a) (+ (at rg-deg a) 1)) (set! (at rg-deg b) (+ (at rg-deg b) 1))))
+
+(defn weight-of [b Blk] -> i64
+  (var w 8)
+  (for [k 0 (omin (.depth b) 6)] (set! w (* w 10)))
+  (if (.cold b) 1 w))
+
+(defn find-constants [f MFn]
+  (def nv (.len (.cls f)))
+  (fill rg-cost nv 0)
+  (.clear ra-c) (.clear ra-isc) (.clear rg-remake)
+  (def sets (new (Vec i64))) (fill sets nv 0)
+  (def home (new (Vec i64))) (fill home nv 0)              ; weight of the block that sets it
+  (for [v 0 nv] (.push ra-c g-noins) (.push ra-isc false) (.push rg-remake false))
+  (for [k 0 (.len (.params f))] (set! (at sets (at (.params f) k)) 1))
+  (for [bi 0 (.len (.order f))]
+    (def b (bk f (at (.order f) bi)))
+    (def w (weight-of b))
+    (for [k 0 (.len (.code b))]
+      (def i (at (.code b) k))
+      (reads i)
+      (for [j 0 (.len ra-read)] (def v (at ra-read j)) (set! (at rg-cost v) (+ (at rg-cost v) w)))
+      (def d (.d i))
+      (when (>= d 0)
+        (set! (at sets d) (+ (at sets d) 1)) (set! (at ra-c d) i) (set! (at home d) w)
+        (when (> (.op i) M-ADR) (set! (at rg-cost d) (+ (at rg-cost d) w))))))
+  (for [v 0 nv]
+    (def i (at ra-c v))
+    (when (and (= (at sets v) 1) (>= (.op i) M-INT) (<= (.op i) M-ADR))
+      (def seldom (< (at rg-cost v) (* 6 (at home v))))
+      (set! (at ra-isc v) (or (and (= (.op i) M-INT) (or seldom (cheap-k (.n i)))) (and (= (.op i) M-ADR) seldom)))
+      (set! (at rg-remake v) (and (not (at ra-isc v)) (!= (.op i) M-FLT)))))) ; an f64 needs five instructions
+
+(defn call-changes [i Ins]                                 ; registers that the call i changes: the result is in cc-i and cc-f
+  (def op (.op i))
+  (def known (and (or (= op M-CALL) (= op M-TAIL)) (< (.n i) (.len fc-i)) (!= (at fc-i (.n i)) -1)))
+  (set! cc-i (if known (at fc-i (.n i)) ra-call-i))
+  (set! cc-f (if known (at fc-f (.n i)) ra-call-f))
+  (when (= op M-SWITCH) (set! cc-i ra-all-i) (set! cc-f ra-all-f)))
+(var cc-i 0) (var cc-f 0)
+
+(var lv-in (new (Vec i64))) (var lv-out (new (Vec i64)))   ; values that are alive at the start and at the end of a block
+(defn find-live [f MFn]
+  (def nb (.len (.order f)))
+  (def kill (new (Vec i64)))
+  (fill lv-in (* nb rg-w) 0) (fill lv-out (* nb rg-w) 0) (fill kill (* nb rg-w) 0)
+  (def where (new (Vec i64))) (fill where (.len (.blks f)) -1)
+  (for [bi 0 nb]
+    (def b (bk f (at (.order f) bi)))
+    (set! (at where (at (.order f) bi)) bi)
+    (def base (* bi rg-w))
+    (for [k 0 (.len (.code b))]
+      (def i (at (.code b) k))
+      (reads i)
+      (for [j 0 (.len ra-read)]
+        (def v (at ra-read j))
+        (unless (or (at ra-isc v) (bit-at kill base v)) (bit-on lv-in base v)))
+      (when (>= (.d i) 0) (bit-on kill base (.d i)))))
+  (def next (new (Vec i64)))
+  (var again true)
+  (while again
+    (set! again false)
+    (var bi (- nb 1))
+    (while (>= bi 0)
+      (next-blocks (block-end (bk f (at (.order f) bi))) next)
+      (def base (* bi rg-w))
+      (for [j 0 (.len next)]
+        (def t (* (at where (at next j)) rg-w))
+        (for [k 0 rg-w]
+          (def add (bit-and (at lv-in (+ t k)) (bit-not (at lv-out (+ base k)))))
+          (when (!= add 0)
+            (set! again true)
+            (set! (at lv-out (+ base k)) (bit-or (at lv-out (+ base k)) add))
+            (set! (at lv-in (+ base k)) (bit-or (at lv-in (+ base k)) (bit-and add (bit-not (at kill (+ base k)))))))))
+      (dec! bi))))
+
+(defn guard-short [f MFn]                                  ; a value that is read right after it is made gains nothing on the stack
+  (def nv (.len (.cls f)))
+  (def first (new (Vec i64))) (def last (new (Vec i64)))
+  (fill first nv OINF) (fill last nv -1)
+  (var pos 0)
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (inc! pos)
+      (reads i)
+      (for [j 0 (.len ra-read)] (def v (at ra-read j)) (set! (at first v) (omin (at first v) pos)) (set! (at last v) pos))
+      (when (>= (.d i) 0) (set! (at first (.d i)) (omin (at first (.d i)) pos)) (set! (at last (.d i)) (omax (at last (.d i)) pos))))
+    (+= pos 8))
+  (for [v 0 nv] (when (< (- (at last v) (at first v)) 8) (set! (at rg-cost v) (* (at rg-cost v) 100)))))
+
+;; Values can stay in registers that a rare call changes: the call saves them itself. So a path that almost never
+;; runs takes no registers from the others.
+(var rc-live (new (Vec (Vec i64))))                        ; rare call number k - 1 -> the values that are alive after it; k is its field k
+(defn note-rare [i Ins, live (Vec i64)]
+  (def vs (new (Vec i64)))
+  (for [q 0 rg-w]
+    (var m (at live q))
+    (while (!= m 0) (.push vs (+ (* q 64) (low-bit m))) (set! m (bit-and m (- m 1)))))
+  (.push rc-live vs)
+  (set! (.k i) (.len rc-live)))
+(var rc-slots 0)                                           ; the first of the slots for this
+(defn saved-by [i Ins, out (Vec i64)]                      ; the values that the rare call i must save
+  (.clear out)
+  (when (= (.k i) 0) (return))
+  (call-changes i)
+  (def vs (at rc-live (- (.k i) 1)))
+  (def rs (new (Vec i64)))
+  (for [j 0 (.len vs)]
+    (def v (at vs j))
+    (def r (at ra-r v))
+    (when (and (>= r 0) (not (has-reg rs r)))
+      (def mask (cond ((< r 32) cc-i) ((= (at rg-cls v) T-V) (bit-or cc-f ra-half-f)) (else cc-f)))
+      (when (!= (bit-and mask (<< 1 (bit-and r 31))) 0) (.push rs r) (.push out v)))))
+(defn has-reg [v (Vec i64), r i64] -> bool (for [i 0 (.len v)] (when (= (at v i) r) (return true))) false)
+
+(var mv-d (new (Vec i64))) (var mv-a (new (Vec i64))) (var mv-w (new (Vec i64))) ; copies
+
+(defn build-graph [f MFn]
+  (def nv (.len (.cls f)))
+  (set! rg-w (+ (/ nv 64) 1))
+  (find-live f)
+  (fill rg-m (* nv rg-w) 0) (fill rg-deg nv 0) (fill rg-to nv 0) (fill rg-bad nv 0)
+  (set! rg-in (falses nv))
+  (for [v 0 nv] (set! (at rg-to v) v))
+  (.clear mv-d) (.clear mv-a) (.clear mv-w)
+  (def live (new (Vec i64))) (fill live rg-w 0)
+  (for [bi 0 (.len (.order f))]
+    (def b (bk f (at (.order f) bi)))
+    (for [k 0 rg-w] (set! (at live k) (at lv-out (+ (* bi rg-w) k))))
+    (var k (- (.len (.code b)) 1))
+    (while (>= k 0)
+      (def i (at (.code b) k))
+      (def d (.d i))
+      (when (and (>= d 0) (not (at ra-isc d)))
+        (set! (at rg-in d) true)
+        (bit-off live 0 d)
+        (def from (if (= (.op i) M-MOV) (.a i) -1))
+        (when (and (>= from 0) (not (at ra-isc from))) (.push mv-d d) (.push mv-a from) (.push mv-w (weight-of b)))
+        (link-live d from live))
+      (when (is-real-call b k)
+        (set! ra-calls true)
+        (call-changes i)
+        (set! ra-used-i (bit-or ra-used-i cc-i)) (set! ra-used-f (bit-or ra-used-f cc-f))
+        (when (and (.cold b) (!= (.op i) M-SWITCH)) (note-rare i live))
+        (for [q 0 (if (and (.cold b) (!= (.op i) M-SWITCH)) 0 rg-w)]
+          (var m (at live q))
+          (while (!= m 0)
+            (def v (+ (* q 64) (low-bit m)))
+            (set! m (bit-and m (- m 1)))
+            (def c (at rg-cls v))
+            (set! (at rg-bad v) (bit-or (at rg-bad v) (cond ((< c T-F) cc-i) ((= c T-F) cc-f) (else (bit-or cc-f ra-half-f))))))))
+      (when (or (= (.op i) M-TAIL) (= (.op i) M-TAILI))    ; the function that runs next changes its own registers
+        (call-changes i)
+        (set! ra-used-i (bit-or ra-used-i cc-i)) (set! ra-used-f (bit-or ra-used-f cc-f)))
+      (reads i)
+      (for [j 0 (.len ra-read)] (def v (at ra-read j)) (unless (at ra-isc v) (set! (at rg-in v) true) (bit-on live 0 v)))
+      (dec! k))
+    (when (= bi 0)                                         ; the parameters are set at the same time
+      (for [k 0 (.len (.params f))]
+        (def v (at (.params f) k))
+        (set! (at rg-in v) true)
+        (bit-off live 0 v)
+        (link-live v -1 live)
+        (for [j 0 k] (def y (at (.params f) j)) (when (same-file v y) (link v y))))
+      (for [q 0 rg-w]
+        (when (!= (at live q) 0)
+          (eprintln "internal error: %" (+ (* q 64) (low-bit (at live q))) " of " (.name (at m-syms (.sym f))) " is read before it is set")
+          (sys/exit 1))))))
+(defn link-live [d i64, from i64, live (Vec i64)]
+  (for [q 0 rg-w]
+    (var m (at live q))
+    (while (!= m 0)
+      (def v (+ (* q 64) (low-bit m)))
+      (set! m (bit-and m (- m 1)))
+      (when (and (!= v from) (same-file v d)) (link d v)))))
+
+(defn room [v i64] -> i64                                  ; number of registers that v can use
+  (def all (if (>= (at rg-cls v) T-F) ra-all-f ra-all-i))
+  (count-bits (bit-and all (bit-not (at rg-bad v)))))
+
+(defn can-join [x i64, y i64] -> bool                      ; is a register for both as easy to find as before?
+  (def all (if (>= (at rg-cls x) T-F) ra-all-f ra-all-i))
+  (def n (count-bits (bit-and all (bit-not (bit-or (at rg-bad x) (at rg-bad y))))))
+  (var hard 0)
+  (for [q 0 rg-w]
+    (var m (bit-or (at rg-m (+ (* x rg-w) q)) (at rg-m (+ (* y rg-w) q))))
+    (while (!= m 0)
+      (def t (+ (* q 64) (low-bit m)))
+      (set! m (bit-and m (- m 1)))
+      (def both (and (linked x t) (linked y t)))
+      (when (>= (- (at rg-deg t) (if both 1 0)) (at rg-room t)) (inc! hard))))
+  (< hard n))
+(var rg-room (new (Vec i64)))
+
+(defn join [x i64, y i64]                                  ; y uses the register of x from now on
+  (for [q 0 rg-w]
+    (var m (at rg-m (+ (* y rg-w) q)))
+    (while (!= m 0)
+      (def t (+ (* q 64) (low-bit m)))
+      (set! m (bit-and m (- m 1)))
+      (bit-off rg-m (* t rg-w) y)
+      (set! (at rg-deg t) (- (at rg-deg t) 1))
+      (link x t))
+    (set! (at rg-m (+ (* y rg-w) q)) 0))
+  (set! (at rg-to y) x)
+  (set! (at rg-in y) false)
+  (set! (at rg-bad x) (bit-or (at rg-bad x) (at rg-bad y)))
+  (set! (at rg-room x) (room x))
+  (set! (at rg-cost x) (+ (at rg-cost x) (at rg-cost y)))
+  (set! (at rg-remake x) false)
+  (when (< (at ra-hint x) 0) (set! (at ra-hint x) (at ra-hint y))))
+
+(defn join-copies []
+  (var w 8000000)
+  (while (> w 0)                                           ; the copies in the innermost loops first
+    (for [k 0 (.len mv-d)]
+      (when (= (at mv-w k) w)
+        (def x (leader (at mv-d k))) (def y (leader (at mv-a k)))
+        (when (and (!= x y) (= (at rg-cls x) (at rg-cls y)) (not (linked x y)) (can-join x y)) (join x y))))
+    (set! w (if (= w 8) 1 (/ w 10)))))
+
+(var mt-head (new (Vec i64))) (var mt-to (new (Vec i64))) (var mt-next (new (Vec i64))) ; value -> values on the other side of copies
+(defn list-copies []                                       ; the copies that join-copies could not remove
+  (fill mt-head (.len rg-to) -1) (.clear mt-to) (.clear mt-next)
+  (for [k 0 (.len mv-d)]
+    (def x (leader (at mv-d k))) (def y (leader (at mv-a k)))
+    (when (!= x y)
+      (.push mt-to y) (.push mt-next (at mt-head x)) (set! (at mt-head x) (- (.len mt-to) 1))
+      (.push mt-to x) (.push mt-next (at mt-head y)) (set! (at mt-head y) (- (.len mt-to) 1)))))
+
+(defn take-out [v i64, low (Vec i64), gone (Vec bool)]     ; remove v from the graph; neighbors can become easy
+  (set! (at gone v) true)
+  (for [q 0 rg-w]
+    (var m (at rg-m (+ (* v rg-w) q)))
+    (while (!= m 0)
+      (def t (+ (* q 64) (low-bit m)))
+      (set! m (bit-and m (- m 1)))
+      (unless (at gone t)
+        (set! (at rg-deg t) (- (at rg-deg t) 1))
+        (when (= (at rg-deg t) (- (at rg-room t) 1)) (.push low t))))))
+
+(defn allocate [f MFn]                                     ; needs ra-hint
+  (def nv (.len (.cls f)))
+  (set! rg-cls (.cls f))
+  (set! ra-slots 0) (set! ra-calls false) (set! ra-used-i 0) (set! ra-used-f 0)
+  (fill ra-r nv -1) (fill ra-s nv -1)
+  (set! rc-live (new (Vec (Vec i64))))
+  (find-constants f)
+  (guard-short f)
+  (build-graph f)
+  (fill rg-room nv 0)
+  (for [v 0 nv] (when (at rg-in v) (set! (at rg-room v) (room v))))
+  (join-copies)
+  (list-copies)
+  (def low (new (Vec i64))) (def gone (falses nv)) (def stack (new (Vec i64)))
+  (def hard (new (Vec i64)))
+  (for [v 0 nv] (when (at rg-in v) (if (< (at rg-deg v) (at rg-room v)) (.push low v) (.push hard v))))
+  (var going true)
+  (while going
+    (if (> (.len low) 0)
+        (do (def v (.pop low))
+            (unless (at gone v) (.push stack v) (take-out v low gone)))
+        (do (var best -1) (var score 0) (var n 0)          ; the one that is cheap on the stack and frees much
+            (for [k 0 (.len hard)]
+              (def v (at hard k))
+              (unless (at gone v)
+                (set! (at hard n) v) (inc! n)
+                (def s (/ (* (if (at rg-remake v) (at rg-cost v) (* 2 (at rg-cost v))) 64) (+ (at rg-deg v) 1)))
+                (when (or (< best 0) (< s score)) (set! best v) (set! score s))))
+            (.truncate hard n)
+            (if (< best 0) (set! going false) (do (.push stack best) (take-out best low gone))))))
+  (while (> (.len stack) 0)
+    (def v (.pop stack))
+    (def fl (>= (at rg-cls v) T-F))
+    (var free (bit-and (if fl ra-all-f ra-all-i) (bit-not (at rg-bad v))))
+    (for [q 0 rg-w]
+      (var m (at rg-m (+ (* v rg-w) q)))
+      (while (!= m 0)
+        (def r (at ra-r (+ (* q 64) (low-bit m))))
+        (set! m (bit-and m (- m 1)))
+        (when (>= r 0) (set! free (bit-and free (bit-not (<< 1 (bit-and r 31))))))))
+    (if (= free 0)
+        (if (at rg-remake v)
+            (set! (at ra-isc v) true)
+            (do (def wide (= (at rg-cls v) T-V))           ; a vector starts at an even slot
+                (when (and wide (= (% ra-slots 2) 1)) (inc! ra-slots))
+                (set! (at ra-s v) ra-slots) (+= ra-slots (if wide 2 1))))
+        (do (def r (choose v free fl))
+            (if fl (set! ra-used-f (bit-or ra-used-f (<< 1 r))) (set! ra-used-i (bit-or ra-used-i (<< 1 r))))
+            (set! (at ra-r v) (if fl (+ r 32) r)))))
+  (for [v 0 nv]
+    (def x (leader v))
+    (when (!= x v) (set! (at ra-r v) (at ra-r x)) (set! (at ra-s v) (at ra-s x))))
+  (var most 0)                                             ; places for what the rare calls save
+  (def vs (new (Vec i64)))
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (when (is-call (.op (at code k))) (saved-by (at code k) vs) (set! most (omax most (.len vs))))))
+  (when (and (> most 0) (= (% ra-slots 2) 1)) (inc! ra-slots))
+  (set! rc-slots ra-slots)
+  (+= ra-slots (* 2 most)))
+
+(defn choose [v i64, free i64, fl bool] -> i64
+  (def h (at ra-hint v))
+  (when (and (>= h 0) (= (>= h 32) fl) (!= (bit-and free (<< 1 (bit-and h 31))) 0)) (return (bit-and h 31)))
+  (var e (at mt-head v))                                   ; the register of the other side of a copy
+  (while (>= e 0)
+    (def r (at ra-r (at mt-to e)))
+    (when (and (>= r 0) (!= (bit-and free (<< 1 (bit-and r 31))) 0)) (return (bit-and r 31)))
+    (set! e (at mt-next e)))
+  (def first (if fl ra-first-f ra-first-i))
+  (def used (if fl ra-used-f ra-used-i))
+  (def call (if fl ra-call-f ra-call-i))
+  (def best (bit-and free (bit-or call used)))             ; a register that is already saved, or needs no saving
+  (def from (if (= best 0) free best))
+  (for [k 0 (.len first)] (when (!= (bit-and from (<< 1 (at first k))) 0) (return (at first k))))
+  0)

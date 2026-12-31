@@ -1,0 +1,22 @@
+/* The colors and letters of the book "Between Orbits", for home.html and index.html. */
+@font-face { font-family: "Inter Tight"; font-weight: 300 600; src: url(home/inter-tight.woff2) format("woff2"); font-display: swap; }
+@font-face { font-family: Newsreader; src: url(home/newsreader.woff2) format("woff2"); font-display: swap; }
+:root {
+  --space: #09070c;
+  --ivory: #fbf5ec;
+  --text: #e5dfe1;
+  --dust: #b7b1c0;
+  --line: #514e58;
+  --signal: #ff5936;
+  --paper: #f8d8b3;
+  --umber: #281816;
+  --rust: #a3341e;
+  --title: "Helvetica Neue", "Inter Tight", Arial, sans-serif;
+  --body: "Iowan Old Style", Newsreader, Georgia, serif;
+  --label: "Avenir Next", "Inter Tight", sans-serif;
+  --code: Menlo, ui-monospace, "Cascadia Code", Consolas, "DejaVu Sans Mono", monospace;
+}
+/* the page heads of the book: number, rule, name */
+.folio { display: flex; align-items: center; gap: 18px; margin: 0 0 34px; color: var(--ivory); font: 600 13px/1 var(--label); letter-spacing: .16em; text-transform: uppercase; }
+.folio b { color: var(--signal); font: 400 15px/1 var(--code); letter-spacing: 0; }
+.folio b::after { content: ""; display: inline-block; width: 48px; height: 1px; margin-left: 18px; background: currentColor; vertical-align: .32em; }

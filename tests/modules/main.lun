@@ -1,0 +1,34 @@
+;; What a program can take from its other files: names, types, macros, functions as values.
+(use temps :as t)
+(use lists)
+(use lists [count-if chain])
+(use std/sort)
+(include "part/outer.lun")
+
+(defn even? [x i64] -> bool (= (% x 2) 0))
+(defn halve [x i64] -> i64 (/ x 2))
+
+(defn main []
+  (assert= (t/freezing) 32)
+  (assert= (lists/before-first) -1)
+  (assert= (t/fahrenheit 100.0) 212.0)
+  (def r (t/Reading -4.5))
+  (var warm 0)
+  (t/unless-cold r.celsius (inc! warm))
+  (t/unless-cold (.celsius (t/Reading 21.0)) (+= warm 10))
+  (assert= warm 10)
+
+  (def v [8 3 6 1 10 7])
+  (assert= (count-if v even?) 3)
+  (assert= (lists/count-if v (fn [x i64] -> bool (> x 6))) 3)
+  (def limit 5)
+  (def f (chain halve (fn [x i64] -> i64 (min x limit))))  ; a closure from here goes there and back
+  (assert= (f 8) 4)
+  (assert= (f 100) 5)
+
+  (sort/asc v)
+  (assert= (sort/binary-search v 7) 3)
+  (assert= (sort/binary-search v 4) -1)
+  (assert= (as i64 (math/sqrt 144.0)) 12)
+  (assert= (outer) 7)
+  (println "modules: all ok"))

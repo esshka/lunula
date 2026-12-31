@@ -1,0 +1,209 @@
+;; vector.lun — loops that do several trips at the same time, with 16 bytes in one register.
+;;
+;; The loop itself does not change. In front of it comes a fast loop that takes C trips at once while at least C are
+;; left, if a test shows that no index is out of bounds and that no two arrays overlap. The old loop does the rest.
+;; Integers can use narrow lanes: a sum of (i & 7) needs only 8 bits of i, so 16 trips fit in one register.
+
+(var vc-done (new (Vec i64)))                              ; first blocks of loops that need no second look
+(var vc-l -1) (var vc-w 0)                                 ; the loop, and the bytes of a lane
+(var vc-n 0)                                               ; registers for each value: the fast loop does vc-n * 16 / vc-w trips
+(var vc-ok true)
+(var vc-pre (new (Vec Ins))) (var vc-in (new (Vec Ins))) (var vc-post (new (Vec Ins))) ; code before, in and after the fast loop
+(var vc-to vc-pre)                                         ; the one that gets new code
+(var vm-v (new (Vec i64))) (var vm-u (new (Vec i64))) (var vm-r (new (Vec i64))) ; value, part -> vector register
+
+(defn vc-fail [] -> i64 (set! vc-ok false) 0)
+(defn vc-put [i Ins] -> i64 (.push vc-to i) (.d i))
+(defn vop [op i64, a i64, b i64, c i64, k i64] -> i64
+  (def i (new-ins M-V (vn-reg (cond ((or (= op V-SUM) (= op V-ANY) (= op V-LOW)) T-I) ((= op V-LANE) T-F) (else T-V))) a op))
+  (set! (.b i) b) (set! (.c i) c) (set! (.k i) k) (set! (.w i) (if (or (= op V-SUM) (= op V-ANY) (= op V-LOW) (= op V-LANE)) 8 vc-w))
+  (vc-put i))
+(defn vk [n i64] -> i64 (vc-put (new-ins M-INT (vn-reg T-I) -1 n)))
+(defn vbin [op i64, a i64, b i64] -> i64
+  (def i (new-ins M-BIN (vn-reg T-I) a op)) (set! (.b i) b) (vc-put i))
+(defn vplus [a i64, n i64] -> i64 (if (= n 0) a (vbin O-ADD a (vk n))))
+(defn vcmp [op i64, a i64, b i64] -> i64
+  (def i (new-ins M-CMP (vn-reg T-I) a op)) (set! (.b i) b) (vc-put i))
+(defn vaddr [base i64, x i64, w i64] -> i64                ; base + x * w
+  (def i (new-ins M-PADD (vn-reg T-P) base 0)) (set! (.b i) (if (= w 1) x (vbin O-SHL x (vk (power-of-2 w))))) (vc-put i))
+
+;; --- indexes: counter + register + number --------------------------------------------------------------------
+
+(var ct-reg (new (Vec i64))) (var ct-step (new (Vec i64))) (var ct-next (new (Vec i64))) ; all counters of the loop
+(var af-i 0) (var af-s -1) (var af-k 0)                    ; result: number of the counter, register or -1, number
+(defn affine [v i64] -> bool
+  (def i (at vn-def v))
+  (for [k 0 (.len ct-reg)]
+    (when (= (at ct-reg k) v) (set! af-i k) (set! af-s -1) (set! af-k 0) (return true))
+    (when (= (at ct-next k) v) (set! af-i k) (set! af-s -1) (set! af-k (at ct-step k)) (return true)))
+  (when (or (stays vc-l v) (!= (.op i) M-BIN) (!= (.n i) O-ADD) (!= (.k i) 0)) (return false))
+  (def a (.a i)) (def b (.b i))
+  (when (is-k b) (def ok (affine a)) (set! af-k (+ af-k (k-of b))) (return ok))
+  (def sa (stays vc-l a))
+  (when (= sa (stays vc-l b)) (return false))
+  (unless (affine (if sa b a)) (return false))
+  (when (>= af-s 0) (return false))
+  (set! af-s (if sa a b))
+  true)
+(defn index-now [i i64, s i64, k i64] -> i64               ; the index for the current value of the counter
+  (def x (at ct-reg i))
+  (vplus (if (>= s 0) (vbin O-ADD x s) x) k))
+
+;; --- memory ------------------------------------------------------------------------------------------------------
+
+(var ma-base (new (Vec i64))) (var ma-i (new (Vec i64))) (var ma-s (new (Vec i64))) (var ma-k (new (Vec i64))) ; accesses
+(var ma-ins (new (Vec Ins)))
+(defn note-access [i Ins] -> bool
+  (def x (if (= (.op i) M-LDX) (.b i) (if (= (.op i) M-STX) (.b i) -1)))
+  (when (or (< x 0) (not (stays vc-l (.a i))) (!= (.n i) (.w i)) (!= (.w i) vc-w) (not (affine x)) (!= (at ct-step af-i) 1)) (return false))
+  (.push ma-base (.a i)) (.push ma-i af-i) (.push ma-s af-s) (.push ma-k af-k) (.push ma-ins i)
+  true)
+(var pt-key (new (Vec i64))) (var pt-reg (new (Vec i64)))  ; addresses made in the fast loop
+(defn access-of [i Ins] -> i64 (for [k 0 (.len ma-ins)] (when (= (.d (at ma-ins k)) (.d i)) (return k))) -1)
+(defn pointer-for [m i64] -> i64
+  (def key (+ (* (at ma-base m) 1000003) (+ (* (+ (at ma-s m) 1) 64) (at ma-i m))))
+  (for [k 0 (.len pt-key)] (when (= (at pt-key k) key) (return (at pt-reg k))))
+  (def old vc-to)
+  (set! vc-to vc-in)
+  (def p (vaddr (at ma-base m) (index-now (at ma-i m) (at ma-s m) 0) vc-w))
+  (set! vc-to old)
+  (.push pt-key key) (.push pt-reg p)
+  p)
+
+;; --- values ----------------------------------------------------------------------------------------------------------
+
+(defn lane-mask [] -> i64 (if (= vc-w 8) -1 (- (<< 1 (* 8 vc-w)) 1)))
+(defn fits [v i64] -> bool (or (= vc-w 8) (= (bit-and (can-be v 4) (bit-not (lane-mask))) 0))) ; is v the same in one lane?
+
+(defn const-lanes [first i64, step i64] -> i64             ; first, first + step, ...
+  (def key (str "lanes " vc-w " " first " " step))
+  (var s (sym-find key))
+  (when (< s 0)
+    (set! s (sym-add key (str "lanes." (.len m-syms)) Y-RO))
+    (for [k 0 (/ 16 vc-w)] (put-n (.data (at m-syms s)) (+ first (* k step)) vc-w)))
+  (def i (new-ins M-VLD (vn-reg T-V) (vc-put (new-ins M-ADR (vn-reg T-P) -1 s)) 0))
+  (set! (.w i) 16) (set! (.k i) A-HDR)
+  (vc-put i))
+(defn vdup [v i64] -> i64                                  ; all lanes = v, made before the loop
+  (def old vc-to)
+  (set! vc-to vc-pre)
+  (def r (vop (if (= (at (.cls vn-f) v) T-F) V-DUPF V-DUP) v -1 -1 0))
+  (set! vc-to old)
+  r)
+
+(defn in-lanes [v i64, u i64] -> i64                       ; part u of the value v
+  (for [k 0 (.len vm-v)] (when (and (= (at vm-v k) v) (or (= (at vm-u k) u) (= (at vm-u k) -1))) (return (at vm-r k))))
+  (def same (stays vc-l v))
+  (def r (if same (vdup v) (make-lanes v u)))
+  (.push vm-v v) (.push vm-u (if same -1 u)) (.push vm-r r)
+  r)
+(defn both [op i64, i Ins, u i64] -> i64 (def a (in-lanes (.a i) u)) (def b (in-lanes (.b i) u)) (vop op a b -1 0))
+(defn lane-op [op i64] -> i64
+  (cond ((= op O-ADD) V-ADD) ((= op O-SUB) V-SUB) ((= op O-MUL) V-MUL) ((= op O-AND) V-AND) ((= op O-OR) V-OR) ((= op O-XOR) V-XOR) (else 0)))
+(defn make-lanes [v i64, u i64] -> i64
+  (def i (at vn-def v))
+  (def op (.op i))
+  (def wide (= vc-w 8))
+  (unless vc-ok (return 0))
+  (for [k 0 (.len ct-reg)]
+    (when (or (= (at ct-reg k) v) (= (at ct-next k) v))
+      (def s (at ct-step k))
+      (def old vc-to)
+      (set! vc-to vc-pre)
+      (def c (const-lanes (* s (+ (* u (/ 16 vc-w)) (if (= (at ct-next k) v) 1 0))) s))
+      (set! vc-to old)
+      (return (vop V-ADD (vop V-DUP (at ct-reg k) -1 -1 0) c -1 0))))
+  (cond
+    ((= op M-LDX)
+     (def m (access-of i))
+     (when (< m 0) (return (vc-fail)))
+     (def p (pointer-for m))
+     (def x (new-ins M-VLD (vn-reg T-V) p (+ (* (at ma-k m) vc-w) (* 16 u))))
+     (set! (.w x) 16) (set! (.k x) (.k i))
+     (vc-put x))
+    ((and (= op M-BIN) (= (.k i) 0))
+     (def o (lane-op (.n i)))
+     (cond ((and (!= o 0) (not (and wide (= o V-MUL)))) (both o i u))
+           ((and (is-k (.b i)) (>= (k-of (.b i)) 0) (< (k-of (.b i)) (* 8 vc-w)))
+            (def by (k-of (.b i)))
+            (cond ((= by 0) (in-lanes (.a i) u))
+                  ((= (.n i) O-SHL) (vop V-SHL (in-lanes (.a i) u) -1 -1 by))
+                  ((and (= (.n i) O-USHR) (fits (.a i))) (vop V-USHR (in-lanes (.a i) u) -1 -1 by))
+                  ((and (= (.n i) O-SHR) (or wide (fits (.a i)))) (vop (if wide V-SSHR V-USHR) (in-lanes (.a i) u) -1 -1 by))
+                  (else (vc-fail))))
+           (else (vc-fail))))
+    ((or (= op M-CMP) (= op M-FCMP)) (def m (in-mask (.n i) (.a i) (.b i) (= op M-FCMP) u)) (vop V-AND m (vdup (vk-pre 1)) -1 0))
+    ((= op M-PICK)
+     (def m (in-mask (.n i) (.a i) (.b i) (= (.w i) 1) u))
+     (def a (in-lanes (at (.args i) 0) u)) (def b (in-lanes (at (.args i) 1) u))
+     (vop V-SEL m a b 0))
+    ((and wide (= op M-FBIN))
+     (def n (.n i))
+     (both (cond ((= n O-ADD) V-FADD) ((= n O-SUB) V-FSUB) ((= n O-MUL) V-FMUL) (else V-FDIV)) i u))
+    ((and wide (= op M-UN))
+     (def n (.n i))
+     (def f (cond ((= n U-FNEG) V-FNEG) ((= n U-SQRT) V-FSQRT) ((= n U-FLOOR) V-FLOOR) ((= n U-CEIL) V-FCEIL) ((= n U-FABS) V-FABS)
+                  ((= n U-FTRUNC) V-FTRUNC) ((= n U-I2F) V-I2F) (else 0)))
+     (if (= f 0) (vc-fail) (vop f (in-lanes (.a i) u) -1 -1 0)))
+    (else (vc-fail))))
+(defn vk-pre [n i64] -> i64 (def old vc-to) (set! vc-to vc-pre) (def r (vk n)) (set! vc-to old) r)
+
+(defn in-mask [op i64, a i64, b i64, fl bool, u i64] -> i64 ; lanes of ones where a (op) b
+  (when (and fl (!= vc-w 8)) (return (vc-fail)))
+  (unless (or fl (and (fits a) (fits b))) (return (vc-fail)))
+  (def x (in-lanes a u)) (def y (in-lanes b u))
+  (when fl
+    (return (cond ((= op O-EQ) (vop V-FEQ x y -1 0)) ((= op O-NE) (vop V-NOT (vop V-FEQ x y -1 0) -1 -1 0))
+                  ((= op O-GT) (vop V-FGT x y -1 0)) ((= op O-GE) (vop V-FGE x y -1 0))
+                  ((= op O-LT) (vop V-FGT y x -1 0)) (else (vop V-FGE y x -1 0)))))
+  (def un (or (!= vc-w 8) (is-unsigned op)))               ; narrow lanes hold no negative numbers
+  (def gt (if un V-GTU V-GT)) (def ge (if un V-GEU V-GE))
+  (cond ((= op O-EQ) (vop V-EQ x y -1 0)) ((= op O-NE) (vop V-NOT (vop V-EQ x y -1 0) -1 -1 0))
+        ((= op O-GT) (vop gt x y -1 0)) ((or (= op O-GE) (= op O-UGE)) (vop ge x y -1 0))
+        ((or (= op O-LT) (= op O-ULT)) (vop gt y x -1 0)) (else (vop ge y x -1 0))))
+
+;; --- sums ----------------------------------------------------------------------------------------------------------------
+
+(var su-reg (new (Vec i64))) (var su-next (new (Vec i64))) ; registers with a sum, at the start and at the end of a trip
+(var su-op O-ADD)                                          ; the "sum" that add-parts and reaches look at: O-ADD, or a bit operation
+(defn sum-op [next i64] -> i64                             ; how a trip changes a sum
+  (def i (at vn-def next))
+  (if (and (= (.op i) M-BIN) (or (= (.n i) O-XOR) (= (.n i) O-AND) (= (.n i) O-OR))) (.n i) O-ADD))
+(var su-seen 0)                                            ; reads of the sum that belong to the sum
+(var lu-uses (new (Vec i64)))                              ; register -> number of reads in the loop
+(defn add-parts [v i64, r i64, u i64, acc i64] -> bool     ; v = r + parts: add the parts of the trips in part u to acc
+  (when (= v r) (inc! su-seen) (return true))
+  (def i (at vn-def v))
+  (when (or (stays vc-l v) (!= (at lu-uses v) 1)) (return false))
+  (when (and (= (.op i) M-BIN) (= (.n i) su-op) (= (.k i) 0))
+    (def left (reaches (.a i) r))
+    (unless (or left (reaches (.b i) r)) (return false))
+    (add-lanes (if left (.b i) (.a i)) -1 u acc)
+    (return (add-parts (if left (.a i) (.b i)) r u acc)))
+  (when (and (= (.op i) M-PICK) (= su-op O-ADD) (or (= (at (.args i) 0) r) (= (at (.args i) 1) r)))
+    (def way (if (= (at (.args i) 0) r) 1 0))              ; the value that is not r
+    (def y (at vn-def (at (.args i) way)))
+    (when (or (!= (.op y) M-BIN) (!= (.n y) O-ADD) (!= (.k y) 0) (not (or (= (.a y) r) (= (.b y) r)))) (return false))
+    (var m (in-mask (.n i) (.a i) (.b i) (= (.w i) 1) u))
+    (when (= way 1) (set! m (vop V-NOT m -1 -1 0)))
+    (add-lanes (if (= (.a y) r) (.b y) (.a y)) m u acc)
+    (+= su-seen 2)
+    (return true))
+  false)
+(defn reaches [v i64, r i64] -> bool                       ; is v = r, or r with something added?
+  (when (= v r) (return true))
+  (def i (at vn-def v))
+  (if (stays vc-l v) false
+      (cond ((and (= (.op i) M-BIN) (= (.n i) su-op)) (or (reaches (.a i) r) (reaches (.b i) r)))
+            ((= (.op i) M-PICK) (or (= (at (.args i) 0) r) (= (at (.args i) 1) r)))
+            (else false))))
+(defn add-lanes [x i64, mask i64, u i64, acc i64]
+  (when (or (not (fits x)) (and (!= su-op O-ADD) (!= vc-w 8))) (vc-fail) (return))
+  (var v (in-lanes x u))
+  (when (>= mask 0) (set! v (vop V-AND v mask -1 0)))
+  (def old vc-w)
+  (while (< vc-w 4) (set! v (vop V-WIDE v -1 -1 0)) (set! vc-w (* vc-w 2)))
+  (def i (new-ins M-V acc acc (if (= vc-w 8) (lane-op su-op) V-WADD)))
+  (set! (.b i) v) (set! (.w i) vc-w)
+  (.push vc-to i)
+  (set! vc-w old))

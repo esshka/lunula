@@ -1,0 +1,265 @@
+;; oct.lun — the integer octagon domain (Miné): states and constraints of
+;; the form ±x ±y <= c, and what is known about the value of an expression.
+;; Arithmetic is only treated as exact when it provably cannot wrap.
+;; verify.lun runs programs over this domain.
+
+(def OINF 100000000000000000)      ; "no bound"
+(def OMAX 1000000000000000)        ; larger constants are not represented
+(def OVARS 44)
+
+(var om (new (Vec i64)))           ; current state: D*D bounds, then 1 if unreachable
+(var od 0)                         ; D = 2 * variables
+(var opool (new (Vec (Vec i64))))
+(var ofn 0)
+(var oc-news (new (Vec i64)))
+(var orec false)                   ; record proofs and failures
+(var oc-first true)                ; the first run over this function: count its checks
+(var ob-brk (new (Vec (Vec i64))))
+(var ob-cont (new (Vec (Vec i64))))
+(var g-bounds-total 0) (var g-bounds-proved 0)
+(var g-div-total 0) (var g-div-proved 0) (var g-tail-calls 0)
+
+(defn oclamp [c i64] -> i64 (cond ((> c OMAX) OINF) ((< c (- OMAX)) (- OMAX)) (else c)))
+(defn omin [a i64, b i64] -> i64 (if (< a b) a b))
+(defn omax [a i64, b i64] -> i64 (if (> a b) a b))
+
+;; --- states --------------------------------------------------------------------
+
+(defn os-new [] -> (Vec i64)
+  (if (> (.len opool) 0) (.pop opool) (do (def v (new (Vec i64) 64)) v)))
+(defn os-free [s (Vec i64)] (.push opool s))
+(defn os-sized [n i64] -> (Vec i64)                        ; n numbers, not set yet: the loops that set them do many at a time
+  (def c (os-new))
+  (.truncate c n)
+  (while (< (.len c) n) (.push c 0))
+  c)
+(defn os-copy [s (Vec i64)] -> (Vec i64)
+  (def n (.len s))
+  (def c (os-sized n))
+  (for [i 0 n] (set! (at c i) (at s i)))
+  c)
+(defn os-top [] -> (Vec i64)
+  (def n (* od od))
+  (def c (os-sized (+ n 1)))
+  (for [i 0 n] (set! (at c i) OINF))
+  (for [i 0 od] (set! (at c (* i (+ od 1))) 0))
+  (set! (at c n) 0)
+  c)
+(defn os-bot [] -> (Vec i64) (def s (os-top)) (set! (at s (* od od)) 1) s)
+(defn is-bot [s (Vec i64)] -> bool (= (at s (* od od)) 1))
+(defn use-state [s (Vec i64)] (os-free om) (set! om s))
+(defn go-dead [] (set! (at om (* od od)) 1))
+
+(defn join-into [a (Vec i64), b (Vec i64)]
+  (when (is-bot b) (return))
+  (def n (* od od))
+  (if (is-bot a)
+      (for [i 0 n] (set! (at a i) (at b i)))
+      (for [i 0 n] (set! (at a i) (omax (at a i) (at b i)))))
+  (set! (at a (* od od)) 0))
+
+(defn covers [a (Vec i64), b (Vec i64)] -> bool             ; a includes every state of b
+  (when (is-bot b) (return true))
+  (when (is-bot a) (return false))
+  (for [i 0 (* od od)] (when (> (at b i) (at a i)) (return false)))
+  true)
+
+;; --- constraints: at m[i][j], V_j - V_i <= c, V_2k = x_k, V_2k+1 = -x_k -------------
+
+(defn oget [i i64, j i64] -> i64 (at om (+ (* i od) j)))
+(defn oset [i i64, j i64, c i64] (set! (at om (+ (* i od) j)) c))
+
+(defn odd-floor [c i64] -> i64 (if (< c OINF) (- c (bit-and c 1)) c))
+
+(defn oadd [i i64, j i64, c0 i64]
+  (when (is-bot om) (return))
+  (def c (if (= j (bit-xor i 1)) (odd-floor (oclamp c0)) (oclamp c0)))
+  (when (or (>= c OINF) (>= c (oget i j))) (return))
+  (when (< (+ c (oget j i)) 0) (go-dead) (return))
+  (def bi (bit-xor i 1)) (def bj (bit-xor j 1))
+  (def jbj (oget j bj)) (def bii (oget bi i))
+  (def was (new (Vec i64) od))                             ; the bounds of single variables, as they were
+  (for [p 0 od] (.push was (oget p (bit-xor p 1))))
+  (def ri (new (Vec i64) od)) (def rj (new (Vec i64) od))   ; rows j and i^1, as they were
+  (for [q 0 od] (.push ri (oget j q)) (.push rj (oget bi q)))
+  (for [p 0 od]
+    (def pi (oget p i)) (def pbj (oget p bj))
+    (when (or (< pi OINF) (< pbj OINF))
+      (def a (omin (+ pi c) (+ pbj c bii c)))              ; best p -> j
+      (def b (omin (+ pbj c) (+ pi c jbj c)))              ; best p -> i^1
+      (for [q 0 od]
+        (def v (oclamp (omin (+ a (at ri q)) (+ b (at rj q)))))
+        (when (< v (oget p q)) (oset p q v)))))
+  (.clear oc-news)
+  (for [p 0 od]
+    (def h (odd-floor (oget p (bit-xor p 1))))
+    (oset p (bit-xor p 1) h)
+    (when (< h (at was p)) (.push oc-news p)))
+  (for [k 0 (.len oc-news)]                                ; two bounds x <= a and y <= b give x + y <= a + b: only a new bound gives something new
+    (def p (at oc-news k))
+    (def h (>> (oget p (bit-xor p 1)) 1))
+    (for [q 0 od]
+      (def g (oget (bit-xor q 1) q))
+      (when (and (< g OINF) (< (+ h (>> g 1)) (oget p q)))
+        (oset p q (+ h (>> g 1)))
+        (oset (bit-xor q 1) (bit-xor p 1) (+ h (>> g 1))))))
+  (for [p 0 od] (when (< (oget p p) 0) (go-dead))))
+
+(defn oforget [x i64]
+  (def a (* x 2)) (def b (+ a 1))
+  (for [q 0 od]
+    (oset a q OINF) (oset b q OINF) (oset q a OINF) (oset q b OINF))
+  (oset a a 0) (oset b b 0))
+
+(defn oshift [x i64, c i64]                                ; x := x + c, known not to wrap
+  (def a (* x 2)) (def b (+ a 1))
+  (for [q 0 od]
+    (when (and (!= q a) (!= q b))
+      (oset a q (oshifted (oget a q) (- c))) (oset q a (oshifted (oget q a) c))
+      (oset b q (oshifted (oget b q) c)) (oset q b (oshifted (oget q b) (- c)))))
+  (oset b a (oshifted (oget b a) (* 2 c)))
+  (oset a b (oshifted (oget a b) (* -2 c))))
+(defn oloosen [x i64, c i64]                               ; x := x or x + c: the weaker of both facts
+  (def a (* x 2)) (def b (+ a 1))
+  (def d (if (< c 0) (- c) c))
+  (for [q 0 od]
+    (when (and (!= q a) (!= q b))
+      (if (> c 0)
+          (do (oset q a (oshifted (oget q a) d)) (oset b q (oshifted (oget b q) d)))
+          (do (oset a q (oshifted (oget a q) d)) (oset q b (oshifted (oget q b) d))))))
+  (if (> c 0) (oset b a (oshifted (oget b a) (* 2 d))) (oset a b (oshifted (oget a b) (* 2 d)))))
+(defn oshifted [v i64, c i64] -> i64 (if (>= v OINF) v (oclamp (+ v c))))
+
+;; --- forms: what an expression's value is known to be ----------------------------------
+;; v >= 0: exactly s*x_v + c. Otherwise only lo <= value <= hi.
+
+(defstruct Form [v i64, s i64, c i64, lo i64, hi i64])
+(defn f-range [lo i64, hi i64] -> Form (Form :v -1 :s 0 :c 0 :lo lo :hi hi))
+(defn f-top [] -> Form (f-range (- OINF) OINF))
+(defn f-const [c i64] -> Form
+  (cond ((> c OMAX) (f-range OMAX OINF)) ((< c (- OMAX)) (f-range (- OINF) (- OMAX))) (else (f-range c c))))
+(defn f-var [v i64] -> Form (Form :v v :s 1 :c 0 :lo 0 :hi 0))
+
+(defn var-hi [x i64] -> i64 (def h (oget (+ (* x 2) 1) (* x 2))) (if (>= h OINF) OINF (>> h 1)))
+(defn var-lo [x i64] -> i64 (def h (oget (* x 2) (+ (* x 2) 1))) (if (>= h OINF) (- OINF) (- (>> h 1))))
+(defn plus-inf [a i64, c i64] -> i64 (if (or (>= a OINF) (<= a (- OINF))) a (+ a c)))
+(defn f-lo [f Form] -> i64
+  (cond ((< (.v f) 0) (.lo f))
+        ((> (.s f) 0) (plus-inf (var-lo (.v f)) (.c f)))
+        (else (plus-inf (- (var-hi (.v f))) (.c f)))))
+(defn f-hi [f Form] -> i64
+  (cond ((< (.v f) 0) (.hi f))
+        ((> (.s f) 0) (plus-inf (var-hi (.v f)) (.c f)))
+        (else (plus-inf (- (var-lo (.v f))) (.c f)))))
+(defn f-weak [f Form] -> Form (f-range (f-lo f) (f-hi f)))
+(defn is-const [f Form] -> bool (and (< (.v f) 0) (= (.lo f) (.hi f))))
+(defn f-idx [f Form] -> i64 (+ (* 2 (.v f)) (if (< (.s f) 0) 1 0)))
+
+;; upper bound of a - b
+(defn diff-hi [a Form, b Form] -> i64
+  (def h (f-hi a)) (def l (f-lo b))
+  (var r (if (or (>= h OINF) (<= l (- OINF))) OINF (- h l)))
+  (when (and (>= (.v a) 0) (>= (.v b) 0))
+    (def j (f-idx a)) (def i (f-idx b))
+    (def m (if (= i j) 0 (oget i j)))
+    (when (< m OINF) (set! r (omin r (+ m (- (.c a) (.c b)))))))
+  r)
+
+(defn assume-le [a Form, b Form, k i64]                    ; a - b <= k
+  (cond
+    ((and (>= (.v a) 0) (>= (.v b) 0))
+     (def i (f-idx b)) (def j (f-idx a))
+     (def c (+ k (- (.c b) (.c a))))
+     (if (= i j) (when (< c 0) (go-dead)) (oadd i j c)))
+    ((>= (.v a) 0)
+     (when (< (f-hi b) OINF)
+       (def j (f-idx a))
+       (oadd (bit-xor j 1) j (* 2 (- (+ k (f-hi b)) (.c a))))))
+    ((>= (.v b) 0)
+     (when (> (f-lo a) (- OINF))
+       (def i (f-idx b))
+       (oadd i (bit-xor i 1) (* 2 (+ k (- (.c b) (f-lo a)))))))
+    (else (when (and (< (f-hi b) OINF) (> (f-lo a) (- OINF)) (> (- (f-lo a) (f-hi b)) k)) (go-dead)))))
+
+(defn assume-op [op i64, a Form, b Form]
+  (cond ((= op O-LT) (assume-le a b -1))
+        ((= op O-LE) (assume-le a b 0))
+        ((= op O-GT) (assume-le b a -1))
+        ((= op O-GE) (assume-le b a 0))
+        ((= op O-EQ) (assume-le a b 0) (assume-le b a 0))
+        ((= op O-NE)
+         (cond ((<= (diff-hi a b) 0) (assume-le a b -1))
+               ((<= (diff-hi b a) 0) (assume-le b a -1))))))
+
+(defn neg-op [op i64] -> i64
+  (cond ((= op O-LT) O-GE) ((= op O-LE) O-GT) ((= op O-GT) O-LE) ((= op O-GE) O-LT) ((= op O-EQ) O-NE) (else O-EQ)))
+
+(defn proves [op i64, a Form, b Form] -> bool
+  (cond ((is-bot om) true)
+        ((= op O-LT) (<= (diff-hi a b) -1))
+        ((= op O-LE) (<= (diff-hi a b) 0))
+        ((= op O-GT) (<= (diff-hi b a) -1))
+        ((= op O-GE) (<= (diff-hi b a) 0))
+        ((= op O-EQ) (and (<= (diff-hi a b) 0) (<= (diff-hi b a) 0)))
+        (else (or (<= (diff-hi a b) -1) (<= (diff-hi b a) -1)))))
+
+;; f + c, or its best approximation if that might wrap
+(defn f-add-const [f Form, c i64] -> Form
+  (cond
+    ((= c 0) (Form :v (.v f) :s (.s f) :c (.c f) :lo (.lo f) :hi (.hi f)))
+    ((or (> c OMAX) (< c (- OMAX))) (f-top))
+    ((< (.v f) 0) (range-add (.lo f) (.hi f) c c))
+    (else
+     (def t (+ (.c f) c))
+     (def j (f-idx f))
+     (def safe
+       (cond ((> c 0) (or (<= t 0) (< (f-hi f) OINF) (below-some j t)))
+             (else (or (>= t 0) (> (f-lo f) (- OINF)) (below-some (bit-xor j 1) (- t))))))
+     (if (and safe (< t OMAX) (> t (- OMAX)))
+         (Form :v (.v f) :s (.s f) :c t :lo 0 :hi 0)
+         (f-top)))))
+
+;; is V_j + t <= V_i for some i? Then V_j + t cannot exceed i64::MAX.
+(defn below-some [j i64, t i64] -> bool
+  (for [i 0 od]
+    (when (and (!= (>> i 1) (>> j 1)) (<= (oget i j) (- t))) (return true)))
+  false)
+
+(defn range-add [alo i64, ahi i64, blo i64, bhi i64] -> Form
+  (def up (or (and (< ahi OINF) (< bhi OINF)) (<= ahi 0) (<= bhi 0)))
+  (def dn (or (and (> alo (- OINF)) (> blo (- OINF))) (>= alo 0) (>= blo 0)))
+  (if (and up dn)
+      (f-range (if (or (<= alo (- OINF)) (<= blo (- OINF))) (- OINF) (+ alo blo))
+               (if (or (>= ahi OINF) (>= bhi OINF)) OINF (oclamp (+ ahi bhi))))
+      (f-top)))
+
+(defn finite [f Form] -> bool (and (> (f-lo f) (- OINF)) (< (f-hi f) OINF)))
+(defn oabs [x i64] -> i64 (if (< x 0) (- x) x))
+
+(defn f-mul [a Form, b Form] -> Form
+  (unless (and (finite a) (finite b)) (return (f-top)))
+  (def al (f-lo a)) (def ah (f-hi a)) (def bl (f-lo b)) (def bh (f-hi b))
+  (def am (omax (oabs al) (oabs ah))) (def bm (omax (oabs bl) (oabs bh)))
+  (when (and (> bm 0) (> am (/ OMAX bm))) (return (f-top)))
+  (def p (* al bl)) (def q (* al bh)) (def r (* ah bl)) (def s (* ah bh))
+  (f-range (omin (omin p q) (omin r s)) (omax (omax p q) (omax r s))))
+
+(defn f-sub [a Form, b Form] -> Form
+  (when (is-const b) (return (f-add-const a (- (.lo b)))))
+  (when (and (is-const a) (>= (.v b) 0) (finite b) (< (oabs (- (.lo a) (.c b))) OMAX))
+    (return (Form :v (.v b) :s (- (.s b)) :c (- (.lo a) (.c b)) :lo 0 :hi 0)))
+  (def nb (omin OINF (- (f-lo b))))
+  (def r (range-add (f-lo a) (f-hi a) (- (f-hi b)) nb))
+  (def h (diff-hi a b)) (def l (- (diff-hi b a)))
+  (def nonneg (and (>= (f-lo a) 0) (>= (f-lo b) 0)))
+  (if (or nonneg (and (< h OINF) (> l (- OINF))))
+      (f-range (omax l (.lo r)) (omin h (.hi r)))
+      r))
+
+(defn f-bits [a Form, b Form] -> Form                      ; or / xor of non-negative values
+  (def h (omax (f-hi a) (f-hi b)))
+  (if (and (>= (f-lo a) 0) (>= (f-lo b) 0))
+      (do (var m 1)
+          (while (<= m h) (set! m (* m 2)) (when (> m OMAX) (return (f-range 0 OINF))))
+          (f-range 0 (- m 1)))
+      (f-top)))

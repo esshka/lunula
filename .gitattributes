@@ -1,0 +1,2 @@
+# GitHub has no Lunula grammar; Clojure is the closest
+*.lun linguist-language=Clojure

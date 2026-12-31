@@ -1,0 +1,46 @@
+;; Prints the logo as SVG. web/home/logo.svg is its output:
+;;   bin/lunula run web/logo.lun > web/home/logo.svg
+;;   bin/lunula run web/logo.lun light          for a light background
+
+(defstruct Ink [body str, flare str])
+
+(defn path [d str, ink str, place str] (println "    <path fill='" ink "' " place "d='" d "'/>"))
+
+;; two crescents and the black sun between them
+(defn mark [ink Ink]
+  (def arc "M-36 -111 C-145 -77 -145 77 -36 111 C-116 57 -116 -57 -36 -111Z")
+  (def ring "M-56 -17 A59 59 0 0 1 56 -17 L41 -20 A46 46 0 0 0 -41 -20Z")
+  (def flare "M-88 0 C-52 -11 -8 -15 40 -10 C-11 -8 -12 10 -88 0Z M88 0 C52 11 8 15 -40 10 C11 8 12 -10 88 0Z")
+  (println "  <g transform='translate(96 96) scale(.7)'>")
+  (path arc ink.body "")
+  (path arc ink.body "transform='scale(-1 1)' ")
+  (println "    <g transform='rotate(-21)'>")
+  (path ring ink.body "")
+  (path ring ink.body "transform='rotate(180)' ")
+  (path flare ink.flare "")
+  (println "    </g>")
+  (println "  </g>"))
+
+(def L "M0 80H14V12H83L76 0H0Z")
+(def U "M0 80H14V34C14 18 21 11 37 11H58C74 11 81 18 81 34V80H95V33C95 10 82 -1 59 -1H36C13 -1 0 10 0 33Z")
+(def N "M0 0V80H17L79 20V80H93V0H76L14 60V0Z")
+(def A "M0 0L43 80H59L102 0H86L51 66 16 0Z")
+
+(defstruct Letter [shape str, step i64])                   ; step: from its left side to the next letter
+
+;; y goes up; the dot under the roof of the A takes the place of its bar
+(defn letters [ink Ink]
+  (println "  <g transform='translate(205 136) scale(1 -1)'>")
+  (var x 0)
+  (each [l [(Letter L 100) (Letter U 119) (Letter N 117) (Letter U 119) (Letter L 92) (Letter A 102)]]
+    (path l.shape ink.body (str "transform='translate(" x " 0)' "))
+    (+= x l.step))
+  (println "    <circle cx='" (- x 51) "' cy='17' r='8.8' fill='" ink.flare "'/>")
+  (println "  </g>"))
+
+(defn main []
+  (def ink (if (= (sys/arg 1) "light") (Ink "#100E1A" "#DE3419") (Ink "#FBF5EC" "#FF5936")))
+  (println "<svg xmlns='http://www.w3.org/2000/svg' width='866' height='192' viewBox='0 0 866 192' role='img' aria-label='Lunula'>")
+  (mark ink)
+  (letters ink)
+  (println "</svg>"))

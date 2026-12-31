@@ -1,0 +1,326 @@
+;; llvm.lun — MIR to LLVM IR text. One of the code generators: nothing else in the compiler knows LLVM.
+
+(var g-out (new StringBuilder))          ; finished module text
+(var g-decl (new StringBuilder))         ; constants, globals and metadata
+(var g-b (new StringBuilder))            ; current function body
+(var g-n 0)                              ; register counter
+(var g-done (new (Map str i64)))         ; declarations already written
+(var l-f mf)                             ; the function being written
+(var l-name (new (Vec str)))             ; register -> its LLVM operand, or "" if it lives in a stack slot
+
+(def META "\n!0 = !{!\"lunula\"}\n!1 = !{!\"header\", !0, i64 0}\n!2 = !{!\"element\", !0, i64 0}\n!3 = !{!1, !1, i64 0}\n!4 = !{!2, !2, i64 0}\n!5 = !{!\"branch_weights\", i32 1, i32 100000}\n")
+
+(defn o [s str] (.push g-b s))
+(defn op1 [rhs str] -> str                ; emit "reg = rhs"
+  (inc! g-n)
+  (def r (str "%t" g-n))
+  (.push g-b "  ") (.push g-b r) (.push g-b " = ") (.push g-b rhs) (.push g-b "\n")
+  r)
+(defn once [key str] -> bool
+  (if (.has g-done key) false (do (.put g-done key 1) true)))
+(defn need [name str, text str] (when (once name) (.push g-decl text) (.push g-decl "\n")))
+
+(defn lc [c i64] -> str (cond ((= c T-F) "double") ((= c T-P) "ptr") ((= c T-I) "i64") (else "void")))
+(defn ll [t i64] -> str (if (= t TY-I32) "i32" (lc (cls-of t))))
+
+(defn hex2 [c i64] -> str (str/slice (hex16 c) 14 16))
+(defn esc-byte [sb StringBuilder, c i64]
+  (if (or (< c 32) (> c 126) (= c 34) (= c 92)) (do (.push sb "\\") (.push sb (hex2 c))) (.push-byte sb c)))
+(defn lsym [s i64] -> str
+  (def n (.name (at m-syms s)))
+  (def sb (new StringBuilder))
+  (.push sb "@\"")
+  (for [i 0 (str/len n)] (esc-byte sb (str/byte-at n i)))
+  (.push sb "\"")
+  (.finish sb))
+
+;; Fields of different types or at different positions are never the same memory.
+;; Without this, LLVM reloads every field after each store to any field.
+(defn tbaa [k i64] -> str
+  (when (or (= k A-ANY) (= k A-CNT)) (return ""))
+  (when (or (= k A-HDR) (= k A-FIX)) (return ", !tbaa !3"))
+  (when (= k A-EL) (return ", !tbaa !4"))
+  (def i (- k A-FLD))
+  (def id (+ 6 (* i 2)))
+  (need (str "tb." i) (str "!" id " = !{!\"field " i "\", !1, i64 0}\n!" (+ id 1) " = !{!" id ", !" id ", i64 0}"))
+  (str ", !tbaa !" (+ id 1)))
+
+(defn ext-decl [xi i64]
+  (def x (at g-exts xi))
+  (when (once (str "ext." (.name x)))
+    (def sb (new StringBuilder))
+    (.push sb (str "declare " (if (= (.name x) "malloc") "noalias " "") (ll (.ret x)) " @" (.name x) "("))
+    (for [i 0 (.len (.args x))] (when (> i 0) (.push sb ", ")) (.push sb (ll (at (.args x) i))))
+    (when (.variadic x) (.push sb (if (> (.len (.args x)) 0) ", ..." "...")))
+    (.push sb ")\n")
+    (.push g-decl (.finish sb))))
+
+;; --- operands -----------------------------------------------------------------------------
+
+(defn lv [v i64] -> str                                    ; the value of a register
+  (if (> (str/len (at l-name v)) 0) (at l-name v) (op1 (str "load " (lc (at (.cls l-f) v)) ", ptr %m" v))))
+(defn lset [v i64, x str]
+  (if (= (at l-name v) "?")
+      (set! (at l-name v) x)
+      (o (str "  store " (lc (at (.cls l-f) v)) " " x ", ptr %m" v "\n"))))
+(defn lconst [v i64, n i64] -> str (if (= (at (.cls l-f) v) T-P) "null" (str n)))
+(defn ltyped [v i64] -> str (def x (lv v)) (str (lc (at (.cls l-f) v)) " " x))
+;; LLVM 21 breaks the stack at -O2 when a `tailcc` function has arguments in memory. So arguments
+;; that do not fit into registers wait in a buffer, and the called function reads them first.
+(var l-over 0)                                             ; the size of the buffer that the program needs
+(defn over-slots [vs (Vec i64)] -> (Vec i64)               ; the place of each value in the buffer, or -1
+  (def out (new (Vec i64)))
+  (var ints 0) (var floats 0) (var n 0)
+  (for [k 0 (.len vs)]
+    (def fl (= (at (.cls l-f) (at vs k)) T-F))
+    (if fl (inc! floats) (inc! ints))
+    (if (if fl (> floats 8) (> ints 6)) (do (.push out n) (inc! n)) (.push out -1)))
+  (set! l-over (omax l-over n))
+  out)
+(defn over-addr [n i64] -> str (str "ptr getelementptr (i64, ptr @lunula.args, i64 " n ")"))
+(defn largs [i Ins] -> str
+  (def vals (new (Vec str)))
+  (for [k 0 (.len (.args i))] (.push vals (ltyped (at (.args i) k))))
+  (def over (over-slots (.args i)))
+  (def sb (new StringBuilder))
+  (for [k 0 (.len vals)]
+    (if (>= (at over k) 0)
+        (o (str "  store " (at vals k) ", " (over-addr (at over k)) "\n"))
+        (do (when (> (.len sb) 0) (.push sb ", ")) (.push sb (at vals k)))))
+  (.finish sb))
+
+(defn int-op [op i64] -> str
+  (cond ((= op O-ADD) "add") ((= op O-SUB) "sub") ((= op O-MUL) "mul") ((= op O-AND) "and") ((= op O-OR) "or") ((= op O-XOR) "xor")
+        ((= op O-SHL) "shl") ((= op O-SHR) "ashr") ((= op O-USHR) "lshr") ((= op O-DIV) "sdiv") (else "srem")))
+(defn flt-op [op i64] -> str (cond ((= op O-ADD) "fadd") ((= op O-SUB) "fsub") ((= op O-MUL) "fmul") (else "fdiv")))
+(defn cmp-name [op i64] -> str
+  (cond ((= op O-EQ) "eq") ((= op O-NE) "ne") ((= op O-LT) "slt") ((= op O-LE) "sle") ((= op O-GT) "sgt") ((= op O-GE) "sge")
+        ((= op O-ULT) "ult") (else "uge")))
+(defn fcmp-name [op i64] -> str
+  (cond ((= op O-EQ) "oeq") ((= op O-NE) "une") ((= op O-LT) "olt") ((= op O-LE) "ole") ((= op O-GT) "ogt") (else "oge")))
+(defn lcmp [i Ins, flt bool] -> str
+  (def a (lv (.a i))) (def b (lv (.b i)))
+  (if flt
+      (op1 (str "fcmp " (fcmp-name (.n i)) " double " a ", " b))
+      (op1 (str "icmp " (cmp-name (.n i)) " " (lc (at (.cls l-f) (.a i))) " " a ", " b))))
+
+(defn lbin [i Ins] -> str
+  (def op (.n i))
+  (def a (lv (.a i))) (def b (lv (.b i)))
+  (def text (str (int-op op) " i64 " a ", "))
+  (cond
+    ((and (or (= op O-DIV) (= op O-REM)) (= (.w i) 0))
+     (def m (op1 (str "icmp eq i64 " b ", -1")))           ; i64::MIN / -1 wraps instead of trapping
+     (def d (op1 (str "select i1 " m ", i64 1, i64 " b)))
+     (def q (op1 (str text d)))
+     (def w (if (= op O-DIV) (op1 (str "sub i64 0, " a)) "0"))
+     (op1 (str "select i1 " m ", i64 " w ", i64 " q)))
+    ((and (>= op O-SHL) (<= op O-USHR)) (op1 (str text (op1 (str "and i64 " b ", 63")))))
+    (else (op1 (str text b)))))
+
+(defn lunary [i Ins] -> str
+  (def a (lv (.a i)))
+  (def u (.n i))
+  (cond
+    ((= u U-FNEG) (op1 (str "fneg double " a)))
+    ((<= u U-FTRUNC)
+     (def nm (cond ((= u U-SQRT) "sqrt") ((= u U-FLOOR) "floor") ((= u U-CEIL) "ceil") ((= u U-FABS) "fabs") (else "trunc")))
+     (need nm (str "declare double @llvm." nm ".f64(double)"))
+     (op1 (str "call double @llvm." nm ".f64(double " a ")")))
+    ((= u U-FBITS) (op1 (str "bitcast double " a " to i64")))
+    ((= u U-BITSF) (op1 (str "bitcast i64 " a " to double")))
+    ((= u U-I2F) (op1 (str "sitofp i64 " a " to double")))
+    ((= u U-F2I)
+     (need "fptosi" "declare i64 @llvm.fptosi.sat.i64.f64(double)")
+     (op1 (str "call i64 @llvm.fptosi.sat.i64.f64(double " a ")")))
+    ((= u U-SX32) (def c (op1 (str "trunc i64 " a " to i32"))) (op1 (str "sext i32 " c " to i64")))
+    ((= u U-CTZ)
+     (need "cttz" "declare i64 @llvm.cttz.i64(i64, i1)")
+     (op1 (str "call i64 @llvm.cttz.i64(i64 " a ", i1 false)")))
+    ((= u U-P2I) (op1 (str "ptrtoint ptr " a " to i64")))
+    ((= u U-I2P) (op1 (str "inttoptr i64 " a " to ptr")))
+    (else (op1 (str "call ptr asm sideeffect \"\", \"=r,0,~{memory}\"(ptr " a ")")))))
+
+;; --- memory ----------------------------------------------------------------------------------
+
+(defn mem-ty [w i64, v i64] -> str (cond ((= w 8) (lc (at (.cls l-f) v))) ((= w 4) "i32") (else "i8")))
+(defn laddr [i Ins] -> str
+  (def a (lv (.a i)))
+  (if (or (= (.op i) M-LD) (= (.op i) M-ST))
+      (if (= (.n i) 0) a (op1 (str "getelementptr inbounds i8, ptr " a ", i64 " (.n i))))
+      (do (def x (lv (.b i)))
+          (op1 (str "getelementptr " (if (= (.n i) 8) "inbounds i64" "i8") ", ptr " a ", i64 " x)))))
+(defn lload [i Ins] -> str
+  (def p (laddr i))
+  (def t (mem-ty (.w i) (.d i)))
+  (def v (op1 (str "load " t ", ptr " p (if (= (.w i) 8) "" ", align 1") (tbaa (.k i)))))
+  (if (= (.w i) 8) v (op1 (str "zext " t " " v " to i64"))))
+(defn lstore [i Ins, v i64]
+  (def x (lv v))
+  (def p (laddr i))
+  (def t (mem-ty (.w i) v))
+  (def y (if (= (.w i) 8) x (op1 (str "trunc i64 " x " to " t))))
+  (o (str "  store " t " " y ", ptr " p (if (= (.w i) 8) "" ", align 1") (tbaa (.k i)) "\n")))
+
+(defn lext [i Ins]
+  (def x (at g-exts (.n i)))
+  (ext-decl (.n i))
+  (def ab (new StringBuilder))
+  (for [k 0 (.len (.args i))]
+    (when (> k 0) (.push ab ", "))
+    (def v (at (.args i) k))
+    (if (and (< k (.len (.args x))) (= (at (.args x) k) TY-I32))
+        (do (def c (op1 (str "trunc i64 " (lv v) " to i32"))) (.push ab (str "i32 " c)))
+        (.push ab (ltyped v))))
+  (def sb (new StringBuilder))
+  (.push sb (str "call " (ll (.ret x)) " "))
+  (when (.variadic x)
+    (.push sb "(")
+    (for [k 0 (.len (.args x))] (.push sb (ll (at (.args x) k))) (.push sb ", "))
+    (.push sb "...) "))
+  (.push sb (str "@" (.name x) "(" (.finish ab) ")"))
+  (def text (.finish sb))
+  (cond ((< (.d i) 0) (o (str "  " text "\n")))
+        ((= (.ret x) TY-I32) (def r (op1 text)) (lset (.d i) (op1 (str "sext i32 " r " to i64"))))
+        (else (lset (.d i) (op1 text)))))
+
+;; Change the stack: push where to continue, save sp, load the other sp, go to what it holds.
+;; A stack that never ran holds a function there, and a 1 in the next word.
+(def SWITCH-ARM "adr x16, 1f\\0Astp x29, x19, [sp, #-16]!\\0Astp x16, xzr, [sp, #-16]!\\0Amov x17, sp\\0Astr x17, [x0]\\0Amov sp, x1\\0Aldp x16, x17, [sp], #16\\0Aldp x29, x19, [sp], #16\\0Abr x16\\0A1:")
+(def CLOBBER-ARM "~{x2},~{x3},~{x4},~{x5},~{x6},~{x7},~{x8},~{x9},~{x10},~{x11},~{x12},~{x13},~{x14},~{x15},~{x16},~{x17},~{x20},~{x21},~{x22},~{x23},~{x24},~{x25},~{x26},~{x27},~{x28},~{lr},~{q0},~{q1},~{q2},~{q3},~{q4},~{q5},~{q6},~{q7},~{q8},~{q9},~{q10},~{q11},~{q12},~{q13},~{q14},~{q15},~{q16},~{q17},~{q18},~{q19},~{q20},~{q21},~{q22},~{q23},~{q24},~{q25},~{q26},~{q27},~{q28},~{q29},~{q30},~{q31},~{cc},~{memory}")
+(def SWITCH-X64 "leaq -128(%rsp), %rsp\\0Aleaq 1f(%rip), %rax\\0Apushq %rbx\\0Apushq %rbp\\0Apushq $$0\\0Apushq %rax\\0Amovq %rsp, (%rdi)\\0Amovq %rsi, %rsp\\0Apopq %rax\\0Apopq %rcx\\0Apopq %rbp\\0Apopq %rbx\\0Atestq %rcx, %rcx\\0Ajz 2f\\0Acall *%rax\\0A2: jmp *%rax\\0A1: leaq 128(%rsp), %rsp")
+(def CLOBBER-X64 "~{rax},~{rcx},~{rdx},~{r8},~{r9},~{r10},~{r11},~{r12},~{r13},~{r14},~{r15},~{xmm0},~{xmm1},~{xmm2},~{xmm3},~{xmm4},~{xmm5},~{xmm6},~{xmm7},~{xmm8},~{xmm9},~{xmm10},~{xmm11},~{xmm12},~{xmm13},~{xmm14},~{xmm15},~{cc},~{memory},~{dirflag},~{fpsr},~{flags}")
+(defn lswitch [i Ins]
+  (def a (lv (.a i))) (def b (lv (.b i)))
+  (def x64 (str/contains (sys/host) "x86_64"))
+  (def mac (str/starts-with (sys/host) "darwin"))          ; there, x18 belongs to the system. On Linux, LLVM keeps values in it
+  (op1 (str "call { ptr, ptr } asm sideeffect \"" (if x64 SWITCH-X64 SWITCH-ARM) "\", \""
+            (if x64 (str "={rdi},={rsi},0,1," CLOBBER-X64) (str "={x0},={x1},0,1," (if mac "" "~{x18},") CLOBBER-ARM)) "\"(ptr " a ", ptr " b ")"))
+  (do))
+
+;; --- instructions -------------------------------------------------------------------------------
+
+(defn lbranch [i Ins, c str]
+  (o (str "  br i1 " c ", label %b" (at (.args i) 0) ", label %b" (at (.args i) 1) (if (= (.w i) 1) ", !prof !5\n" "\n"))))
+
+(defn lcall [i Ins]
+  (def op (.op i))
+  (def tail (or (= op M-TAIL) (= op M-TAILI)))
+  (def c (if tail (.ret l-f) (if (< (.d i) 0) -1 (at (.cls l-f) (.d i)))))
+  (def to (if (or (= op M-ICALL) (= op M-TAILI)) (lv (.a i)) (lsym (.n i))))
+  (def text (str (if tail "musttail " "") "call tailcc " (lc c) " " to "(" (largs i) ")"))
+  (cond ((and tail (< c 0)) (o (str "  " text "\n  ret void\n")))
+        (tail (def r (op1 text)) (o (str "  ret " (lc c) " " r "\n")))
+        ((< c 0) (o (str "  " text "\n")))
+        (else (lset (.d i) (op1 text)))))
+
+(defn lins [i Ins]
+  (def op (.op i))
+  (cond
+    ((= op M-INT) (lset (.d i) (lconst (.d i) (.n i))))
+    ((= op M-FLT) (lset (.d i) (str "0x" (hex16 (.n i)))))
+    ((= op M-ADR) (lset (.d i) (lsym (.n i))))
+    ((= op M-MOV) (lset (.d i) (lv (.a i))))
+    ((= op M-BIN) (lset (.d i) (lbin i)))
+    ((or (= op M-CMP) (= op M-FCMP)) (def c (lcmp i (= op M-FCMP))) (lset (.d i) (op1 (str "zext i1 " c " to i64"))))
+    ((= op M-FBIN) (def a (lv (.a i))) (def b (lv (.b i))) (lset (.d i) (op1 (str (flt-op (.n i)) " double " a ", " b))))
+    ((= op M-UN) (lset (.d i) (lunary i)))
+    ((= op M-PADD) (def a (lv (.a i))) (def b (lv (.b i))) (lset (.d i) (op1 (str "getelementptr i8, ptr " a ", i64 " b))))
+    ((or (= op M-LD) (= op M-LDX)) (lset (.d i) (lload i)))
+    ((= op M-ST) (lstore i (.b i)))
+    ((= op M-STX) (lstore i (.c i)))
+    ((= op M-EXT) (lext i))
+    ((= op M-COPY)
+     (need "memmove" "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)")
+     (def a (lv (.a i))) (def b (lv (.b i))) (def c (lv (.c i)))
+     (o (str "  call void @llvm.memmove.p0.p0.i64(ptr " a ", ptr " b ", i64 " c ", i1 false)\n")))
+    ((= op M-FILL)
+     (need "memset" "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)")
+     (def a (lv (.a i))) (def b (op1 (str "trunc i64 " (lv (.b i)) " to i8"))) (def c (lv (.c i)))
+     (o (str "  call void @llvm.memset.p0.i64(ptr " a ", i8 " b ", i64 " c ", i1 false)\n")))
+    ((= op M-SWITCH) (lswitch i))
+    ((= op M-TRAP) (need "trap" "declare void @llvm.trap() cold noreturn nounwind") (o "  call void @llvm.trap()\n"))
+    ((= op M-JMP) (o (str "  br label %b" (.n i) "\n")))
+    ((= op M-BR) (lbranch i (op1 (str "icmp ne i64 " (lv (.a i)) ", 0"))))
+    ((or (= op M-BRC) (= op M-BRF)) (lbranch i (lcmp i (= op M-BRF))))
+    ((= op M-SEL)
+     (def n (.len (.args i)))
+     (o (str "  switch i64 " (lv (.a i)) ", label %b" (at (.args i) (- n 1)) " ["))
+     (for [k 0 (/ n 2)] (o (str " i64 " (at (.args i) (* k 2)) ", label %b" (at (.args i) (+ (* k 2) 1)))))
+     (o " ]\n"))
+    ((= op M-RET)
+     (cond ((< (.a i) 0) (o "  ret void\n"))
+           ((= (.kind l-f) MK-MAIN) (def c (op1 (str "trunc i64 " (lv (.a i)) " to i32"))) (o (str "  ret i32 " c "\n")))
+           (else (o (str "  ret " (ltyped (.a i)) "\n")))))
+    ((= op M-DEAD) (o "  unreachable\n"))
+    (else (lcall i))))
+
+(defn llvm-fn [f MFn]
+  (set! l-f f)
+  (set! g-n 0)
+  (.clear g-b) (.clear l-name)
+  (def sets (new (Vec i64)))
+  (for [v 0 (.len (.cls f))] (.push sets 0) (.push l-name "?"))
+  (for [k 0 (.len (.params f))] (set! (at sets (at (.params f) k)) 1))
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (at (.blks f) (at (.order f) bi))))
+    (for [k 0 (.len code)] (def d (.d (at code k))) (when (>= d 0) (set! (at sets d) (+ (at sets d) 1)))))
+  (def main (= (.kind f) MK-MAIN))
+  (.push g-out (str "\ndefine " (if main "i32" (str "internal tailcc " (lc (.ret f)))) " " (lsym (.sym f)) "("))
+  (def over (over-slots (.params f)))
+  (var first true)
+  (for [k 0 (.len (.params f))]
+    (when (< (at over k) 0)
+      (.push g-out (str (if first "" ", ") (if (and main (= k 0)) "i32" (lc (at (.cls f) (at (.params f) k)))) " %p" k))
+      (set! first false)))
+  (.push g-out (str ") nounwind" (if (= (.kind f) MK-COLD) " cold noinline" "") " {\nentry:\n"))
+  (for [v 0 (.len sets)]                                   ; a register that is set in several places lives on the stack
+    (when (> (at sets v) 1)
+      (set! (at l-name v) "")
+      (.push g-out (str "  %m" v " = alloca " (lc (at (.cls f) v)) "\n"))))
+  (for [k 0 (.len (.params f))]
+    (def v (at (.params f) k))
+    (def p (cond ((>= (at over k) 0) (op1 (str "load " (lc (at (.cls f) v)) ", " (over-addr (at over k)))))
+                 ((and main (= k 0)) (op1 "zext i32 %p0 to i64"))
+                 (else (str "%p" k))))
+    (lset v p))
+  (o (str "  br label %b" (at (.order f) 0) "\n"))
+  (for [bi 0 (.len (.order f))]
+    (o (str "b" (at (.order f) bi) ":\n"))
+    (def code (.code (at (.blks f) (at (.order f) bi))))
+    (for [k 0 (.len code)] (lins (at code k))))
+  (.push g-out (.finish g-b))
+  (.push g-out "}\n"))
+
+(defn llvm-data [s i64]
+  (def y (at m-syms s))
+  (def d (.data y))
+  (def n (.len d))
+  (def sb g-decl)
+  (.push sb (str (lsym s) " = " (cond ((.pub y) "constant") ((= (.kind y) Y-RW) "internal global")
+                                      ((= (.kind y) Y-RO) "private unnamed_addr constant") (else "internal constant"))))
+  (if (and (= (.len (.roff y)) 0) (!= (.kind y) Y-RW))
+      (do (.push sb (str " [" n " x i8] c\""))
+          (for [i 0 n] (esc-byte sb (at d i)))
+          (.push sb "\", align 8\n"))
+      (do                                                  ; words, some of them addresses
+        (def ty (new StringBuilder)) (def vals (new StringBuilder))
+        (var r 0)
+        (for [w 0 (/ n 8)]
+          (when (> w 0) (.push ty ", ") (.push vals ", "))
+          (if (and (< r (.len (.roff y))) (= (at (.roff y) r) (* w 8)))
+              (do (.push ty "ptr") (.push vals (str "ptr " (lsym (at (.rsym y) r)))) (inc! r))
+              (do (var v 0)
+                  (for [k 0 8] (set! v (bit-or v (<< (at d (+ (* w 8) k)) (* k 8)))))
+                  (.push ty "i64") (.push vals (str "i64 " v)))))
+        (.push sb (str " { " (.finish ty) " } { " (.finish vals) " }, align 8\n")))))
+
+(defn emit-llvm [] -> str
+  (for [i 0 (.len m-fns)] (llvm-fn (at m-fns i)))
+  (for [s 0 (.len m-syms)] (when (and (!= (.kind (at m-syms s)) Y-FN) (!= (.kind (at m-syms s)) Y-IMP)) (llvm-data s)))
+  (def out (new StringBuilder))
+  (.push out (str "; generated by lunula\n@lunula.args = internal global [" (+ l-over 1) " x i64] zeroinitializer\n"))
+  (.push out (.finish g-decl))
+  (.push out (.finish g-out))
+  (.push out META)
+  (.finish out))

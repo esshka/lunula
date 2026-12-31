@@ -1,0 +1,522 @@
+;; lisp — a complete dynamic Lisp (Scheme dialect) to embed in a compiled program.
+;;
+;;   (def l (new lisp/Lisp))
+;;   (.bind l "now" (fn [l lisp/Lisp, args i64] -> i64 (.int l (time/now-ns))))
+;;   (match (.run l "(define (sq x) (* x x)) (sq 12)")
+;;     ((Ok v) (println (.show l v)))
+;;     ((Err e) (println "error: " e)))
+;;
+;; Values are i64 handles into the interpreter's own heap, which is garbage
+;; collected and released as a whole when the interpreter is dropped. Handles
+;; from .run/.eval/.call stay valid until the next one; use .keep to hold longer.
+;;
+;; The evaluator is an explicit-stack machine: deep recursion cannot overflow the
+;; native stack, tail calls are free, and call/cc is an ordinary pointer copy.
+;; Interpreted code can only touch the outside world through what you .bind,
+;; plus display/print.
+
+(deftype Value i64)
+
+;; cell: [tag a b c d]. A handle is odd for small integers, else 2 * offset; 0 is "none".
+(def T-NIL 1) (def T-BOOL 2) (def T-VOID 3) (def T-INT 4) (def T-FLT 5) (def T-STR 6) (def T-SYM 7) (def T-PAIR 8)
+(def T-CLOS 9) (def T-MACRO 10) (def T-PRIM 11) (def T-HOST 12) (def T-CONT 13) (def T-ENV 14) (def T-EXP 15)
+(def F-SEQ 20) (def F-IF 21) (def F-DEF 22) (def F-SET 23) (def F-ARG 24) (def F-MACRO 25) (def F-POPH 26) (def F-DMAC 27)
+(def NIL 10) (def TRUE 20) (def FALSE 30) (def VOID 40)
+
+(defstruct Lisp [cells (Vec i64), free i64, used i64, live i64, gc-at i64, stress bool, strs (Vec str), sfree (Vec i64),
+                 syms (Map str i64), amp i64, hosts (Vec (fn [Lisp i64] i64)), pname (Vec str), pmin (Vec i64), pmax (Vec i64),
+                 hs i64, failed bool, hard bool, errv i64, gens i64, steps i64, max-steps i64, max-cells i64,
+                 kept (Vec i64), outer (Vec i64), depth i64, marks (Vec i64),
+                 src str, pos i64, more bool])
+
+(defmacro fld [l v f] `(at (.cells ~l) (+ (>> ~v 1) ~f)))
+(defmacro car [l v] `(fld ~l ~v 1))
+(defmacro cdr [l v] `(fld ~l ~v 2))
+
+(defn- tag [l Lisp, v i64] -> i64 (if (= (bit-and v 1) 1) T-INT (at l.cells (>> v 1))))
+(defn- pair? [l Lisp, v i64] -> bool (= (tag l v) T-PAIR))
+
+(defn- cell [l Lisp, t i64, a i64, b i64, c i64, d i64] -> i64
+  (inc! l.used)
+  (def cs l.cells)
+  (if (!= l.free 0)
+      (do (def v l.free)
+          (def o (>> v 1))
+          (set! l.free (at cs (+ o 1)))
+          (set! (at cs o) t) (set! (at cs (+ o 1)) a) (set! (at cs (+ o 2)) b) (set! (at cs (+ o 3)) c) (set! (at cs (+ o 4)) d)
+          v)
+      (do (def v (* (.len cs) 2))
+          (.push cs t) (.push cs a) (.push cs b) (.push cs c) (.push cs d)
+          v)))
+(defn- cons [l Lisp, a i64, b i64] -> i64 (cell l T-PAIR a b 0 0))
+(defn- mk-int [l Lisp, n i64] -> i64
+  (def v (bit-or (<< n 1) 1))
+  (if (= (>> v 1) n) v (cell l T-INT n 0 0 0)))
+(defn- mk-flt [l Lisp, x f64] -> i64 (cell l T-FLT (raw/f64-bits x) 0 0 0))
+(defn- mk-bool [b bool] -> i64 (if b TRUE FALSE))
+(defn- hold-str [l Lisp, s str] -> i64                     ; returns the slot of s
+  (if (> (.len l.sfree) 0)
+      (do (def i (.pop l.sfree)) (set! (at l.strs i) s) i)
+      (do (.push l.strs s) (- (.len l.strs) 1))))
+(defn- mk-str [l Lisp, s str] -> i64 (cell l T-STR (hold-str l s) 0 0 0))
+(defn- text [l Lisp, v i64] -> str (at l.strs (fld l v 1)))
+(defn- intern [l Lisp, s str] -> i64
+  (def old (.get-or l.syms s 0))
+  (when (!= old 0) (return old))
+  (def slot (hold-str l s))
+  (def v (cell l T-SYM slot 0 0 0))
+  (.put l.syms (at l.strs slot) v)
+  v)
+(defn- gensym [l Lisp] -> i64
+  (inc! l.gens)
+  (cell l T-SYM (hold-str l (str "g" l.gens)) 0 0 0))
+(defn- int-val [l Lisp, v i64] -> i64 (if (= (bit-and v 1) 1) (>> v 1) (fld l v 1)))
+(defn- flt-val [l Lisp, v i64] -> f64
+  (if (= (tag l v) T-FLT) (raw/bits-f64 (fld l v 1)) (as f64 (int-val l v))))
+(defn- num? [l Lisp, v i64] -> bool (or (= (tag l v) T-INT) (= (tag l v) T-FLT)))
+
+(defn- fail [l Lisp, msg str] -> i64
+  (set! l.failed true)
+  (set! l.errv (mk-str l msg))
+  VOID)
+
+;; ============================================================================
+;; Garbage collection: mark and sweep, only between machine steps, when every
+;; live value is reachable from the registers.
+;; ============================================================================
+
+(defn- collect [l Lisp, r1 i64, r2 i64, r3 i64, r4 i64, r5 i64]
+  (def ms l.marks) (def cs l.cells)
+  (.clear ms)
+  (.push ms r1) (.push ms r2) (.push ms r3) (.push ms r4) (.push ms r5) (.push ms l.hs) (.push ms l.errv)
+  (.push ms NIL) (.push ms TRUE) (.push ms FALSE) (.push ms VOID)
+  (each [v l.kept] (.push ms v))
+  (each [v l.outer] (.push ms v))
+  (def sv (.vals l.syms))
+  (each [v sv] (.push ms v))
+  (while (> (.len ms) 0)
+    (def v (.pop ms))
+    (when (or (= v 0) (= (bit-and v 1) 1)) (continue))
+    (def o (>> v 1))
+    (def t (at cs o))
+    (when (< t 0) (continue))
+    (set! (at cs o) (- t))
+    (cond ((or (= t T-PAIR) (= t T-ENV)) (.push ms (at cs (+ o 1))) (.push ms (at cs (+ o 2))) (.push ms (at cs (+ o 3))))
+          ((or (= t T-CLOS) (= t T-CONT) (= t T-EXP) (= t T-MACRO)) (.push ms (at cs (+ o 1))) (.push ms (at cs (+ o 2))))
+          ((= t T-SYM) (.push ms (at cs (+ o 2))))
+          ((>= t F-SEQ) (for [i 1 5] (.push ms (at cs (+ o i)))))
+          (else (do))))
+  (var live 0) (var o 5)
+  (set! l.free 0)
+  (def n (.len cs))
+  (while (< o n)
+    (def t (at cs o))
+    (if (< t 0)
+        (do (set! (at cs o) (- t)) (inc! live))
+        (do
+          (when (or (= t T-STR) (= t T-SYM))
+            (def slot (at cs (+ o 1)))
+            (set! (at l.strs slot) "")
+            (.push l.sfree slot))
+          (set! (at cs o) 0)
+          (set! (at cs (+ o 1)) l.free)
+          (set! l.free (* o 2))))
+    (+= o 5))
+  (set! l.live live)
+  (set! l.used 0)
+  (set! l.gc-at (if l.stress 1 (max 200000 live))))
+
+;; ============================================================================
+;; Reader
+;; ============================================================================
+
+(defn- ch [l Lisp] -> i64 (str/byte-at l.src l.pos))
+(defn- delim? [c i64] -> bool (or (<= c 32) (= c \() (= c \)) (= c \[) (= c \]) (= c 34) (= c 59) (= c 39)))
+(defn- skip-ws [l Lisp]
+  (while (< l.pos (.len l.src))
+    (def c (ch l))
+    (cond ((<= c 32) (inc! l.pos))
+          ((= c 59) (while (and (< l.pos (.len l.src)) (!= (ch l) 10)) (inc! l.pos)))
+          (else (return)))))
+(defn- list2 [l Lisp, a i64, b i64] -> i64 (cons l a (cons l b NIL)))
+
+(defn- numeric? [s str] -> i64                             ; 0 no, 1 integer, 2 float
+  (var i 0) (var digits 0) (var kind 1)
+  (when (or (= (str/byte-at s 0) \-) (= (str/byte-at s 0) \+)) (inc! i))
+  (while (< i (.len s))
+    (def c (at s i))
+    (cond ((and (>= c \0) (<= c \9)) (inc! digits))
+          ((and (= c \.) (= kind 1)) (set! kind 2))
+          ((and (or (= c \e) (= c \E)) (> digits 0) (< (+ i 1) (.len s)))
+           (set! kind 2)
+           (when (or (= (at s (+ i 1)) \-) (= (at s (+ i 1)) \+)) (inc! i))
+           (inc! i)
+           (when (>= i (.len s)) (return 0))
+           (while (< i (.len s)) (when (or (< (at s i) \0) (> (at s i) \9)) (return 0)) (inc! i))
+           (return 2))
+          (else (return 0)))
+    (inc! i))
+  (if (= digits 0) 0 kind))
+
+(defn- read1 [l Lisp, depth i64] -> i64
+  (skip-ws l)
+  (when (> depth 2000) (return (fail l "read: nested too deeply")))
+  (when (>= l.pos (.len l.src)) (set! l.more true) (return (fail l "read: unexpected end of input")))
+  (def c (ch l))
+  (cond
+    ((or (= c \() (= c \[))
+     (def close (if (= c \() \) \]))
+     (inc! l.pos)
+     (var head NIL) (var last NIL)
+     (while true
+       (skip-ws l)
+       (when (>= l.pos (.len l.src)) (set! l.more true) (return (fail l "read: missing closing bracket")))
+       (def d (ch l))
+       (when (= d close) (inc! l.pos) (return head))
+       (when (or (= d \)) (= d \])) (return (fail l "read: mismatched bracket")))
+       (if (and (= d \.) (delim? (str/byte-at l.src (+ l.pos 1))) (!= last NIL))
+           (do (inc! l.pos)
+               (def v (read1 l (+ depth 1)))
+               (when l.failed (return VOID))
+               (set! (cdr l last) v)
+               (skip-ws l)
+               (when (!= (ch l) close) (return (fail l "read: expected one value after `.`")))
+               (inc! l.pos)
+               (return head))
+           (do (def v (read1 l (+ depth 1)))
+               (when l.failed (return VOID))
+               (def p (cons l v NIL))
+               (if (= last NIL) (set! head p) (set! (cdr l last) p))
+               (set! last p)))))
+    ((or (= c \)) (= c \])) (inc! l.pos) (fail l "read: unexpected closing bracket"))
+    ((or (= c 39) (= c 96) (= c 44))
+     (inc! l.pos)
+     (def splice (and (= c 44) (= (ch l) 64)))
+     (when splice (inc! l.pos))
+     (def v (read1 l (+ depth 1)))
+     (when l.failed (return VOID))
+     (list2 l (intern l (cond (splice "unquote-splicing") ((= c 39) "quote") ((= c 96) "quasiquote") (else "unquote"))) v))
+    ((= c 34)
+     (def sb (new StringBuilder))
+     (inc! l.pos)
+     (while true
+       (when (>= l.pos (.len l.src)) (set! l.more true) (return (fail l "read: unterminated string")))
+       (def d (ch l))
+       (inc! l.pos)
+       (when (= d 34) (break))
+       (if (= d 92)
+           (do (def e (ch l))
+               (inc! l.pos)
+               (.push-byte sb (cond ((= e \n) 10) ((= e \t) 9) ((= e \r) 13) (else e))))
+           (.push-byte sb d)))
+     (cell l T-STR (hold-str l (.finish sb)) 0 0 0))
+    (else
+     (def start l.pos)
+     (while (and (< l.pos (.len l.src)) (not (delim? (ch l)))) (inc! l.pos))
+     (def s (str/slice l.src start l.pos))
+     (def k (numeric? s))
+     (cond ((= k 1) (mk-int l (str/to-i64 s)))
+           ((= k 2) (mk-flt l (str/to-f64 s)))
+           ((= s "#t") TRUE) ((= s "#f") FALSE)
+           (else (intern l s))))))
+
+;; ============================================================================
+;; Printer
+;; ============================================================================
+
+(defn- show-into [l Lisp, sb StringBuilder, v i64, quoted bool, depth i64]
+  (def t (tag l v))
+  (cond
+    ((or (> depth 200) (> (.len sb) 1000000)) (.push sb "..."))
+    ((= t T-INT) (.push-i64 sb (int-val l v)))
+    ((= t T-FLT) (.push-f64 sb (flt-val l v)))
+    ((= t T-NIL) (.push sb "()"))
+    ((= t T-BOOL) (.push sb (if (= v TRUE) "#t" "#f")))
+    ((= t T-SYM) (.push sb (text l v)))
+    ((= t T-STR)
+     (if (not quoted) (.push sb (text l v))
+         (do (def s (text l v))
+             (.push-byte sb 34)
+             (for [i 0 (.len s)]
+               (def c (at s i))
+               (cond ((= c 10) (.push sb "\\n"))
+                     ((or (= c 34) (= c 92)) (.push-byte sb 92) (.push-byte sb c))
+                     (else (.push-byte sb c))))
+             (.push-byte sb 34))))
+    ((= t T-PAIR)
+     (.push-byte sb \()
+     (var p v)
+     (while (pair? l p)
+       (when (!= p v) (.push-byte sb 32))
+       (show-into l sb (car l p) quoted (+ depth 1))
+       (set! p (cdr l p))
+       (when (> (.len sb) 1000000) (.push sb " ...") (set! p NIL)))
+     (when (!= p NIL) (.push sb " . ") (show-into l sb p quoted (+ depth 1)))
+     (.push-byte sb \)))
+    ((= t T-VOID) (.push sb "#<void>"))
+    ((= t T-MACRO) (.push sb "#<macro>"))
+    ((= t T-CONT) (.push sb "#<continuation>"))
+    ((= t T-PRIM) (.push sb "#<procedure ") (.push sb (at l.pname (fld l v 1))) (.push sb ">"))
+    (else (.push sb "#<procedure>"))))
+(defn- show-as [l Lisp, v i64, quoted bool] -> str
+  (def sb (new StringBuilder))
+  (show-into l sb v quoted 0)
+  (.finish sb))
+
+;; ============================================================================
+;; Syntax: core forms are run by the machine; the rest are rewritten into them.
+;; ============================================================================
+
+(def S-QUOTE 1) (def S-IF 2) (def S-DEFINE 3) (def S-SET 4) (def S-LAMBDA 5) (def S-BEGIN 6) (def S-DEFMACRO 7)
+(def S-LET 8) (def S-LETSTAR 9) (def S-LETREC 10) (def S-COND 11) (def S-AND 12) (def S-OR 13) (def S-WHEN 14)
+(def S-UNLESS 15) (def S-QQ 16) (def S-CASE 17)
+
+(defn- setup-syntax [l Lisp]
+  (def names ["quote" "if" "define" "set!" "lambda" "begin" "defmacro" "let" "let*" "letrec" "cond" "and" "or" "when" "unless" "quasiquote" "case"])
+  (each [i n names] (set! (fld l (intern l n) 3) (+ i 1))))
+
+(defn- len-of [l Lisp, v i64] -> i64                       ; -1 if not a proper list
+  (var n 0) (var p v)
+  (while (pair? l p) (inc! n) (set! p (cdr l p)) (when (> n 100000000) (return -1)))
+  (if (= p NIL) n -1))
+(defn- sy [l Lisp, s str] -> i64 (intern l s))
+(defn- head-is [l Lisp, v i64, s str] -> bool (and (pair? l v) (= (car l v) (sy l s))))
+(defn- lam [l Lisp, ps i64, body i64] -> i64 (cons l (sy l "lambda") (cons l ps body)))
+(defn- begin [l Lisp, body i64] -> i64 (cons l (sy l "begin") body))
+(defn- iff [l Lisp, c i64, a i64, b i64] -> i64 (cons l (sy l "if") (cons l c (list2 l a b))))
+(defn- prim [l Lisp, s str] -> i64                         ; the primitive itself, immune to rebinding
+  (for [i 0 (.len l.pname)] (when (= (at l.pname i) s) (return (cell l T-PRIM i 0 0 0))))
+  VOID)
+
+(defn- qq [l Lisp, x i64, d i64] -> i64
+  (unless (pair? l x) (return (list2 l (sy l "quote") x)))
+  (when (= (len-of l x) 2)
+    (when (head-is l x "unquote")
+      (when (= d 1) (return (car l (cdr l x))))
+      (return (qq-cons l (sy l "unquote") (cdr l x) (- d 1))))
+    (when (head-is l x "quasiquote") (return (qq-cons l (sy l "quasiquote") (cdr l x) (+ d 1))))
+    (when (and (head-is l x "unquote-splicing") (> d 1))
+      (return (qq-cons l (sy l "unquote-splicing") (cdr l x) (- d 1)))))
+  (def a (car l x))
+  (if (and (= d 1) (head-is l a "unquote-splicing") (= (len-of l a) 2))
+      (cons l (prim l "append") (list2 l (car l (cdr l a)) (qq l (cdr l x) d)))
+      (cons l (prim l "cons") (list2 l (qq l a d) (qq l (cdr l x) d)))))
+(defn- qq-cons [l Lisp, s i64, rest i64, d i64] -> i64
+  (cons l (prim l "cons") (list2 l (list2 l (sy l "quote") s) (qq l rest d))))
+
+(defn- bad [l Lisp, x i64] -> i64 (fail l (str "bad syntax: " (show-as l x true))))
+
+(defn- binds? [l Lisp, bs i64] -> bool                     ; ((name expr) ...)
+  (var p bs)
+  (while (pair? l p)
+    (def b (car l p))
+    (when (or (!= (len-of l b) 2) (!= (tag l (car l b)) T-SYM)) (return false))
+    (set! p (cdr l p)))
+  (= p NIL))
+(defn- column [l Lisp, bs i64, second bool] -> i64         ; names or expressions of a binding list
+  (if (= bs NIL) NIL
+      (do (def b (car l bs))
+          (def rest (column l (cdr l bs) second))
+          (cons l (car l (if second (cdr l b) b)) rest))))
+
+(defn- rewrite [l Lisp, id i64, x i64] -> i64
+  (def n (len-of l x))
+  (def r (if (> n 1) (cdr l x) NIL))
+  (cond
+    ((< n 0) (bad l x))
+    ((= id S-LET)
+     (cond
+       ((and (>= n 4) (= (tag l (car l r)) T-SYM) (binds? l (car l (cdr l r))))
+        (def bs (car l (cdr l r)))                         ; named let
+        (def f (lam l (column l bs false) (cdr l (cdr l r))))
+        (def rec (cons l (sy l "letrec") (list2 l (cons l (list2 l (car l r) f) NIL) (car l r))))
+        (cons l rec (column l bs true)))
+       ((and (>= n 3) (binds? l (car l r)))
+        (cons l (lam l (column l (car l r) false) (cdr l r)) (column l (car l r) true)))
+       (else (bad l x))))
+    ((= id S-LETSTAR)
+     (cond ((or (< n 3) (not (binds? l (car l r)))) (bad l x))
+           ((<= (len-of l (car l r)) 1) (cons l (sy l "let") r))
+           (else
+            (def bs (car l r))
+            (def inner (cons l (sy l "let*") (cons l (cdr l bs) (cdr l r))))
+            (cons l (sy l "let") (list2 l (cons l (car l bs) NIL) inner)))))
+    ((= id S-LETREC)
+     (when (or (< n 3) (not (binds? l (car l r)))) (return (bad l x)))
+     (def body (cons l (cons l (lam l NIL (cdr l r)) NIL) NIL))
+     (var p (car l r)) (var defs NIL)
+     (while (!= p NIL) (set! defs (cons l (cons l (sy l "define") (car l p)) defs)) (set! p (cdr l p)))
+     (var out body)
+     (while (!= defs NIL) (set! out (cons l (car l defs) out)) (set! defs (cdr l defs)))
+     (cons l (lam l NIL out) NIL))
+    ((= id S-COND)
+     (when (= r NIL) (return VOID))
+     (def c (car l r))
+     (when (< (len-of l c) 1) (return (bad l x)))
+     (def more (if (= (cdr l r) NIL) VOID (cons l (sy l "cond") (cdr l r))))
+     (cond ((= (car l c) (sy l "else")) (begin l (cdr l c)))
+           ((= (cdr l c) NIL) (cons l (sy l "or") (list2 l (car l c) more)))
+           ((= (car l (cdr l c)) (sy l "=>"))
+            (when (!= (len-of l c) 3) (return (bad l x)))
+            (def t (gensym l))
+            (cons l (lam l (cons l t NIL) (cons l (iff l t (list2 l (car l (cdr l (cdr l c))) t) more) NIL)) (cons l (car l c) NIL)))
+           (else (iff l (car l c) (begin l (cdr l c)) more))))
+    ((= id S-CASE)
+     (when (< n 2) (return (bad l x)))
+     (def t (gensym l))
+     (var p (cdr l r)) (var cs NIL)
+     (while (pair? l p)
+       (def c (car l p))
+       (when (< (len-of l c) 2) (return (bad l x)))
+       (def test (if (= (car l c) (sy l "else")) (car l c)
+                     (cons l (prim l "member") (list2 l t (list2 l (sy l "quote") (car l c))))))
+       (set! cs (cons l (cons l test (cdr l c)) cs))
+       (set! p (cdr l p)))
+     (var out NIL)
+     (while (!= cs NIL) (set! out (cons l (car l cs) out)) (set! cs (cdr l cs)))
+     (cons l (lam l (cons l t NIL) (cons l (cons l (sy l "cond") out) NIL)) (cons l (car l r) NIL)))
+    ((= id S-AND)
+     (cond ((= r NIL) TRUE) ((= (cdr l r) NIL) (car l r))
+           (else (iff l (car l r) (cons l (sy l "and") (cdr l r)) FALSE))))
+    ((= id S-OR)
+     (cond ((= r NIL) FALSE) ((= (cdr l r) NIL) (car l r))
+           (else (def t (gensym l))
+                 (cons l (lam l (cons l t NIL) (cons l (iff l t t (cons l (sy l "or") (cdr l r))) NIL)) (cons l (car l r) NIL)))))
+    ((or (= id S-WHEN) (= id S-UNLESS))
+     (when (< n 2) (return (bad l x)))
+     (if (= id S-WHEN) (iff l (car l r) (begin l (cdr l r)) VOID) (iff l (car l r) VOID (begin l (cdr l r)))))
+    (else (if (= n 2) (qq l (car l r) 1) (bad l x)))))
+
+(include "lisp/machine.lun")
+(include "lisp/prims.lun")
+
+(def PRELUDE "
+(define nil '()) (define true #t) (define false #f)
+(define call-with-current-continuation call/cc)
+(define first car) (define rest cdr) (define eq eq?) (define atom? (lambda (x) (not (pair? x)))) (define assq assoc) (define memq member)
+(define (cadr x) (car (cdr x))) (define (cddr x) (cdr (cdr x))) (define (caar x) (car (car x))) (define (caddr x) (car (cddr x)))
+(define second cadr) (define third caddr)
+(define (zero? n) (= n 0)) (define (positive? n) (> n 0)) (define (negative? n) (< n 0))
+(define (even? n) (= (modulo n 2) 0)) (define (odd? n) (not (even? n)))
+(define (abs n) (if (< n 0) (- n) n))
+(define (min a . r) (fold-left (lambda (x y) (if (< y x) y x)) a r))
+(define (max a . r) (fold-left (lambda (x y) (if (> y x) y x)) a r))
+(define (fold-left f a xs) (if (null? xs) a (fold-left f (f a (car xs)) (cdr xs))))
+(define fold fold-left)
+(define (fold-right f a xs) (fold-left (lambda (acc x) (f x acc)) a (reverse xs)))
+(define (map1 f xs acc) (if (null? xs) (reverse acc) (map1 f (cdr xs) (cons (f (car xs)) acc))))
+(define (any-null? xs) (and (pair? xs) (or (null? (car xs)) (any-null? (cdr xs)))))
+(define (mapn f ls acc) (if (any-null? ls) (reverse acc) (mapn f (map1 cdr ls '()) (cons (apply f (map1 car ls '())) acc))))
+(define (map f xs . more) (if (null? more) (map1 f xs '()) (mapn f (cons xs more) '())))
+(define (for-each f xs) (when (pair? xs) (f (car xs)) (for-each f (cdr xs))))
+(define (filter p xs) (reverse (fold-left (lambda (a x) (if (p x) (cons x a) a)) '() xs)))
+(define (iota n) (let loop ((i (- n 1)) (acc '())) (if (< i 0) acc (loop (- i 1) (cons i acc)))))
+(define (list-tail xs n) (if (= n 0) xs (list-tail (cdr xs) (- n 1))))
+(define (compose f g) (lambda (x) (f (g x))))
+(define (sort xs less?)
+  (define (merge a b acc)
+    (cond ((null? a) (append (reverse acc) b)) ((null? b) (append (reverse acc) a))
+          ((less? (car b) (car a)) (merge a (cdr b) (cons (car b) acc)))
+          (else (merge (cdr a) b (cons (car a) acc)))))
+  (define (split xs a b) (if (null? xs) (list a b) (split (cdr xs) (cons (car xs) b) a)))
+  (if (or (null? xs) (null? (cdr xs))) xs
+      (let ((h (split (reverse xs) '() '()))) (merge (sort (car h) less?) (sort (cadr h) less?) '()))))
+;; keeps its first value when a file is reloaded
+(defmacro defonce (n e) `(if (bound? ',n) ',n (define ,n ,e)))
+(defmacro while (c . body) (let ((lp (gensym))) `(let ,lp () (when ,c ,@body (,lp)))))
+")
+
+(impl Lisp
+  (defn new [cells i64] -> Lisp
+    (def l (Lisp :cells (new (Vec i64) (* (if (< cells 1024) 1024 cells) 5)) :free 0 :used 0 :live 0 :gc-at 200000 :stress false
+                 :strs (new (Vec str)) :sfree (new (Vec i64)) :syms (new (Map str i64) 256) :amp 0
+                 :hosts (new (Vec (fn [Lisp i64] i64))) :pname (new (Vec str)) :pmin (new (Vec i64)) :pmax (new (Vec i64))
+                 :hs NIL :failed false :hard false :errv VOID :gens 0 :steps 0 :max-steps 0 :max-cells 0
+                 :kept (new (Vec i64)) :outer (new (Vec i64)) :depth 0 :marks (new (Vec i64)) :src "" :pos 0 :more false))
+    (for [i 0 5] (.push l.cells 0))                        ; offset 0 is never a value
+    (cell l T-NIL 0 0 0 0) (cell l T-BOOL 0 0 0 0) (cell l T-BOOL 0 0 0 0) (cell l T-VOID 0 0 0 0)
+    (setup-syntax l)
+    (set! l.amp (intern l "&"))
+    (setup-prims l)
+    (match (.run l PRELUDE) ((Ok _) (do)) ((Err e) (panic (str "lisp prelude: " e))))
+    l)
+
+  ;; read and evaluate every form in src; the value of the last one
+  (defn run [self, src str] -> (Result i64 str)
+    (var v VOID)
+    (def text src)
+    (def ss self.src) (def sp self.pos)
+    (set! self.src text) (set! self.pos 0)
+    (.reset self)
+    (while true
+      (skip-ws self)
+      (when (>= self.pos (.len text)) (break))
+      (def x (read1 self 0))
+      (when self.failed (break))
+      (set! v (machine self M-EVAL x NIL))
+      (when self.failed (break)))
+    (set! self.src ss) (set! self.pos sp)
+    (.result self v))
+  ;; read every form without evaluating anything
+  (defn check [self, src str] -> (Result i64 str)
+    (def text src)
+    (def ss self.src) (def sp self.pos)
+    (set! self.src text) (set! self.pos 0)
+    (.reset self)
+    (var forms 0)
+    (while (not self.failed)
+      (skip-ws self)
+      (when (>= self.pos (.len text)) (break))
+      (read1 self 0)
+      (inc! forms))
+    (set! self.src ss) (set! self.pos sp)
+    (.result self forms))
+  (defn eval [self, x i64] -> (Result i64 str)
+    (.reset self)
+    (.result self (machine self M-EVAL x NIL)))
+  (defn call [self, f i64, args i64] -> (Result i64 str)   ; args is a Lisp list
+    (.reset self)
+    (.result self (machine self M-CALL f args)))
+  (defn- reset [self] (set! self.failed false) (set! self.hard false) (set! self.more false)
+    (when (= self.depth 0) (set! self.steps 0)))
+  (defn- result [self, v i64] -> (Result i64 str)
+    (unless self.failed (return (Ok v)))
+    (set! self.failed false)
+    (Err (show-as self self.errv false)))
+
+  (defn show [self, v i64] -> str (show-as self v true))
+  (defn text-of [self, v i64] -> str (show-as self v false))
+  ;; make values
+  (defn int [self, n i64] -> i64 (mk-int self n))
+  (defn float [self, x f64] -> i64 (mk-flt self x))
+  (defn string [self, s str] -> i64 (mk-str self s))
+  (defn symbol [self, s str] -> i64 (intern self s))
+  (defn bool [self, b bool] -> i64 (mk-bool b))
+  (defn cons [self, a i64, b i64] -> i64 (cell self T-PAIR a b 0 0))
+  (defn nil [self] -> i64 NIL)
+  ;; take values apart; wrong types give 0, 0.0, "" or nil
+  (defn car [self, v i64] -> i64 (if (pair? self v) (fld self v 1) NIL))
+  (defn cdr [self, v i64] -> i64 (if (pair? self v) (fld self v 2) NIL))
+  (defn nth [self, v i64, n i64] -> i64 (var p v) (for [i 0 n] (set! p (.cdr self p))) (.car self p))
+  (defn is-pair [self, v i64] -> bool (pair? self v))
+  (defn is-int [self, v i64] -> bool (= (tag self v) T-INT))
+  (defn is-str [self, v i64] -> bool (= (tag self v) T-STR))
+  (defn is-true [self, v i64] -> bool (!= v FALSE))
+  (defn to-i64 [self, v i64] -> i64 (cond ((= (tag self v) T-INT) (int-val self v)) ((= (tag self v) T-FLT) (as i64 (flt-val self v))) (else 0)))
+  (defn to-f64 [self, v i64] -> f64 (if (num? self v) (flt-val self v) 0.0))
+  (defn to-str [self, v i64] -> str (if (or (= (tag self v) T-STR) (= (tag self v) T-SYM)) (text self v) ""))
+  ;; the global environment
+  (defn define [self, name str, v i64] (set! (fld self (intern self name) 2) v))
+  (defn lookup [self, name str] -> i64 (def v (fld self (intern self name) 2)) (if (= v 0) VOID v))
+  (defn bind [self, name str, f (fn [Lisp i64] i64)]       ; f receives the arguments as a Lisp list
+    (.push self.hosts f)
+    (.define self name (cell self T-HOST (- (.len self.hosts) 1) 0 0 0)))
+  (defn raise [self, msg str] -> i64 (fail self msg))      ; for use inside bound functions
+  ;; limits and housekeeping
+  (defn limit [self, steps i64, cells i64] (set! self.max-steps steps) (set! self.max-cells cells)
+    (when (and (> cells 0) (< cells self.gc-at)) (set! self.gc-at cells)))
+  (defn keep [self, v i64] (.push self.kept v))
+  (defn unkeep-all [self] (.clear self.kept))
+  (defn incomplete [self] -> bool self.more)               ; the last error was unfinished input
+  (defn live-cells [self] -> i64 self.live)
+  (defn gc-every-step [self, on bool] (set! self.stress on) (set! self.gc-at (if on 1 200000))))

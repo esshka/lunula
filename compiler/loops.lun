@@ -1,0 +1,246 @@
+;; loops.lun — the shape of loops: the test goes to the end, short loops disappear, and a loop with a test on its
+;; counter becomes two loops. An analysis needs SSA form; the changes copy blocks of plain code.
+
+;; --- the test at the end: `while (c) {...}` becomes `if (c) do {...} while (c)` --------------------------
+
+(defn is-light [b Blk] -> bool                             ; can this code be in two places?
+  (def n (- (.len (.code b)) 1))
+  (when (> n 8) (return false))
+  (for [k 0 n]
+    (def i (at (.code b) k))
+    (unless (or (is-pure i) (is-load i) (= (.op i) M-MOV)) (return false)))
+  true)
+(defn rotate [f MFn]
+  (find-dominators f)
+  (find-loops f)
+  (def heads (new (Vec i64)))
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (def x (bk f h))
+    (def e (block-end x))
+    (when (and (>= (.op e) M-BR) (<= (.op e) M-BRF) (> (.len (at lp-body l)) 1) (is-light x)
+               (!= (in-loop l (at (.args e) 0)) (in-loop l (at (.args e) 1))))
+      (.push heads h)))
+  (def same (new (Vec i64)))
+  (for [b 0 (.len (.blks f))] (.push same b))
+  (for [j 0 (.len heads)]
+    (def h (at heads j))
+    (def ps (at lo-pre h))
+    (def code (.code (bk f h)))
+    (var ok true)
+    (for [k 0 (.len ps)] (when (!= (.op (block-end (bk f (at ps k)))) M-JMP) (set! ok false)))
+    (when ok
+      (for [k 0 (.len ps)]                                 ; the test instead of a jump to the test
+        (def p (bk f (at ps k)))
+        (.pop (.code p))
+        (for [q 0 (.len code)] (.push (.code p) (copy-ins (at code q) 0 same)))))))
+
+;; --- counters ----------------------------------------------------------------------------------------------
+
+(var iv-i -1) (var iv-next -1)                             ; the counter at the start of a trip, and at its end
+(var iv-step 0) (var iv-from -1)                           ; what a trip adds; the value before the loop
+(var iv-op 0) (var iv-end -1)                              ; the next trip runs if iv-next (iv-op) iv-end
+(var iv-latch -1)                                          ; the block that goes back
+
+(defn stays [l i64, v i64] -> bool (not (in-loop l (at lo-seq (at df-num v))))) ; does v have one value in all trips?
+
+(defn step-of [l i64, i Ins] -> i64                        ; what a trip adds to the phi i, or 0; needs iv-latch
+  (def nx (at vn-def (phi-from i iv-latch)))
+  (if (and (is-plus-k nx) (= (rep (.a nx)) (.d i))) (.n (at vn-def (rep (.b nx)))) 0))
+
+(defn find-counter [f MFn, l i64] -> bool                  ; needs find-loops, find-defs and the tables of gvn
+  (def h (at lo-seq (at lp-head l)))
+  (def ps (at lo-pre h))
+  (def p (pre-of l))
+  (when (or (< p 0) (!= (.len ps) 2)) (return false))
+  (set! iv-latch (if (= (at ps 0) p) (at ps 1) (at ps 0)))
+  (def e (block-end (bk f iv-latch)))
+  (when (or (!= (.op e) M-BRC) (= (at (.args e) 0) (at (.args e) 1))) (return false))
+  (var op (if (= (at (.args e) 0) h) (.n e) (not-op (.n e))))
+  (var a (.a e)) (var b (.b e))
+  (when (stays l a) (set! a (.b e)) (set! b (.a e)) (set! op (flip-op op)))
+  (when (or (not (stays l b)) (is-unsigned op)) (return false))
+  (def code (.code (bk f h)))
+  (var k 0)
+  (while (= (.op (at code k)) M-PHI)
+    (def i (at code k))
+    (def s (step-of l i))
+    (when (and (!= s 0) (= (phi-from i iv-latch) a))
+      (set! iv-i (.d i)) (set! iv-next a) (set! iv-step s) (set! iv-from (phi-from i p)) (set! iv-op op) (set! iv-end b)
+      (return true))
+    (inc! k))
+  false)
+
+(defn trips [limit i64] -> i64                             ; how often the loop runs, if that is known and not more than limit; or -1
+  (unless (and (is-k iv-from) (is-k iv-end)) (return -1))
+  (var x (k-of iv-from)) (var n 0)
+  (while (<= n limit)
+    (set! x (+ x iv-step)) (inc! n)
+    (unless (holds iv-op x (k-of iv-end)) (return n)))
+  -1)
+
+;; An index test in a loop from 0 or more up to the length itself never fails. The verifier proves most of these;
+;; this finds the ones that appear after functions are copied into each other.
+(defn drop-checks [f MFn] -> bool                          ; right after `clean`: it uses what gvn has learned
+  (var any false)
+  (find-defs f)
+  (for [l 0 (.len lp-head)]
+    (when (and (find-counter f l) (> iv-step 0) (or (= iv-op O-LT) (and (= iv-op O-NE) (= iv-step 1))) (>= (can-be iv-from 3) 0))
+      (set! vn-num (num-of (pre-of l)))
+      (when (if (and (is-k iv-from) (is-k iv-end)) (< (k-of iv-from) (k-of iv-end)) (= (known iv-from iv-end O-LT) 1))
+        (def body (at lp-body l))
+        (for [k 0 (.len body)]
+          (def e (block-end (bk f (at body k))))
+          (when (and (= (.op e) M-BRC) (= (.a e) iv-i) (= (.b e) iv-end) (is-unsigned (.n e)))
+            (to-jump e (at (.args e) (if (= (.n e) O-ULT) 0 1)))
+            (set! any true))))))
+  (when any (drop-blocks f))
+  any)
+
+;; --- copies of a loop --------------------------------------------------------------------------------------------
+
+(defn copy-loop [f MFn, l i64] -> (Vec i64)                ; plain code: block -> its copy, or itself outside of the loop
+  (def bmap (new (Vec i64)))
+  (for [b 0 (.len (.blks f))] (.push bmap b))
+  (def body (at lp-body l))
+  (for [k 0 (.len body)] (set! (at bmap (at body k)) (+ (.len (.blks f)) k)))
+  (for [k 0 (.len body)]
+    (def x (bk f (at body k)))
+    (def code (new (Vec Ins)))
+    (for [q 0 (.len (.code x))] (.push code (copy-ins (at (.code x) q) 0 bmap)))
+    (add-block f code x) (do))
+  bmap)
+(defn place-copies [f MFn, l i64, bmap (Vec i64), order (Vec i64)] ; add the copies to an order of blocks
+  (for [k 0 (.len (.order f))]
+    (def b (at (.order f) k))
+    (when (and (< b (.len bmap)) (!= (at bmap b) b)) (.push order (at bmap b)))))
+
+(defn loop-of-head [h i64] -> i64                          ; the loop that starts with block h, or -1
+  (for [l 0 (.len lp-head)] (when (= (at lo-seq (at lp-head l)) h) (return l)))
+  -1)
+
+(defn loop-size [f MFn, l i64] -> i64                      ; -1 if it has calls that return
+  (def body (at lp-body l))
+  (var n 0)
+  (for [k 0 (.len body)]
+    (def b (bk f (at body k)))
+    (+= n (.len (.code b)))
+    (for [q 0 (.len (.code b))] (when (is-real-call b q) (return -1))))
+  n)
+
+(var un-heads (new (Vec i64))) (var un-trips (new (Vec i64)))
+(defn plan-unroll [f MFn]                                  ; SSA form: loops that become straight code
+  (.clear un-heads) (.clear un-trips)
+  (find-dominators f) (find-loops f) (find-defs f)
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (when (and (not (.cold (bk f h))) (find-counter f l))
+      (def n (trips 64))
+      (def size (loop-size f l))
+      (var free true)                                      ; the loop around it goes first
+      (for [j 0 (.len un-heads)] (when (in-loop (loop-of-head (at un-heads j)) h) (set! free false)))
+      (when (and free (> n 0) (>= size 0) (<= (* n size) 640) (or (<= n 4) (one-end f l))) (.push un-heads h) (.push un-trips n)))))
+(defn one-end [f MFn, l i64] -> bool                       ; does only the test of the counter end the loop?
+  (def body (at lp-body l))
+  (def next (new (Vec i64)))
+  (for [k 0 (.len body)]
+    (next-blocks (block-end (bk f (at body k))) next)
+    (when (!= (at body k) iv-latch) (for [j 0 (.len next)] (unless (or (in-loop l (at next j)) (.cold (bk f (at next j)))) (return false)))))
+  true)
+(defn unroll [f MFn]                                       ; plain code
+  (for [j 0 (.len un-heads)]
+    (find-dominators f) (find-loops f)
+    (def h (at un-heads j))
+    (def l (loop-of-head h))
+    (def p (if (>= l 0) (pre-of l) -1))
+    (when (>= p 0)
+      (def heads (new (Vec i64)))                          ; the first block of each trip
+      (.push heads h)
+      (def order (new (Vec i64)))
+      (def maps (new (Vec (Vec i64))))
+      (for [t 1 (at un-trips j)]
+        (def m (copy-loop f l))
+        (.push maps m) (.push heads (at m h))
+        (place-copies f l m order))
+      (def none (new (Vec Ins))) (.push none (new-ins M-DEAD -1 -1 0))
+      (def stop (add-block f none (bk f h)))               ; after the last trip nothing goes back
+      (.push order stop)
+      (def body (at lp-body l))
+      (for [t 0 (at un-trips j)]
+        (def to (if (< (+ t 1) (.len heads)) (at heads (+ t 1)) stop))
+        (for [k 0 (.len body)]
+          (def b (if (= t 0) (at body k) (at (at maps (- t 1)) (at body k))))
+          (redirect (block-end (bk f b)) (at heads t) to)))
+      (def all (new (Vec i64)))
+      (def last (at body (- (.len body) 1)))
+      (for [k 0 (.len (.order f))]
+        (.push all (at (.order f) k))
+        (when (= (at (.order f) k) last) (for [q 0 (.len order)] (.push all (at order q)))))
+      (set! (.order f) all))))
+
+;; --- a test on the counter ------------------------------------------------------------------------------------------
+;; `for i in a..n { if (i < c) {work} rest }` with an inner loop or a call in `work`: a second loop runs the trips
+;; for which i < c is false for ever, and that loop is simple.
+
+(def MARK 77)                                              ; in the field k of a last instruction, which nothing else uses
+(var sp-heads (new (Vec i64))) (var sp-way (new (Vec i64)))
+(defn find-mark [f MFn, l i64] -> i64                      ; the block of loop l with the marked end; blocks can have moved
+  (def body (at lp-body l))
+  (for [k 0 (.len body)]
+    (def e (block-end (bk f (at body k))))
+    (when (= (.k e) MARK) (set! (.k e) 0) (return (at body k))))
+  -1)
+(defn plan-split [f MFn]
+  (.clear sp-heads) (.clear sp-way)
+  (find-dominators f) (find-loops f) (find-defs f)
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (def body (at lp-body l))
+    (when (and (= (.len sp-heads) 0) (not (.cold (bk f h))) (not (has-i sp-done h)) (< (.len body) 24) (find-counter f l))
+      (for [k 0 (.len body)]
+        (def b (at body k))
+        (def e (block-end (bk f b)))
+        (when (and (= (.op e) M-BRC) (= (.w e) 0) (!= b iv-latch) (= (at lp-of b) l) (= (.len sp-heads) 0) (= (.a e) iv-i) (stays l (.b e)))
+          ;; the answer that stays the same after it came one time
+          (def way (cond ((or (= (.n e) O-LT) (= (.n e) O-LE)) (if (> iv-step 0) 1 0)) ((or (= (.n e) O-GT) (= (.n e) O-GE)) (if (> iv-step 0) 0 1)) (else -1)))
+          (when (and (>= way 0) (in-loop l (at (.args e) way)) (heavy f l (at (.args e) (- 1 way)) (at (.args e) way)))
+            (.push sp-heads h) (.push sp-way way) (set! (.k e) MARK)))))))
+(var sp-done (new (Vec i64)))
+(defn heavy [f MFn, l i64, b i64, other i64] -> bool       ; does the way through b have an inner loop or a call?
+  (def body (at lp-body l))
+  (for [k 0 (.len body)]
+    (def x (at body k))
+    (when (and (dominates (num-of b) (num-of x)) (!= x other))
+      (when (!= (at lp-of x) l) (return true))
+      (for [q 0 (.len (.code (bk f x)))] (when (is-real-call (bk f x) q) (return true)))))
+  false)
+(defn split-loops [f MFn]                                  ; plain code
+  (for [j 0 (.len sp-heads)]
+    (find-dominators f) (find-loops f)
+    (def h (at sp-heads j))
+    (def l (loop-of-head h))
+    (def b (if (>= l 0) (find-mark f l) -1))
+    (.push sp-done h)
+    (when (>= b 0)
+      (def m (copy-loop f l))
+      (def h2 (at m h)) (def b2 (at m b))
+      (.push sp-done h2)
+      (def e (block-end (bk f b)))
+      (def e2 (block-end (bk f b2)))
+      (to-jump e2 (at (.args e2) (at sp-way j)))
+      ;; the first loop goes to the second one at the end of the first trip that takes this way
+      (def body (at lp-body l))
+      (def t (new (Vec Ins)))
+      (def test (copy-ins e 0 (same-blocks f)))
+      (set! (.args test) (if (= (at sp-way j) 0) (two h2 h) (two h h2)))
+      (.push t test)
+      (def tb (add-block f t (bk f h)))
+      (for [k 0 (.len body)] (redirect (block-end (bk f (at body k))) h tb))
+      (def order (copy-i (.order f)))
+      (.push order tb)
+      (place-copies f l m order)
+      (set! (.order f) order))))
+(defn same-blocks [f MFn] -> (Vec i64)
+  (def m (new (Vec i64)))
+  (for [b 0 (.len (.blks f))] (.push m b))
+  m)

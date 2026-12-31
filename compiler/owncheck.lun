@@ -1,0 +1,369 @@
+;; owncheck.lun — a second look at the releases in MIR: nothing may be released two times, or used after its release.
+;;
+;; keep.lun decides where a value goes away, from the typed AST. This pass does not ask why: it only follows registers, so
+;; it finds errors of keep.lun, release.lun and lower.lun. It is a net and not a proof: if it is not sure, it says nothing.
+;;
+;; Registers with the same address, or an address inside the same block of memory, have the same id. An id has
+;;   rel, low  how many references went away minus how many were added, on the worst and on the best path to this place.
+;;             From rel = 1 on, nobody may use it;
+;;   par, cls  the id and the alias class that it was loaded from, or par = -1. If a call releases what is there, this id goes too.
+;; Each function gets a summary for its callers. Callees come first; a call inside a recursion has no summary yet.
+
+(defstruct Owns [val (Vec i64), rel (Vec i64), low (Vec i64), par (Vec i64), cls (Vec i64)]) ; at the start of a block; val: register -> id
+
+(def OC-LIMIT 500000)                                      ; registers * blocks: a larger function takes too long, so nobody looks at it
+(var oc-bad "")                                            ; the first error
+(var oc-last false)                                        ; is this the last look at the function, which reports?
+(var oc-f mf) (var oc-b 0) (var oc-i g-noins)              ; the place
+
+;; summaries, by symbol
+(var oc-done (new (Vec bool)))
+(var oc-gone (new (Vec (Vec i64))))                        ; parameters that it releases on each path
+(var oc-frees (new (Vec (Vec i64))))                       ; classes: it can release what was loaded from there, inside its arguments
+(var oc-sets (new (Vec (Vec i64))))                        ; classes that it can write to
+(var oc-wild (new (Vec bool)))                             ; it runs unknown code, which can write everywhere
+(var oc-drop (new (Vec bool))) (var oc-raw (new (Vec bool))) ; a release; a function of the program with addresses of its own
+(var oc-took (new (Vec (Vec i64))))                        ; registers with a value that the memory gave away
+(var oc-base (new (Vec i64)))                              ; type -> the number of its first field in these sets
+(var oc-out (new (Vec bool)))                              ; C functions that release their first argument: free and realloc
+
+;; the state inside a block
+(var oc-cur (new (Vec i64)))                               ; register -> id
+(var oc-rel (new (Vec i64))) (var oc-low (new (Vec i64))) (var oc-par (new (Vec i64))) (var oc-cls (new (Vec i64)))
+(var oc-kids (new (Vec i64)))                              ; the ids with a par
+(var oc-wide (new (Vec i64)))                              ; registers that more than one block uses
+
+(defn oc-class [k i64] -> i64                              ; the number of an alias class
+  (if (< k A-FLD) (- k A-FIX) (+ (at oc-base (/ (- k A-FLD) 1024)) (% (- k A-FLD) 1024))))
+(defn oc-report [msg str]
+  (when (and oc-last (= oc-bad ""))
+    (set! oc-bad (str msg " in " (.name (at m-syms (.sym oc-f))) ", block b" oc-b ": " (show-ins oc-f oc-i)))))
+
+;; --- ids -------------------------------------------------------------------------------------
+
+(defn oc-new [par i64, cls i64] -> i64
+  (def id (.len oc-rel))
+  (.push oc-rel 0) (.push oc-low 0) (.push oc-par par) (.push oc-cls cls)
+  (when (>= par 0) (.push oc-kids id))
+  id)
+(defn oc-id [v i64] -> i64 (if (or (< v 0) (!= (at (.cls oc-f) v) T-P)) -1 (at oc-cur v)))
+(defn oc-dead [id i64] -> bool                             ; where the program calls `free`, a flag can say if it did: then only what is sure
+  (>= (if (at oc-raw (.sym oc-f)) (at oc-low id) (at oc-rel id)) 1))
+(defn oc-use [v i64]
+  (def id (oc-id v))
+  (when (>= id 0) (when (oc-dead id) (oc-report "a value is used after its release"))))
+(defn oc-add [id i64, n i64]
+  (set! (at oc-rel id) (omin 2 (+ (at oc-rel id) n)))
+  (when (> (at oc-low id) -8) (set! (at oc-low id) (omin 2 (+ (at oc-low id) n))))) ; a loop could go down forever: -8 means unknown
+(defn oc-of-param [id i64] -> bool                         ; is it a parameter, or a part of one?
+  (var x id)
+  (while (>= (at oc-par x) 0) (set! x (at oc-par x)))
+  (def ps (.params oc-f))
+  (for [i 0 (.len ps)] (when (= (oc-id (at ps i)) x) (return true)))
+  false)
+(defn oc-release [id i64]
+  (when (< id 0) (return))
+  (when (oc-dead id) (oc-report "a value is released two times"))
+  (oc-add id 1)
+  (when (and (>= (at oc-rel id) 1) (>= (at oc-par id) 0) (oc-of-param id)) (bit-add (at oc-frees (.sym oc-f)) (oc-class (at oc-cls id))) (do)))
+
+(defn oc-within [id i64, args (Vec i64)] -> bool           ; is it a part of one of these?
+  (var x (at oc-par id))
+  (while (>= x 0)
+    (for [j 0 (.len args)] (when (= (oc-id (at args j)) x) (return true)))
+    (set! x (at oc-par x)))
+  false)
+(defn oc-kept [id i64, frees (Vec i64)] -> bool            ; does it live on inside a part that has a reference of its own?
+  (var x (at oc-par id))
+  (while (>= x 0)
+    (when (and (< (at oc-rel x) 0) (>= (at oc-par x) 0)) (when (bit-has frees (oc-class (at oc-cls x))) (return true)))
+    (set! x (at oc-par x)))
+  false)
+(defn oc-forget [cls i64, par i64]                         ; the place has a new value, so the old one has a life of its own
+  (for [j 0 (.len oc-kids)]
+    (def x (at oc-kids j))
+    (when (and (= (at oc-cls x) cls) (or (>= cls A-FLD) (= (at oc-par x) par))) (set! (at oc-par x) -1))))
+
+;; --- one instruction ----------------------------------------------------------------------------
+
+(defn oc-parts [s i64, args (Vec i64)]                     ; what a call of s does to parts of its arguments
+  (def me (.sym oc-f))
+  (def sure (and (>= s 0) (at oc-done s) (not (at oc-raw me))))
+  (def in (new (Vec i64))) (def gone (new (Vec bool)))
+  (for [j 0 (.len oc-kids)]
+    (def x (at oc-kids j))
+    (when (and (>= (at oc-par x) 0) (oc-within x args))
+      (.push in x)
+      (.push gone (and sure (bit-has (at oc-frees s) (oc-class (at oc-cls x))) (not (oc-kept x (at oc-frees s)))))))
+  (for [j 0 (.len in)]
+    (def x (at in j))
+    (def k (oc-class (at oc-cls x)))
+    (def out (at gone j))
+    (when out (oc-release x))
+    (when (or out (not sure) (at oc-wild s) (bit-has (at oc-sets s) k)) (set! (at oc-par x) -1))) ; the place has something new
+  (when (and (>= s 0) (> (.len (at oc-frees s)) 0))
+    (for [j 0 (.len args)]
+      (def id (oc-id (at args j)))
+      (when (>= id 0) (when (oc-of-param id) (bits-add (at oc-frees me) (at oc-frees s)) (do))))))
+(defn oc-call [i Ins]
+  (def s (.n i)) (def args (.args i))
+  (cond
+    ((at oc-drop s)
+     (def id (oc-id (at args 0)))
+     (oc-release id)
+     (when (>= id 0) (when (>= (at oc-rel id) 1) (oc-parts s args)))) ; if not, somebody still owns it with all its parts
+    (else
+     (def gone (at oc-gone s))
+     (for [j 0 (.len args)] (unless (has-i gone j) (oc-use (at args j))))
+     (oc-parts s args)
+     (for [j 0 (.len gone)] (oc-release (oc-id (at args (at gone j))))))))
+
+(defn oc-step [i Ins]
+  (def op (.op i)) (def d (.d i))
+  (set! oc-i i)
+  (def ptr (and (>= d 0) (= (at (.cls oc-f) d) T-P)))
+  (var to -1)                                              ; the id of d
+  (cond
+    ((= op M-MOV) (when ptr (set! to (oc-id (.a i)))))
+    ((or (= op M-PADD) (= op M-UN))
+     (set! to (oc-id (.a i)))
+     (when (= op M-PADD) (oc-use (.a i))))
+    ((or (= op M-LD) (= op M-LDX))
+     (oc-use (.a i))
+     (def from (oc-id (.a i)))
+     (cond ((= (.k i) A-CNT) (when (and (>= from 0) (not (at oc-drop (.sym oc-f)))) (oc-add from -1))) ; to count one more owner
+           ((and ptr (has-i (at oc-took (.sym oc-f)) d)) (oc-forget (.k i) from)) ; the memory gave it away
+           (ptr (set! to (oc-new from (.k i))))
+           (else (do))))
+    ((or (= op M-ST) (= op M-STX))
+     (oc-use (.a i))
+     (def v (if (= op M-ST) (.b i) (.c i)))
+     (oc-use v)
+     (oc-forget (.k i) (oc-id (.a i))))
+    ((= op M-CALL) (oc-call i))
+    ((= op M-TAIL) (oc-call i))
+    ((or (= op M-ICALL) (= op M-TAILI))
+     (oc-use (.a i))
+     (for [j 0 (.len (.args i))] (oc-use (at (.args i) j)))
+     (oc-parts -1 (.args i)))
+    ((= op M-EXT)
+     (def out (at oc-out (.n i)))
+     (for [j 0 (.len (.args i))]
+       (if (and out (= j 0)) (oc-release (oc-id (at (.args i) 0))) (oc-use (at (.args i) j)))))
+    ((or (= op M-COPY) (= op M-FILL)) (oc-use (.a i)) (oc-use (.b i)) (oc-forget A-EL (oc-id (.a i))))
+    ((= op M-SWITCH) (for [j 0 (.len oc-kids)] (set! (at oc-par (at oc-kids j)) -1))) ; other code runs now
+    ((= op M-RET) (oc-use (.a i)))
+    (else (do)))
+  (when ptr (set! (at oc-cur d) (if (>= to 0) to (oc-new -1 0))))
+  (when (and oc-last (or (= op M-RET) (= op M-TAIL) (= op M-TAILI))) (oc-return)))
+
+(var oc-ends 0)                                            ; returns so far
+(defn oc-return []                                         ; which parameters are gone here, and at each return before this one?
+  (def s (.sym oc-f)) (def ps (.params oc-f))
+  (def left (new (Vec i64)))
+  (for [j 0 (.len ps)]
+    (def id (oc-id (at ps j)))
+    (when (and (>= id 0) (or (= oc-ends 0) (has-i (at oc-gone s) j)))
+      (when (>= (at oc-low id) 1) (.push left j))))
+  (set! (at oc-gone s) left)
+  (inc! oc-ends))
+
+;; --- between blocks ---------------------------------------------------------------------------------
+
+(var oc-map (new (Vec i64)))                               ; id -> id in the saved state
+(defn oc-save-id [o Owns, id i64] -> i64
+  (when (< id 0) (return -1))
+  (when (< (at oc-map id) 0)
+    (def n (.len (.rel o)))
+    (set! (at oc-map id) n)
+    (.push (.rel o) (at oc-rel id)) (.push (.low o) (at oc-low id)) (.push (.cls o) (at oc-cls id)) (.push (.par o) -1)
+    (def p (oc-save-id o (at oc-par id)))
+    (set! (at (.par o) n) p))
+  (at oc-map id))
+(defn oc-none [] -> Owns
+  (Owns :val (new (Vec i64)) :rel (new (Vec i64)) :low (new (Vec i64)) :par (new (Vec i64)) :cls (new (Vec i64))))
+(defn oc-save [] -> Owns
+  (def o (oc-none))
+  (fill oc-map (.len oc-rel) -1)
+  (for [j 0 (.len oc-wide)] (.push (.val o) (oc-save-id o (at oc-cur (at oc-wide j)))))
+  o)
+(defn oc-load [o Owns]
+  (.clear oc-rel) (.clear oc-low) (.clear oc-par) (.clear oc-cls) (.clear oc-kids)
+  (for [j 0 (.len (.rel o))]
+    (.push oc-rel (at (.rel o) j)) (.push oc-low (at (.low o) j)) (.push oc-par (at (.par o) j)) (.push oc-cls (at (.cls o) j))
+    (when (>= (at (.par o) j) 0) (.push oc-kids j)))
+  (for [j 0 (.len oc-wide)] (set! (at oc-cur (at oc-wide j)) (at (.val o) j))))
+
+(var oc-pairs (new (Vec i64)))                             ; x -> the last new id for x and some y
+(var oc-with (new (Vec i64))) (var oc-next (new (Vec i64))) ; new id -> its y, and the new id before it for the same x
+(defn oc-pair [o Owns, a Owns, x i64, b Owns, y i64] -> i64 ; the id for "x on one path, y on the other"
+  (when (or (< x 0) (< y 0)) (return -1))
+  (var old (at oc-pairs x))
+  (while (and (>= old 0) (!= (at oc-with old) y)) (set! old (at oc-next old)))
+  (when (>= old 0) (return old))
+  (def n (.len (.rel o)))
+  (.push oc-with y) (.push oc-next (at oc-pairs x))
+  (set! (at oc-pairs x) n)
+  (.push (.rel o) (omax (at (.rel a) x) (at (.rel b) y)))
+  (.push (.low o) (omin (at (.low a) x) (at (.low b) y)))
+  (.push (.cls o) (at (.cls a) x)) (.push (.par o) -1)
+  (when (= (at (.cls a) x) (at (.cls b) y))
+    (def p (oc-pair o a (at (.par a) x) b (at (.par b) y)))
+    (set! (at (.par o) n) p))
+  n)
+(defn oc-join [a Owns, b Owns] -> Owns
+  (def o (oc-none))
+  (fill oc-pairs (.len (.rel a)) -1) (.clear oc-with) (.clear oc-next)
+  (for [j 0 (.len (.val a))] (.push (.val o) (oc-pair o a (at (.val a) j) b (at (.val b) j))))
+  o)
+(defn same-list [a (Vec i64), b (Vec i64)] -> bool
+  (when (!= (.len a) (.len b)) (return false))
+  (for [i 0 (.len a)] (when (!= (at a i) (at b i)) (return false)))
+  true)
+(defn oc-same [a Owns, b Owns] -> bool
+  (and (same-list (.val a) (.val b)) (same-list (.rel a) (.rel b)) (same-list (.low a) (.low b)) (same-list (.par a) (.par b))))
+
+;; --- one function --------------------------------------------------------------------------------------
+
+(var oc-home (new (Vec i64)))                              ; register -> the block that uses it; -1: none, -2: in oc-wide
+(defn oc-seen [v i64, b i64]
+  (when (or (< v 0) (!= (at (.cls oc-f) v) T-P)) (return))
+  (def h (at oc-home v))
+  (cond ((= h -1) (set! (at oc-home v) b))
+        ((or (= h -2) (= h b)) (do))
+        (else (set! (at oc-home v) -2) (.push oc-wide v))))
+
+(defn oc-clears [s str] -> bool                            ; nobody may use an address inside after these
+  (or (str/starts-with s "core/Vec.clear") (str/starts-with s "core/Vec.truncate") (str/starts-with s "core/Bytes.clear")
+      (str/starts-with s "core/StringBuilder.clear")))
+(defn oc-scan [f MFn] -> bool                              ; the registers and the effects of f; does it release anything?
+  (def s (.sym f))
+  (var any false)
+  (def clears (oc-clears (.name (at m-syms s))))
+  (fill oc-home (.len (.cls f)) -1)
+  (.clear oc-wide)
+  (for [j 0 (.len (.params f))] (def p (at (.params f) j)) (when (= (at (.cls f) p) T-P) (set! (at oc-home p) -2) (.push oc-wide p)))
+  (for [bi 0 (.len (.order f))]
+    (def b (at (.order f) bi))
+    (def code (.code (bk f b)))
+    (def ends (oc-ends? f b))
+    (for [k 0 (.len code)]
+      (def i (at code k)) (def op (.op i))
+      (oc-seen (.d i) b) (oc-seen (.a i) b) (oc-seen (.b i) b) (oc-seen (.c i) b)
+      (when (or (and (>= op M-CALL) (<= op M-EXT)) (= op M-TAIL) (= op M-TAILI))
+        (for [j 0 (.len (.args i))] (oc-seen (at (.args i) j) b)))
+      (cond
+        (ends (do))
+        ((or (= op M-CALL) (= op M-TAIL))
+         (def g (.n i))
+         (if (at oc-done g)
+             (do (bits-add (at oc-sets s) (at oc-sets g)) (when (at oc-wild g) (set! (at oc-wild s) true)))
+             (set! (at oc-wild s) true))
+         (when (or (at oc-drop g) (> (.len (at oc-gone g)) 0) (> (.len (at oc-frees g)) 0)) (set! any true)))
+        ((or (= op M-ICALL) (= op M-TAILI) (= op M-SWITCH)) (set! (at oc-wild s) true))
+        ((= op M-EXT) (when (at oc-out (.n i)) (set! any true)))
+        ((= op M-COPY) (bit-add (at oc-sets s) (oc-class A-EL)) (do))
+        ((or (= op M-ST) (= op M-STX)) (when (or (= (.k i) A-EL) (>= (.k i) A-FLD)) (bit-add (at oc-sets s) (oc-class (.k i))) (do)))
+        (else (do)))
+      (when (and clears (or (= op M-LD) (= op M-ST)) (>= (.k i) A-FLD) (= (.a i) (at (.params f) 0)))
+        (bit-add (at oc-frees s) (oc-class (- (.k i) (% (- (.k i) A-FLD) 1024)))) ; field 0: the address of the content
+        (bit-add (at oc-frees s) (oc-class A-EL)) (do))))
+  any)
+
+(defn oc-block [o Owns, b i64]
+  (oc-load o)
+  (set! oc-b b)
+  (def code (.code (bk oc-f b)))
+  (for [k 0 (.len code)] (oc-step (at code k))))
+(defn oc-fn [f MFn]
+  (def s (.sym f))
+  (set! oc-f f)
+  (def any (oc-scan f))
+  (def big (> (* (.len oc-wide) (.len (.order f))) OC-LIMIT))
+  (when (and any big) (set! (at oc-wild s) true))
+  (when (and any (not big))
+    (fill oc-cur (.len (.cls f)) -1)
+    (def nb (.len (.blks f)))
+    (def in (new (Vec Owns))) (def has (falses nb)) (def todo (falses nb))
+    (for [b 0 nb] (.push in g-owns))
+    (def start (oc-none))                                  ; each parameter is an id, all other registers are empty
+    (for [j 0 (.len oc-wide)]
+      (def param (has-i (.params f) (at oc-wide j)))
+      (.push (.val start) (if param (.len (.rel start)) -1))
+      (when param (.push (.rel start) 0) (.push (.low start) 0) (.push (.par start) -1) (.push (.cls start) 0)))
+    (def first (at (.order f) 0))
+    (set! (at in first) start) (set! (at has first) true) (set! (at todo first) true)
+    (def next (new (Vec i64)))
+    (set! oc-last false)
+    (var going true)
+    (while going
+      (set! going false)
+      (for [bi 0 (.len (.order f))]
+        (def b (at (.order f) bi))
+        (when (at todo b)
+          (set! (at todo b) false)
+          (oc-block (at in b) b)
+          (next-blocks (block-end (bk f b)) next)
+          (when (> (.len next) 0)
+            (def out (oc-save))
+            (for [k 0 (.len next)]
+              (def t (at next k))
+              (def was (at in t))
+              (def now (if (at has t) (oc-join was out) out))
+              (unless (and (at has t) (oc-same was now))
+                (set! (at in t) now) (set! (at has t) true) (set! (at todo t) true) (set! going true)))))))
+    (set! oc-last true) (set! oc-ends 0)
+    (for [bi 0 (.len (.order f))]
+      (def b (at (.order f) bi))
+      (when (at has b) (oc-block (at in b) b))))
+  (set! (at oc-done s) true))
+(var g-owns (Owns :val g-noints :rel g-noints :low g-noints :par g-noints :cls g-noints))
+
+(defn oc-ends? [f MFn, b i64] -> bool (= (.op (block-end (bk f b))) M-DEAD)) ; the program stops there, so no caller sees what it does
+(defn oc-order [i i64, out (Vec i64)]                      ; callees first, as in call-order, but `panic` calls no allocator here
+  (set! (at oo-seen i) true)
+  (def f (at m-fns i))
+  (for [bi 0 (.len (.order f))]
+    (def b (at (.order f) bi))
+    (unless (oc-ends? f b)
+      (def code (.code (bk f b)))
+      (for [k 0 (.len code)]
+        (def x (at code k))
+        (when (or (= (.op x) M-CALL) (= (.op x) M-TAIL))
+          (def g (at in-fn (.n x)))
+          (when (and (>= g 0) (not (at oo-seen g))) (oc-order g out))))))
+  (.push out i))
+
+(defn own-error [] -> str                                  ; the first error in the program, or ""
+  (fill in-fn (.len m-syms) -1)
+  (for [i 0 (.len m-fns)] (set! (at in-fn (.sym (at m-fns i))) i))
+  (set! oo-seen (falses (.len m-fns)))
+  (def order (new (Vec i64)))
+  (for [i 0 (.len m-fns)] (unless (at oo-seen i) (oc-order i order)))
+  (def n (.len m-syms))
+  (set! oc-bad "")
+  (.clear oc-done) (.clear oc-gone) (.clear oc-frees) (.clear oc-sets) (.clear oc-wild) (.clear oc-drop) (.clear oc-raw) (.clear oc-took) (.clear oc-base)
+  (var classes 4)
+  (for [t 0 (.len g-tys)] (.push oc-base classes) (+= classes (.len (.fields (at g-tys t)))))
+  (for [s 0 n]
+    (.push oc-done false) (.push oc-wild false) (.push oc-raw false)
+    (.push oc-drop (str/starts-with (.name (at m-syms s)) "drop:"))
+    (.push oc-took (new (Vec i64)))
+    (.push oc-gone (new (Vec i64))) (.push oc-frees (new (Vec i64))) (.push oc-sets (new (Vec i64))))
+  (for [i 0 (/ (.len g-taken) 2)] (.push (at oc-took (at g-taken (* i 2))) (at g-taken (+ (* i 2) 1))))
+  (for [i 0 (.len g-fns)]                                  ; the program can know more about an address than this pass
+    (def f (at g-fns i))
+    (when (and (.reach f) (not (.std f)))
+      (for [j 0 (.len (.locals f))] (when (= (.ty (at (.locals f) j)) TY-PTR) (set! (at oc-raw (sym-find (str "fn " i))) true)))))
+  (.clear oc-out)
+  (for [i 0 (.len g-exts)]                                 ; the program can declare them again
+    (def s (.name (at g-exts i)))
+    (.push oc-out (or (= s "free") (= s "realloc"))))
+  (for [i 0 (.len order)] (when (= oc-bad "") (oc-fn (at m-fns (at order i)))))
+  oc-bad)
+(defn owners-ok [] -> bool
+  (def e (own-error))
+  (when (!= e "")
+    (eprintln "error: " e)
+    (eprintln "  If this function has no raw/ and no extern call, the error is in the compiler: please report it."))
+  (= e ""))

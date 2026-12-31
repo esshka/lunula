@@ -1,0 +1,182 @@
+;; release.lun — the code that counts references and releases values (MIR). keep.lun decides where it runs.
+;;
+;; A count is 4 bytes: the number of places that own the value, or 0 for constant data, which is never released.
+;; A string keeps it in the upper half of its length, an enum in the upper half of its tag, and a closure in the
+;; upper half of the number of its captures. A struct has an extra word at its end, only if its type needs a count.
+;; If the program uses `weak` with a struct type, its values have one more word: the `Weak` that all these references
+;; share, or 0. The value owns it too, and writes 0 into it when it goes away.
+;; A closure is: code, number of captures, a function that releases the captures or 0, the captures.
+
+(def CLOS 24)                                              ; where the captures of a closure start
+(def FIRST 4294967296)                                     ; a count of 1 in the upper half of a word
+
+(var g-owned (new (Vec i64))) (var g-owned-ty (new (Vec i64))) ; what this block must release: registers, innermost last
+(var g-owned-0 (new (Vec bool)))                           ; can the register be empty, because the value was given away?
+(var g-held (new (Vec i64))) (var g-held-ty (new (Vec i64))) ; temporaries of operations that still wait for operands
+(var g-lmark (new (Vec i64))) (var g-lheld (new (Vec i64)))  ; how many of them were there before each loop
+(var g-own (new (Vec i64)))                                ; local -> the register with the value that it still owns, or -1
+
+(defn args1 [a i64] -> (Vec i64) (def v (new (Vec i64))) (.push v a) v)
+(defn count-at [t i64] -> i64
+  (cond ((= (ty-kind t) K-STRUCT) (* 8 (.len (.fields (at g-tys t))))) ((= (ty-kind t) K-FN) 12) (else 4)))
+
+(defn side-at [t i64] -> i64 (+ (count-at t) (if (.counted (at g-tys t)) 8 0))) ; the word for `weak`
+(defn extra-words [t i64] -> i64 (+ (if (.counted (at g-tys t)) 8 0) (if (>= (.weak (at g-tys t)) 0) 8 0)))
+
+(defn drop-sym [t i64] -> i64
+  (def key (str "drop " t))
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (.push g-dropq t)
+  (sym-add key (str "drop:" (ty-name t)) Y-FN))
+(defn release [v i64, t i64, empty bool]
+  (unless (managed t) (return))
+  (if empty
+      (do (def live (blk)) (def next (blk))
+          (brc O-EQ v (null-v) next live 0)
+          (at-blk live) (call-v (drop-sym t) -1 (args1 v)) (jmp next)
+          (at-blk next))
+      (do (call-v (drop-sym t) -1 (args1 v)) (do))))
+(defn count-more [v i64, t i64]                            ; one more place owns v
+  (unless (managed t) (return))
+  (def n (count-at t))
+  (def c (ld-v T-I v n 4 A-CNT))
+  (if (= (ty-kind t) K-STRUCT)
+      (st v n (bin-v O-ADD c (int-v 1)) 4 A-CNT)
+      (do (def live (blk)) (def next (blk))
+          (brc O-EQ c (int-v 0) next live 0)
+          (at-blk live) (st v n (bin-v O-ADD c (int-v 1)) 4 A-CNT) (jmp next)
+          (at-blk next))))
+(defn kept [n Node, v i64] -> i64                          ; the value of the expression n
+  (when (and (has-flag n F-KEEP) (>= v 0)) (set! (at m-named v) true) (count-more v (.ty n)))
+  v)
+
+;; --- what is still to release ------------------------------------------------------------------
+
+(defn push-own [v i64, t i64, empty bool]
+  (set! (at m-named v) true)
+  (.push g-owned v) (.push g-owned-ty t) (.push g-owned-0 empty))
+(defn drop-owned [mark i64]                                ; code that releases them, down to `mark`
+  (var i (- (.len g-owned) 1))
+  (while (>= i mark) (release (at g-owned i) (at g-owned-ty i) (at g-owned-0 i)) (dec! i)))
+(defn drop-held [mark i64]
+  (var i (- (.len g-held) 1))
+  (while (>= i mark) (release (at g-held i) (at g-held-ty i) false) (dec! i)))
+(defn forget-owned [mark i64] (.truncate g-owned mark) (.truncate g-owned-ty mark) (.truncate g-owned-0 mark))
+
+(defn gen-held [n Node] -> i64                             ; an operand: if a later one returns early, it must go away too
+  (def v (gen n))
+  (when (and (>= v 0) (or (has-flag n F-FRESH) (has-flag n F-HAND)))
+    (set! (at m-named v) true)
+    (.push g-held v) (.push g-held-ty (.ty n)))
+  v)
+(defn end-held [mark i64] (.truncate g-held mark) (.truncate g-held-ty mark))
+(defn release-temp [n Node, v i64] (when (and (has-flag n F-FRESH) (>= v 0)) (release v (.ty n) false)))
+
+(defn own-local [id i64, v i64]                            ; from here on, the local id owns its value v
+  (def l (at (.locals (at g-fns g-fi)) id))
+  (when (or (not (.own l)) (.pin l)) (return))
+  (if (.moved l)
+      (do (when (< (at g-own id) 0) (set! (at g-own id) (vreg T-P)) (set! (at m-named (at g-own id)) true))
+          (set! (at m-named v) true)
+          (ins M-MOV (at g-own id) v -1 -1 0 0) (do))
+      (set! (at g-own id) (at g-loc id)))
+  (push-own (at g-own id) (.ty l) (.moved l)))
+(defn give-local [id i64] (when (>= (at g-own id) 0) (ins M-INT (at g-own id) -1 -1 -1 0 0) (do)))
+
+;; --- the release of a value of type t --------------------------------------------------------------
+
+(var rl-off (new (Vec i64))) (var rl-in (new (Vec i64))) (var rl-k (new (Vec i64))) ; the parts to release: place, type, alias class
+(defn part [off i64, t i64, k i64] (when (managed t) (.push rl-off off) (.push rl-in t) (.push rl-k k)))
+(defn last-part [parts (Vec i64), t i64] -> i64            ; a part that can hold another t goes last, as a tail call: a long list needs no stack
+  (var last -1)
+  (for [i 0 (.len parts)] (when (bit-has (.holds (at g-tys (at parts i))) t) (set! last i)))
+  last)
+(defn drop-parts [p i64, t i64]                            ; then the memory of p, then return
+  (def off rl-off) (def in rl-in) (def k rl-k)
+  (set! rl-off (new (Vec i64))) (set! rl-in (new (Vec i64))) (set! rl-k (new (Vec i64)))
+  (def last (last-part in t))
+  (def vs (new (Vec i64)))
+  (for [i 0 (.len off)] (.push vs (ld-v T-P p (at off i) 8 (at k i))))
+  (for [i 0 (.len off)] (unless (= i last) (release (at vs i) (at in i) false)))
+  (c-call (c-ext "free" TY-PTR 1 TY-VOID) (args1 p)) (do)
+  (if (< last 0)
+      (do (ins M-RET -1 -1 -1 -1 0 0) (do))
+      (do (def i (ins M-TAIL -1 -1 -1 -1 (drop-sym (at in last)) 0)) (set! (.args i) (args1 (at vs last))))))
+
+(defn less-one [p i64, n i64, c i64, t i64, done i64]      ; other places own p too
+  (st p n (bin-v O-SUB c (int-v 1)) 4 A-CNT)
+  (jmp done))
+(defn lower-drop [t i64]
+  (m-start (drop-sym t) MK-FN -1)
+  (def p (param T-P))
+  (def done (blk)) (def shared (blk)) (def free (blk))
+  (def k (ty-kind t))
+  (def ty (at g-tys t))
+  (def n (count-at t))
+  (when (has-count t)
+    (def c (ld-v T-I p n 4 A-CNT))
+    (def more (if (= k K-STRUCT) shared (blk)))
+    (brc O-EQ c (int-v 1) free more 0)
+    (when (!= k K-STRUCT) (at-blk more) (brc O-EQ c (int-v 0) done shared 0))
+    (at-blk shared) (less-one p n c t done)
+    (at-blk free))
+  (cond
+    ((= k K-ENUM)
+     (def tag (ld-v T-I p 0 4 A-FIX))
+     (for [i 0 (.len (.vcnt ty))]
+       (var any false)
+       (for [j 0 (at (.vcnt ty) i)] (when (managed (at (.fields ty) (+ (at (.voff ty) i) j))) (set! any true)))
+       (when any
+         (def b (blk)) (def next (blk))
+         (brc O-EQ tag (int-v i) b next 0)
+         (at-blk b)
+         (for [j 0 (at (.vcnt ty) i)] (part (+ 8 (* 8 j)) (at (.fields ty) (+ (at (.voff ty) i) j)) A-FIX))
+         (drop-parts p t)
+         (at-blk next))))
+    ((= k K-FN)
+     (def rel (ld-v T-P p 16 8 A-FIX))
+     (def some (blk)) (def next (blk))
+     (brc O-EQ rel (null-v) next some 0)
+     (at-blk some) (call-code M-ICALL rel -1 (args1 p)) (jmp next)
+     (at-blk next))
+    ((= k K-STRUCT)
+     (def d (hook-of t))
+     (when (>= d 0)
+       (call-v (fsym d) -1 (args1 p))
+       (when (has-count t)                                 ; a `drop` that stores `self`: then somebody owns it now
+         (def c (ld-v T-I p n 4 A-CNT))
+         (def go (blk)) (def back (blk))
+         (brc O-EQ c (int-v 1) go back 0)
+         (at-blk back) (less-one p n c t done)
+         (at-blk go)))
+     (when (>= (.weak ty) 0)
+       (def w (ld-v T-P p (side-at t) 8 A-EL))
+       (def some (blk)) (def next (blk))
+       (brc O-EQ w (null-v) next some 0)
+       (at-blk some)
+       (st w 0 (int-v 0) 8 (fld (.weak ty) 0))
+       (release w (.weak ty) false)
+       (jmp next)
+       (at-blk next))
+     (for [i 0 (.len (.fields ty))] (part (* 8 i) (at (.fields ty) i) (fld t i))))
+    (else (do)))
+  (drop-parts p t)
+  (at-blk done)
+  (ins M-RET -1 -1 -1 -1 0 0)
+  (m-finish))
+
+(defn captures-sym [g i64] -> i64                          ; the function that releases what a closure of the function g captured
+  (def key (str "captures " g))
+  (when (< (sym-find key) 0)
+    (sym-add key (str "captures:" (.name (at g-fns g))) Y-FN)
+    (.push g-dropq (- -1 g)))
+  (sym-find key))
+(defn lower-captures [g i64]
+  (def f (at g-fns g))
+  (m-start (captures-sym g) MK-FN -1)
+  (def p (param T-P))
+  (for [i 0 (.len (.capi f))]
+    (def t (.ty (at (.locals f) (at (.capi f) i))))
+    (when (managed t) (release (ld-v T-P p (+ CLOS (* 8 i)) 8 A-FIX) t false)))
+  (ins M-RET -1 -1 -1 -1 0 0)
+  (m-finish))

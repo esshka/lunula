@@ -1,0 +1,411 @@
+;; check.lun — type checking of names, bodies, calls, fields and methods.
+;; Turns S-expressions into the typed AST.
+
+;; ============================================================================
+;; Expressions. `want`: a type, -1 to infer, TY-VOID to discard the value.
+;; ============================================================================
+
+(defn mismatch [e Sexp, want i64, got i64] -> Node
+  (fail e "type_mismatch" (str "expected " (ty-name want) ", got " (ty-name got))))
+
+(defn is-type-param [t i64] -> bool                        ; generic code can drop a T, whatever it is
+  (for [i 0 (.len c-tpt)] (when (= (at c-tpt i) t) (return true)))
+  false)
+(defn coerce [n Node, want i64, e Sexp] -> Node
+  (def t (.ty n))
+  (when (and (= want TY-VOID) (!= (.k n) N-TAKE) (= (ty-kind t) K-ENUM) (= (.decl (at g-tys t)) (.get-or g-defkey "core/Result" -1))
+             (not (is-type-param t)))
+    (return (fail e "unused_result" "nobody looks at this Result, so an error would be lost; use `match` or `try!`, or write (ignore ...)")))
+  (if (or (< want 0) (= want TY-VOID) (= t want) (= t TY-NEVER) (= want TY-NEVER)) n (mismatch e want t)))
+
+(defn check [e Sexp, want i64] -> Node (coerce (check-raw e want) want e))
+
+(defn check-val [e Sexp, want i64] -> Node
+  (def n (check e want))
+  (if (= (.ty n) TY-VOID) (fail e "type_mismatch" "this expression has no value") n))
+
+(defn check-body [e Sexp, from i64, want i64] -> Node
+  (def mark (.len c-sn))
+  (def out (node N-DO TY-VOID e))
+  (set! (.kids out) (new (Vec Node)))
+  (def n (nkids e))
+  (var dead false)
+  (for [i from n]
+    (def f (kid e i))
+    (def last (= i (- n 1)))
+    (if (or (head-is f "def") (head-is f "var"))
+        (do
+          (if (!= (nkids f) 3)
+              (err f "syntax" "expected (def name value)")
+              (do (def init (check-val (kid f 2) -1))
+                  (when (= (.ty init) TY-NEVER) (set! dead true))
+                  (def id (add-local (.s (kid f 1)) (.ty init) (head-is f "var") (kid f 1)))
+                  (.push (.kids out) (mk-let id init f))))
+          (when (and last (> want TY-VOID) (not dead))
+            (err f "type_mismatch" (str "expected a value of type " (ty-name want) " here"))))
+        (do
+          (def x (check f (if last want TY-VOID)))
+          (.push (.kids out) x)
+          (when (= (.ty x) TY-NEVER) (set! dead true))
+          (when last (set! (.ty out) (if (= want TY-VOID) TY-VOID (.ty x)))))))
+  (when (and (= n from) (> want TY-VOID))
+    (err e "type_mismatch" (str "empty body, expected " (ty-name want))))
+  (when dead (set! (.ty out) TY-NEVER))
+  (scope-pop mark)
+  out)
+
+(defn check-raw [e Sexp, want i64] -> Node
+  (def t (.tag e))
+  (cond
+    ((= t S-INT) (def n (node N-INT TY-I64 e)) (set! (.x n) (.n e)) n)
+    ((= t S-FLT) (def n (node N-FLT TY-F64 e)) (set! (.x n) (str/f64-bits (.s e))) n)
+    ((= t S-STR) (def n (node N-STR TY-STR e)) (set! (.s n) (.s e)) n)
+    ((= t S-SYM) (check-sym e want))
+    ((= t S-VEC) (check-vec e want))
+    ((= t S-KW) (fail e "syntax" (str "unexpected keyword :" (.s e))))
+    ((= (nkids e) 0) (fail e "syntax" "empty form ()"))
+    (else (check-list e want))))
+
+(defn check-dotted [e Sexp, want i64] -> Node             ; a.b.c when a is a local or a global
+  (def s (.s e))
+  (def n (str/len s))
+  (var i 1)
+  (while (and (< i n) (!= (str/byte-at s i) 46)) (inc! i))
+  (when (>= i (- n 1)) (return g-dummy))
+  (def head (str/slice s 0 i))
+  (def si (scope-find head))
+  (def d (if (< si 0) (resolve head c-mod e) -1))
+  (when (and (< si 0) (or (< d 0) (!= (.kind (at g-defs d)) D-GLOBAL))) (return g-dummy))
+  (var cur (if (>= si 0) (local-node si e) (global-node (.x (at g-defs d)) e)))
+  (while (< i n)
+    (var j (+ i 1))
+    (while (and (< j n) (!= (str/byte-at s j) 46)) (inc! j))
+    (set! cur (field-node cur (str/slice s (+ i 1) j) e))
+    (set! i j))
+  cur)
+
+(defn check-sym [e Sexp, want i64] -> Node
+  (def s (.s e))
+  (when (or (= s "true") (= s "false"))
+    (def n (node N-BOOL TY-BOOL e))
+    (set! (.x n) (if (= s "true") 1 0))
+    (return n))
+  (def si (scope-find s))
+  (when (>= si 0) (return (local-node si e)))
+  (def dn (check-dotted e want))
+  (when (> (.line dn) 0) (return dn))
+  (def d (resolve-vis s e))
+  (when (< d 0) (return (fail e "undefined_variable" (str "`" s "` is not defined"))))
+  (def df (at g-defs d))
+  (def k (.kind df))
+  (cond
+    ((= k D-CONST) (check-raw (relocate (kid (.sx df) 2) e) want))
+    ((= k D-GLOBAL) (global-node (.x df) e))
+    ((= k D-FN)
+     (if (> (.len (.tps df)) 0)
+         (do
+           (def targs (unbound (.len (.tps df))))
+           (when (= (ty-kind want) K-FN) (infer-from-fn-type df want targs))
+           (if (need-bound d targs e) (fnref (inst-fn d targs e) e) (node N-ERR TY-NEVER e)))
+         (fnref (inst-fn d (new (Vec i64)) e) e)))
+    ((= k D-VARIANT) (variant-node d e want))
+    (else (fail e "type_mismatch" (str "`" s "` is not a value")))))
+
+(defn infer-from-fn-type [df Def, want i64, targs (Vec i64)]
+  (def ps (kid (.sx df) 2))
+  (def ty (at g-tys want))
+  (var i 0)
+  (while (< (+ (* i 2) 1) (nkids ps))
+    (when (< i (.len (.args ty)))
+      (unify (kid ps (+ (* i 2) 1)) (at (.args ty) i) (.tps df) targs (.mod df)))
+    (inc! i)))
+
+(defn fnref [fi i64, e Sexp] -> Node
+  (def f (at g-fns fi))
+  (def n (node N-FNREF (fn-type (.ptys f) (.ret f)) e))
+  (set! (.x n) fi)
+  n)
+
+(defn global-node [gi i64, e Sexp] -> Node
+  (def g (at g-globals gi))
+  (when (= (.ty g) -1) (check-global gi))
+  (when (= (.ty g) -2)
+    (return (fail e "circular_global" (str "global `" (.name g) "` depends on itself"))))
+  (def n (node N-GLOBAL (.ty g) e))
+  (set! (.x n) gi)
+  n)
+
+(defn check-global [gi i64]
+  (def g (at g-globals gi))
+  (def df (at g-defs (.def g)))
+  (set! (.ty g) -2)
+  (def sv (save-ctx)) (def sfn c-fn) (def sl c-loop)
+  (def sn c-sn) (def ssi c-si) (def ssf c-sf)
+  (set! c-sn (new (Vec str))) (set! c-si (new (Vec i64))) (set! c-sf (new (Vec i64))) (set! c-loop 0)
+  (enter-ctx (.mod df) (new (Vec str)) (new (Vec i64)) -1)
+  (def fi (new-fn (str "init:" (.name g)) (.def g) (.mod df) (.sx g)))
+  (def f (at g-fns fi))
+  (set! c-fn fi)
+  (def b (check-val (.sx g) -1))
+  (def body (node1 N-DO (.ty b) (.sx g) b))
+  (set! (.body f) body) (set! (.ret f) (.ty b)) (set! (.done f) true)
+  (set! (.ty g) (.ty b)) (set! (.init g) fi)
+  (.push g-globorder gi)
+  (set! c-sn sn) (set! c-si ssi) (set! c-sf ssf) (set! c-fn sfn) (set! c-loop sl)
+  (load-ctx sv))
+
+(defn call-node [fi i64, args (Vec Node), e Sexp] -> Node
+  (def n (node N-CALL (.ret (at g-fns fi)) e))
+  (set! (.x n) fi)
+  (set! (.kids n) args)
+  n)
+(defn call1 [fi i64, a Node, e Sexp] -> Node
+  (def v (new (Vec Node))) (.push v a) (call-node fi v e))
+(defn call2 [fi i64, a Node, b Node, e Sexp] -> Node
+  (def v (new (Vec Node))) (.push v a) (.push v b) (call-node fi v e))
+(defn int-node [v i64, e Sexp] -> Node (def n (node N-INT TY-I64 e)) (set! (.x n) v) n)
+
+(defn check-vec [e Sexp, want i64] -> Node                ; [a b c]
+  (def et (if (and (>= want 0) (is-vec want)) (at (.args (at g-tys want)) 0) -1))
+  (def items (new (Vec Node)))
+  (var t et)
+  (for [i 0 (nkids e)]
+    (def x (check-val (kid e i) t))
+    (when (and (< t 0) (!= (.ty x) TY-NEVER)) (set! t (.ty x)))
+    (.push items x))
+  (when (< t 0) (return (fail e "cannot_infer" "an empty [] needs a type: (new (Vec i64))")))
+  (def vt (vec-type t))
+  (def mark (.len c-sn))
+  (def id (add-local "%vec" vt false e))
+  (def out (node1 N-DO vt e (mk-let id (call1 (method-inst vt "new") (int-node (nkids e) e) e) e)))
+  (def push (method-inst vt "push"))
+  (for [i 0 (.len items)] (.push (.kids out) (call2 push (mk-local id e) (at items i) e)))
+  (.push (.kids out) (mk-local id e))
+  (scope-pop mark)
+  out)
+
+;; --- calls -----------------------------------------------------------------------
+
+(defn check-args [fi i64, e Sexp, from i64, args (Vec Node)] -> bool
+  (def f (at g-fns fi))
+  (def have (+ (.len args) (- (nkids e) from)))
+  (when (!= have (.nparam f))
+    (err e "arity_mismatch" (str "`" (.name f) "` takes " (.nparam f) " argument(s), got " have))
+    (return false))
+  (for [i from (nkids e)] (.push args (check-val (kid e i) (at (.ptys f) (.len args)))))
+  true)
+
+;; (fn [A B] R) where A and B are known and R is not yet: enough to check a closure
+(defn params-type [e Sexp, tps (Vec str), out (Vec i64), m i64] -> i64
+  (when (or (not (head-is e "fn")) (not (ty-closed (kid e 1) tps out))) (return -1))
+  (def as (new (Vec i64)))
+  (for [i 0 (nkids (kid e 1))] (.push as (known-type (kid (kid e 1) i) tps out m)))
+  (fn-type as -1))
+
+;; generic call: args may start with an already checked receiver
+(defn check-generic [d i64, targs (Vec i64), e Sexp, from i64, args (Vec Node), want i64] -> Node
+  (def df (at g-defs d))
+  (def ps (kid (.sx df) 2))
+  (def hdr (.sx df))
+  (when (and (> want TY-VOID) (> (nkids hdr) 4) (is-sym (kid hdr 3) "->"))
+    (unify (kid hdr 4) want (.tps df) targs (.mod df)))
+  (def self (and (> (nkids ps) 0) (is-sym (kid ps 0) "self")))
+  (def np (if self (+ (/ (- (nkids ps) 1) 2) 1) (/ (nkids ps) 2)))
+  (def have (+ (.len args) (- (nkids e) from)))
+  (when (!= have np)
+    (return (fail e "arity_mismatch" (str "`" (.name df) "` takes " np " argument(s), got " have))))
+  (for [i from (nkids e)]
+    (def pi (.len args))
+    (def pe (kid ps (if self (* pi 2) (+ (* pi 2) 1))))
+    (def kt (known-type pe (.tps df) targs (.mod df)))
+    (def a (if (and (< kt 0) (head-is (kid e i) "fn")) (check-closure (kid e i) (params-type pe (.tps df) targs (.mod df))) (check-val (kid e i) kt)))
+    (when (< kt 0) (unify pe (.ty a) (.tps df) targs (.mod df)))
+    (.push args a))
+  (unless (need-bound d targs e) (return (node N-ERR TY-NEVER e)))
+  (when (and (= (.name df) "core/weak") (!= (ty-kind (at targs 0)) K-STRUCT)) ; here, the error points at the program and not at the library
+    (return (fail e "invalid_weak" (str "`weak` needs a struct, and this is a " (ty-name (at targs 0))))))
+  (def fi (inst-fn d targs e))
+  (for [i 0 (.len args)]
+    (def got (.ty (at args i)))
+    (def exp (at (.ptys (at g-fns fi)) i))
+    (when (and (!= got exp) (!= got TY-NEVER) (!= exp TY-NEVER))
+      (return (mismatch e exp got))))
+  (call-node fi args e))
+
+(defn check-call [d i64, e Sexp, want i64] -> Node
+  (def df (at g-defs d))
+  (def args (new (Vec Node)))
+  (when (> (.len (.tps df)) 0)
+    (return (check-generic d (unbound (.len (.tps df))) e 1 args want)))
+  (def fi (inst-fn d (new (Vec i64)) e))
+  (if (check-args fi e 1 args) (call-node fi args e) (node N-ERR TY-NEVER e)))
+
+(defn check-icall [f Node, e Sexp] -> Node
+  (when (!= (ty-kind (.ty f)) K-FN)
+    (when (= (.ty f) TY-NEVER) (return f))
+    (return (fail e "not_callable" (str "a value of type " (ty-name (.ty f)) " cannot be called"))))
+  (def ty (at g-tys (.ty f)))
+  (def n (node1 N-ICALL (.decl ty) e f))
+  (when (!= (- (nkids e) 1) (.len (.args ty)))
+    (return (fail e "arity_mismatch" (str "this function takes " (.len (.args ty)) " argument(s), got " (- (nkids e) 1)))))
+  (for [i 1 (nkids e)] (.push (.kids n) (check-val (kid e i) (at (.args ty) (- i 1)))))
+  n)
+
+(defn ext-index [d i64] -> i64
+  (def df (at g-defs d))
+  (when (>= (.x df) 0) (return (.x df)))
+  (def e (.sx df))
+  (def en (kid e 1))
+  (def x (Ext :name (.s (if (and (is-list en) (> (nkids en) 1)) (kid en 1) en)) :args (new (Vec i64)) :ret TY-VOID :variadic false
+              :std (.std (at g-mods (.mod df)))))
+  (def ps (kid e 2))
+  (for [i 0 (nkids ps)]
+    (if (is-sym (kid ps i) "&") (set! (.variadic x) true) (.push (.args x) (parse-type (kid ps i)))))
+  (when (> (nkids e) 4) (set! (.ret x) (parse-ret (kid e 4))))
+  (.push g-exts x)
+  (set! (.x df) (- (.len g-exts) 1))
+  (.x df))
+
+(defn check-extern [d i64, e Sexp] -> Node
+  (def xi (ext-index d))
+  (def x (at g-exts xi))
+  (def n (node N-EXT (if (= (.ret x) TY-I32) TY-I64 (.ret x)) e))
+  (set! (.x n) xi)
+  (set! (.kids n) (new (Vec Node)))
+  (def have (- (nkids e) 1))
+  (when (or (< have (.len (.args x))) (and (> have (.len (.args x))) (not (.variadic x))))
+    (return (fail e "arity_mismatch" (str "`" (.name x) "` takes " (.len (.args x)) " argument(s), got " have))))
+  (for [i 0 have]
+    (def pt (if (< i (.len (.args x))) (at (.args x) i) -1))
+    (.push (.kids n) (check-val (kid e (+ i 1)) (if (= pt TY-I32) TY-I64 pt))))
+  n)
+
+;; (Point :x 1 :y 2) or (Point 1 2)
+(defn check-struct-lit [d i64, given i64, e Sexp, want i64] -> Node
+  (def df (at g-defs d))
+  (when (and (.std (at g-mods (.mod df))) (not (.std (at g-mods c-mod))))
+    (return (fail e "private_field" (str "only the standard library can build a " (.name df) " from its fields; use its `new`"))))
+  (def fs (kid (.sx df) 2))
+  (def nf (/ (nkids fs) 2))
+  (def order (unbound nf))                                 ; field index -> argument position
+  (def n (nkids e))
+  (if (and (> n 1) (= (.tag (kid e 1)) S-KW))
+      (do
+        (var i 1)
+        (while (< i n)
+          (def k (kid e i))
+          (var fi -1)
+          (for [j 0 nf] (when (= (.s (kid fs (* j 2))) (.s k)) (set! fi j)))
+          (when (or (!= (.tag k) S-KW) (>= (+ i 1) n))
+            (return (fail k "syntax" "expected :field value pairs")))
+          (when (< fi 0) (return (fail k "unknown_field" (str "`" (.name df) "` has no field `" (.s k) "`"))))
+          (when (>= (at order fi) 0) (return (fail k "duplicate_field" (str "field `" (.s k) "` is given twice"))))
+          (set! (at order fi) (+ i 1))
+          (+= i 2)))
+      (do
+        (when (!= (- n 1) nf)
+          (return (fail e "arity_mismatch" (str "`" (.name df) "` has " nf " field(s), got " (- n 1)))))
+        (for [i 0 nf] (set! (at order i) (+ i 1)))))
+  (for [i 0 nf]
+    (when (< (at order i) 0)
+      (return (fail e "missing_field" (str "field `" (.s (kid fs (* i 2))) "` of `" (.name df) "` is not set")))))
+  (def targs (unbound (.len (.tps df))))
+  (def hint (if (>= given 0) given want))
+  (when (and (> hint TY-VOID) (= (ty-kind hint) K-STRUCT) (= (.decl (at g-tys hint)) d))
+    (for [i 0 (.len targs)] (set! (at targs i) (at (.args (at g-tys hint)) i))))
+  (def vals (new (Vec Node)))
+  (for [i 0 nf] (.push vals g-dummy))
+  ;; evaluate in source order, store in field order
+  (def pos (new (Vec i64)))
+  (for [p 1 n] (for [i 0 nf] (when (= (at order i) p) (.push pos i))))
+  (for [pi 0 (.len pos)]
+    (def i (at pos pi))
+    (def fe (kid fs (+ (* i 2) 1)))
+    (def kt (known-type fe (.tps df) targs (.mod df)))
+    (def v (check-val (kid e (at order i)) kt))
+    (when (< kt 0) (unify fe (.ty v) (.tps df) targs (.mod df)))
+    (set! (at vals i) v))
+  (unless (need-bound d targs e) (return (node N-ERR TY-NEVER e)))
+  (def t (inst-type d targs e))
+  (for [i 0 nf]
+    (def got (.ty (at vals i)))
+    (when (and (!= got (at (.fields (at g-tys t)) i)) (!= got TY-NEVER))
+      (return (mismatch (kid e (at order i)) (at (.fields (at g-tys t)) i) got))))
+  (def out (node N-NEW t e))
+  (set! (.kids out) vals)
+  (set! (.ids out) pos)
+  out)
+
+(defn variant-node [d i64, e Sexp, want i64] -> Node
+  (def df (at g-defs d))
+  (def ed (.x df))
+  (def tag (.y df))
+  (def v (.sx df))
+  (def np (if (is-list v) (- (nkids v) 1) 0))
+  (def have (if (is-list e) (- (nkids e) 1) 0))
+  (when (!= np have)
+    (return (fail e "arity_mismatch" (str "variant `" (.name df) "` takes " np " value(s), got " have))))
+  (def targs (unbound (.len (.tps df))))
+  (when (and (> want TY-VOID) (= (ty-kind want) K-ENUM) (= (.decl (at g-tys want)) ed))
+    (for [i 0 (.len targs)] (set! (at targs i) (at (.args (at g-tys want)) i))))
+  (def out (node N-VARIANT TY-NEVER e))
+  (set! (.kids out) (new (Vec Node)))
+  (set! (.x out) tag)
+  (for [i 0 np]
+    (def pe (kid v (+ i 1)))
+    (def kt (known-type pe (.tps df) targs (.mod df)))
+    (def a (check-val (kid e (+ i 1)) kt))
+    (when (< kt 0) (unify pe (.ty a) (.tps df) targs (.mod df)))
+    (.push (.kids out) a))
+  (unless (need-bound ed targs e) (return (node N-ERR TY-NEVER e)))
+  (set! (.ty out) (inst-type ed targs e))
+  out)
+
+;; --- fields and methods ------------------------------------------------------------
+
+(defn field-index [t i64, name str] -> i64
+  (when (!= (ty-kind t) K-STRUCT) (return -1))
+  (def ty (at g-tys t))
+  (for [i 0 (.len (.fnames ty))] (when (= (at (.fnames ty) i) name) (return i)))
+  -1)
+
+(defn field-node [obj Node, name str, e Sexp] -> Node
+  (def t (.ty obj))
+  (when (= t TY-NEVER) (return obj))
+  (when (= name "drop")
+    (return (fail e "invalid_drop" "drop runs automatically, also for the values inside a value; use (take x) to release a local early")))
+  (when (and (= t TY-STR) (= name "len")) (return (node1 N-STRLEN TY-I64 e obj)))
+  (def i (field-index t name))
+  (when (>= i 0)
+    (def n (node1 N-FIELD (at (.fields (at g-tys t)) i) e obj))
+    (set! (.x n) i)
+    (return n))
+  (def fi (if (>= (method-def t name) 0) (method-inst t name) -1))
+  (when (and (>= fi 0) (= (.nparam (at g-fns fi)) 1)) (return (call1 fi obj e)))
+  (fail e "unknown_field" (str (ty-name t) " has no field or method `" name "`")))
+
+(defn check-dot [e Sexp, want i64] -> Node
+  (def name (str/slice (.s (kid e 0)) 1 (str/len (.s (kid e 0)))))
+  (when (< (nkids e) 2) (return (fail e "syntax" (str "expected (." name " object ...)"))))
+  (def obj (check-val (kid e 1) -1))
+  (def t (.ty obj))
+  (when (= t TY-NEVER) (return obj))
+  (when (= (nkids e) 2) (return (field-node obj name e)))
+  (def d (method-def t name))
+  (when (< d 0)
+    (when (and (>= (field-index t name) 0) (= (ty-kind (at (.fields (at g-tys t)) (field-index t name))) K-FN))
+      (def f (field-node obj name e))                      ; call a function held in a field
+      (def k (new (Vec Sexp)))
+      (for [i 1 (nkids e)] (.push k (kid e i)))
+      (return (check-icall f (mk-list e k))))
+    (return (fail e "unknown_method" (str (ty-name t) " has no method `" name "`"))))
+  (def args (new (Vec Node)))
+  (.push args obj)
+  (def df (at g-defs d))
+  (def own (.args (at g-tys t)))
+  (if (> (.len (.tps df)) (.len own))
+      (do (def targs (unbound (.len (.tps df))))
+          (for [i 0 (.len own)] (set! (at targs i) (at own i)))
+          (check-generic d targs e 2 args want))
+      (do (def fi (inst-fn d own e))
+          (if (check-args fi e 2 args) (call-node fi args e) (node N-ERR TY-NEVER e)))))

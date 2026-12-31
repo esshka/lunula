@@ -1,0 +1,7 @@
+;; Makes and frees 3M short strings.
+(defn main []
+  (var total 0)
+  (for [i 0 3000000]
+    (def s (str "item-" i ":" (* i 7)))
+    (+= total (.len s)))
+  (println total))

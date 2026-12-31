@@ -1,0 +1,172 @@
+# Changelog
+
+This file lists the changes that a user of Lunula can see. The entries up to 0.4.1 use the old name, Lichor.
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+[docs/RELEASING.md](docs/RELEASING.md) gives the version rules.
+
+## [Unreleased]
+
+The language has a new name: Lichor is Lunula now. The prover knows more: fields of structs, and functions of any size. If you come from 0.4.1:
+
+- The command is `lunula`, and source files end with `.lun`. Rename your files: the compiler does not look for `.lic` modules.
+- Environment variables start with `LUNULA_`, for example `LUNULA_HOME` and `LUNULA_BACKEND`.
+- A wasm module imports `env.lunula_write` and `env.lunula_dom`. The browser compiler is `web/lunula.js`, with the class `Lunula`.
+- `:ensures` on a function that returns nothing was ignored. Now it is proved, so a false one does not compile.
+
+### Added
+
+- The prover follows fields: `(< i p.n)` and `(.len p.items)` prove indexes, and contracts can use them, also `result.n`.
+- A function with more than 43 integer variables keeps its proofs. Before, the prover did not look at the later ones.
+- A failed proof says what is known and which fact is missing.
+- `Map.entry` promises an index into `vals`, so `(at m.vals e)` needs no check.
+- Contracts can use `*`. The length that a call promises is known when you pass its result to another call.
+- All programs in `bench/` compile with `--strict`.
+- `lunula fmt a.lun src/` formats files and folders. It sets the indentation and the spaces, and keeps line breaks, comments and strings.
+  `lunula fmt --check` changes nothing: it names the files that differ, and its status is 1.
+- `make web` also makes a home page, `build/web/home.html`, where the compiler runs three programs that it refuses. The tutorial has the same look.
+
+### Changed
+
+- After a `push`, the prover still knows how long the other containers are at least.
+- A search such as `(while (and (<= i hi) (< (at v i) x)) (inc! i))` tests four elements at a time, like one with an index check.
+
+## [0.4.1] - 2026-12-31
+
+The prover of 0.4.0 and earlier could remove an index check that was necessary. Build your programs again with this version.
+A program that compiles with 0.4.0 can now need one more test at such a place.
+
+### Fixed
+
+- A check was removed if the index or a later argument gave the container variable a new value: `(at v (do (set! v w) 3))` and
+  `(.push v (do (set! v w) 3))`.
+- A check was removed if C code can call back into the program and change the container. This is possible if the program gives the address of a
+  function to C, and in wasm modules that call an `extern` of your page.
+
+## [0.4.0] - 2026-12-31
+
+Lichor hides fewer errors: failed tests are counted, an ignored `Result` is an error, and each native build checks its own releases. If you come
+from 0.3.0:
+
+- A call that gives a `Result`, and whose value nobody uses, does not compile now. Handle it with `match` or `try!`, or write `(ignore (save))`.
+- `lichor test f.lic a b` ran `f.lic` with the arguments `a` and `b`. Now `a` and `b` are more files or folders with tests.
+- A test cannot use what an earlier test left in a global: each one starts from the beginning.
+- If your own page runs the tests of a wasm module: it has no `main` for them now. Each test is an export with the name `test:NUMBER:NAME`.
+
+### Added
+
+- `lichor test` runs several files and folders: `lichor test a.lic src/`. It counts the failed tests.
+- `(ignore e)` runs `e` and forgets its value.
+- Each native build checks the releases that the compiler made. If a value is released two times or used after its release, the build stops with
+  the function and the place, and no wrong program is written. This costs about 2% of the build time.
+
+### Changed
+
+- A `Result` that nobody uses is an error: `unused_result`. Use `match` or `try!`, or say `(ignore e)`.
+- Each test is a run of its own. So a failure or a crash does not stop the other tests, and each test starts with new globals.
+- `lichor test` fails if there is no test to run. Before, `lichor test .` was a success and ran nothing.
+
+## [0.3.0] - 2026-12-31
+
+You can learn Lichor in a browser now, and a tree whose nodes know their parent goes away. If you come from 0.2.0:
+
+- Your own page for a `std/ui` program: `web/index.html` is the tutorial now. Use `web/app.html`.
+
+### Added
+
+- `(weak x)`: a reference that does not own its value. `(.get w)` gives `Some` as long as somebody owns the value, then `None`. So a tree whose
+  nodes know their parent goes away. `(new (Weak T))` refers to nothing.
+- `raw/ref` and `raw/side`, which `weak` is made of.
+- A [tutorial](docs/TUTORIAL.md) from the first line to a program with a proved contract. `make web` makes a page of it, with an editor in color and a
+  console. The compiler itself runs in this page as WebAssembly. The release archives have the page in `web/`.
+
+### Changed
+
+- A program for wasm32 prints why it stops, with the place, as a native one does. Before, it only trapped.
+- `web/index.html` is the tutorial now. The page for your own `std/ui` programs is `web/app.html`.
+- A program that reads files compiles for wasm32. Its host must have the C functions behind `std/fs`, as `web/lichor.js` does.
+
+## [0.2.0] - 2026-12-31
+
+Native programs on ARM64 need no LLVM and run faster, effects are new, and a value goes away with everything in it. If you come from 0.1.1:
+
+- Remove each `.drop` call. The fields of a value go away by themselves.
+- Look at your own `drop` methods: they now also run for values inside other values, and when a field or an element gets a new value.
+- If your own container keeps values behind a `Ptr`, take them back in its `drop` with `raw/take`.
+- Do not store numbers from `hash/mix` and `hash/of-str` between versions: they changed.
+
+### Added
+
+- A native backend with no LLVM, for macOS and Linux on ARM64. It writes the program file and its signature itself, so no command needs
+  `clang` there. `LICHOR_BACKEND=own` or `llvm` selects a backend.
+- An optimizer for this backend: loops that do several trips at once, searches without branches, recursion to loops, fields in registers,
+  closures that are copied into the code that calls them, and more. On Apple silicon, all programs in `bench/` are faster than in Rust.
+- `(.entry m k d)` gives the place of a key in `m.vals` and adds the key if it is new: one search to change a value.
+- `(.swap v i j)` and `(.swap-remove v i)` for `Vec`.
+- `raw/ctz` counts the zero bits below the lowest 1.
+- [Effects](docs/LANGUAGE.md#effects): `defeffect`, `handle` and `resume` in `std/effect`. A function asks, and its caller
+  answers, continues later, or stops it. Generators, early exit, tasks and test doubles are normal code. Not for wasm32 yet.
+- `defcap` declares a capability of your own, and `:gives` says that a function provides it.
+- A closure that goes directly to a function needs no parameter types: `(.map xs (fn [x] (* x 2)))`.
+- `become` works in closures, with function values, and in functions that return nothing.
+- `-> never` for a function that does not return.
+- `sys/host` and `fs/write-program`. `lichor build --emit-mir` shows the middle form of the compiler, and `--emit-mir-opt` its optimized form.
+
+### Changed
+
+- Values go away with their last owner, and everything in them does too: elements of a `Vec`, fields, captured values, old values of a field or
+  a global. Before, a program kept all values that were stored somewhere. So a `drop` of your own now runs also for values inside other values.
+- `.drop` cannot be called any more, not even on a field in your own `drop`: the fields go away by themselves.
+- In your own container, use `raw/take` to take a value back from the memory behind a `Ptr`; `raw/ref?` tells if it is necessary.
+- `Map` is faster and needs less memory. The hash of a key is different, so numbers from `hash/mix` and `hash/of-str` changed.
+- Small blocks come from our own allocator in programs from the native backend. Do not give memory from `core/mem-alloc` to C code that
+  calls `free`.
+- `sort/by` and `sort/natural` are faster. If the comparison changes the `Vec`, the program stops.
+- A string has less than 4 GB.
+- `str/split`, `str/index-of`, and comparing and hashing strings are faster.
+- Native programs that use struct fields in loops are faster: `bench/nbody.lic` takes about a quarter of the time.
+- To build Lichor from source on ARM64, any C compiler is sufficient.
+
+### Fixed
+
+- A function with more than 8 parameters could crash in a release build, because of an error in LLVM.
+
+## [0.1.1] - 2026-12-30
+
+This version closes holes in the checks. Some programs that compiled before are now refused:
+
+- `.drop` on a field works only inside a `drop` method. Elsewhere, use `take`.
+- A function with `:with` that uses a `Ptr` needs `ffi/Raw`.
+- A library type such as `Vec` cannot be built from its fields. Use `new`.
+
+### Fixed
+
+- A `drop` that changes the length of a shared `Vec` or `Bytes` no longer leads to a wrong proof.
+- `:with` counts what a `drop` does, and each use of a `Ptr`.
+- Report a use after `take` when the loop goes on with `continue`. Before, the program crashed.
+- Do not free a value when its `drop` stores `self`.
+- Refuse `.drop` outside a `drop` method, and a library type built from its fields.
+- A file reached with `(use std/../...)` is not trusted as a part of the library.
+- Create a global before an initializer runs a `drop` that uses it.
+
+## [0.1.0] - 2026-12-30
+
+### Added
+
+- The language: static types with inference, generics, enums with exhaustive `match`, closures, modules, macros, inline tests, guaranteed tail calls.
+- The verifier: `:requires`, `:ensures`, `--strict` and `--paranoid`.
+- Capabilities with `:with`, and `lichor audit`.
+- Memory without a garbage collector: ownership, move checking, `drop`.
+- Native output through LLVM, and standalone `wasm32` output with a browser host.
+- The commands `run`, `watch`, `build`, `test`, `check`, `verify`, `audit`, `expand` and `repl`.
+- The standard library: `str fs sys time math json sort hash crypto enc net ui lisp hot`.
+- `lisp`, a dynamic Lisp with a REPL and hot reload, also embeddable in compiled programs.
+
+- [A page of error codes](docs/ERRORS.md), each with a small program that shows it and a fix.
+- `fs/real-path`.
+
+### Fixed
+
+- Find `std/` when `lichor` starts through a symlink.
+- Report a contract that the prover does not support in each function. Before, a function with a simple body gave no error.
+- Find a nested `include` next to the file that names it, not next to the module.
+- Refuse `lichor build f.lic -o` with no file name.

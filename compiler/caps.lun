@@ -1,0 +1,151 @@
+;; caps.lun — transitive capability checking for `:with [...]`, and effects that need a handler.
+;;
+;; A closure counts where it is made, because after that nobody can say where it runs. One thing is
+;; known: if a function calls its parameter only where some effects have a handler, a closure given
+;; to it does not need them. `lm` holds these effects for each local that holds a function.
+
+(defn fn-short [name str] -> str
+  (if (str/starts-with name "main/") (str/slice name 5 (str/len name)) name))
+
+(defn node-eff [f Fn, n Node, give i64] -> i64             ; give: effects that the receiver of a function value provides
+  (def k (.k n))
+  (cond
+    ((= k N-CALL) (.eff (at g-fns (.x n))))
+    ((or (= k N-FNREF) (= k N-CLOS)) (bit-and (.eff (at g-fns (.x n))) (bit-not (bit-and give C-USER))))
+    ((= k N-GLOBAL) (.eff (at g-fns (.init (at g-globals (.x n))))))
+    ((= k N-ICALL) C-IND)
+    ((and (not (.std f))
+          (or (= k N-EXT) (= k N-LOAD) (= k N-STORE) (= k N-COPY) (= k N-FILL) (= k N-SWITCH) (= (.ty n) TY-PTR)))
+     C-RAW)
+    (else 0)))
+
+(defn given-to [f Fn, n Node, i i64] -> i64                ; what the place of part i of n provides to a function value
+  (cond ((= (.k n) N-CALL) (at (.lm (at g-fns (.x n))) i))
+        ((= (.k n) N-LET) (at (.lm f) (.x n)))
+        (else 0)))
+(defn given-in [n Node, i i64] -> i64                      ; the effects that have a handler while part i of n runs
+  (if (and (= i 0) (= (.k n) N-CALL)) (.gives (at g-fns (.x n))) 0))
+
+(defn release-eff [] -> i64
+  (var bits 0)
+  (for [i 0 (.len rel-ty)] (set! bits (bit-or bits (hook-bits (at rel-ty i)))))
+  bits)
+(defn eff-walk [f Fn, n Node, give i64] -> i64
+  (var bits (node-eff f n give))
+  (releases f n)
+  (set! bits (bit-or bits (release-eff)))
+  (for [i 0 (.len (.kids n))]
+    (set! bits (bit-or bits (bit-and (eff-walk f (nk n i) (given-to f n i)) (bit-not (given-in n i))))))
+  bits)
+
+(var cap-again false)
+(defn meet [f Fn, id i64, m i64]                           ; one more place that uses the function in this local
+  (def old (at (.lm f) id))
+  (when (!= (bit-and old m) old) (set! (at (.lm f) id) (bit-and old m)) (set! cap-again true)))
+(defn meet-walk [f Fn, n Node, m i64]                      ; m: the effects that have a handler here
+  (def k (.k n))
+  (when (and (= k N-LOCAL) (= (ty-kind (.ty n)) K-FN)) (meet f (.x n) m))
+  (when (= k N-CLOS)
+    (def c (at g-fns (.x n)))
+    (for [j 0 (.len (.capo c))] (meet f (at (.capo c) j) (bit-or m (at (.lm c) (at (.capi c) j))))))
+  (for [i 0 (.len (.kids n))]
+    (def x (nk n i))
+    (def m2 (bit-or m (given-in n i)))
+    (meet-walk f x (if (or (= (.k x) N-LOCAL) (= (.k x) N-CLOS)) (bit-or m2 (given-to f n i)) m2))))
+
+(var cap-root false)                                       ; checking code that nothing in the program calls
+(defn cap-over [f Fn, n Node, eff i64, allow i64, who i64] ; who: the function that needs it, or -1
+  (def over (bit-and eff (bit-not allow)))
+  (def name (if (>= who 0) (str "`" (fn-short (.name (at g-fns who))) "`") "this"))
+  (cond
+    ((= over 0) (do))
+    (cap-root (diag (.file n) (.line n) (.col n) "unhandled_effect" (str name " needs a handler for " (cap-names over))))
+    (else
+     (diag (.file n) (.line n) (.col n) "capability_violation"
+           (str "`" (fn-short (.name f)) "` is declared :with [" (cap-names (.caps f)) "] but " name " needs " (cap-names over))))))
+
+(defn cap-release [f Fn, n Node, allow i64]
+  (for [i 0 (.len rel-ty)]
+    (def hs (at hd-hooks (at rel-ty i)))
+    (for [j 0 (.len hs)] (cap-over f n (.eff (at g-fns (at hs j))) allow (at hs j)))))
+(defn cap-check [f Fn, n Node, give i64, allow i64]
+  (cap-over f n (node-eff f n give) allow (if (or (= (.k n) N-CALL) (= (.k n) N-FNREF)) (.x n) -1))
+  (releases f n)
+  (cap-release f n allow)
+  (for [i 0 (.len (.kids n))] (cap-check f (nk n i) (given-to f n i) (bit-or allow (given-in n i)))))
+(defn cap-check-fn [f Fn, allow i64]
+  (end-releases f)
+  (cap-release f (.body f) allow)
+  (cap-check f (.body f) 0 allow))
+(defn check-root [fi i64] (when (>= fi 0) (cap-check-fn (at g-fns fi) (bit-not C-USER))))
+
+(defn analyze-caps []
+  (for [i 0 (.len g-fns)]
+    (def f (at g-fns i))
+    (for [j 0 (.len (.locals f))] (.push (.lm f) -1)))
+  (set! cap-again true)
+  (while cap-again
+    (set! cap-again false)
+    (for [i 0 (.len g-fns)]
+      (def f (at g-fns i))
+      (meet-walk f (.body f) 0)
+      (end-releases f)
+      (def e (if (>= (.perf f) 0) (.perf f) (bit-or (release-eff) (eff-walk f (.body f) 0))))
+      (when (!= e (.eff f)) (set! (.eff f) e) (set! cap-again true))))
+  (for [i 0 (.len g-fns)]
+    (def f (at g-fns i))
+    (when (>= (.caps f) 0) (cap-check-fn f (.caps f))))
+  (set! cap-root true)
+  (check-root (.get-or g-fnkey "main/main" -1))
+  (check-root (.get-or g-fnkey "main/tick" -1))
+  (for [i 0 (.len g-tests)] (check-root (.fun (at g-tests i))))
+  (for [i 0 (.len g-globals)] (check-root (.init (at g-globals i)))))
+
+;; --- global initialization order -----------------------------------------------
+;; Constants first, then each global after every global its initializer can
+;; reach, including through the functions it calls.
+
+(var go-out (new (Vec i64)))
+(var go-gseen (new (Vec bool)))
+(var go-fseen (new (Vec bool)))
+
+(defn const-init [gi i64] -> bool
+  (def b (.body (at g-fns (.init (at g-globals gi)))))
+  (def k (.k (nk b (- (.len (.kids b)) 1))))
+  (and (= (.len (.kids b)) 1) (or (= k N-INT) (= k N-FLT) (= k N-BOOL) (= k N-NULL) (= k N-STR))))
+
+(defn go-fn [fi i64]
+  (unless (at go-fseen fi)
+    (set! (at go-fseen fi) true)
+    (end-releases (at g-fns fi))
+    (go-releases)
+    (go-node (at g-fns fi) (.body (at g-fns fi)))))
+(defn go-releases []
+  (def ts rel-ty)
+  (set! rel-ty (new (Vec i64)))                            ; go-fn uses it again
+  (for [i 0 (.len ts)]
+    (def hs (at hd-hooks (at ts i)))
+    (for [j 0 (.len hs)] (go-fn (at hs j)))))
+(defn go-node [f Fn, n Node]
+  (def k (.k n))
+  (cond ((= k N-GLOBAL) (go-global (.x n)))
+        ((or (= k N-CALL) (= k N-FNREF) (= k N-CLOS)) (go-fn (.x n)))
+        (else (do)))
+  (releases f n)
+  (go-releases)
+  (for [i 0 (.len (.kids n))] (go-node f (nk n i))))
+(defn go-global [gi i64]
+  (when (at go-gseen gi) (return))
+  (set! (at go-gseen gi) true)
+  (def f (at g-fns (.init (at g-globals gi))))
+  (go-node f (.body f))
+  (.push go-out gi))
+
+(defn order-globals []
+  (for [i 0 (.len g-globals)] (.push go-gseen false))
+  (for [i 0 (.len g-fns)] (.push go-fseen false))
+  (for [i 0 (.len g-globorder)]
+    (def g (at g-globorder i))
+    (when (const-init g) (set! (at go-gseen g) true) (.push go-out g)))
+  (for [i 0 (.len g-globorder)] (go-global (at g-globorder i)))
+  (set! g-globorder go-out))

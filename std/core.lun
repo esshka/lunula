@@ -1,0 +1,657 @@
+;; core.lun — always loaded. Memory, containers, printing and the core macros.
+;; Everything here is ordinary Lunula and compiles for native and wasm32.
+
+;; ============================================================================
+;; Macros
+;; ============================================================================
+
+(defmacro when [c & body] `(if ~c (do ~@body)))
+(defmacro unless [c & body] `(if (not ~c) (do ~@body)))
+(defmacro cond [& clauses]
+  (if (empty? clauses)
+      `(do)
+      (let [c (first clauses)]
+        (cond ((= (first c) 'else) `(do ~@(rest c)))
+              ((empty? (rest clauses)) `(if ~(first c) (do ~@(rest c))))
+              (else `(if ~(first c) (do ~@(rest c)) (cond ~@(rest clauses))))))))
+(defmacro += [p v] `(set! ~p (+ ~p ~v)))
+(defmacro -= [p v] `(set! ~p (- ~p ~v)))
+(defmacro *= [p v] `(set! ~p (* ~p ~v)))
+(defmacro inc! [p] `(set! ~p (+ ~p 1)))
+(defmacro dec! [p] `(set! ~p (- ~p 1)))
+
+;; (-> x (f a) .len) threads x as the first argument; ->> as the last
+(defmacro -> [x & steps]
+  (reduce (fn [acc s] (if (list? s) `(~(first s) ~acc ~@(rest s)) `(~s ~acc))) x steps))
+(defmacro ->> [x & steps]
+  (reduce (fn [acc s] (if (list? s) `(~@s ~acc) `(~s ~acc))) x steps))
+
+(defmacro dotimes [b & body] `(for [~(first b) 0 ~(second b)] ~@body))
+
+;; (each [x xs] ...) or (each [i x xs] ...)
+(defmacro each [b & body]
+  (if (= (count b) 3)
+      `(let [xs# ~(nth b 2)] (for [~(first b) 0 (.len xs#)] (def ~(second b) (at xs# ~(first b))) ~@body))
+      `(let [xs# ~(second b)] (for [i# 0 (.len xs#)] (def ~(first b) (at xs# i#)) ~@body))))
+
+(defmacro doto [x & calls]
+  `(let [v# ~x] ~@(map (fn [c] `(~(first c) v# ~@(rest c))) calls) v#))
+
+(defmacro assert= [a b] `(assert (= ~a ~b)))
+(defmacro min [a b] `(let [a# ~a b# ~b] (if (< b# a#) b# a#)))
+(defmacro max [a b] `(let [a# ~a b# ~b] (if (> b# a#) b# a#)))
+(defmacro abs [a] `(let [a# ~a] (if (< a# (- a# a#)) (- a#) a#)))
+(defmacro swap! [a b] `(let [t# ~a] (set! ~a ~b) (set! ~b t#)))
+
+;; (ignore e): run e and forget its value, also if it is a Result
+(defmacro ignore [e] `(let [x# ~e] (do)))
+;; (try! e): unwrap an Ok/Some, or return the Err/None from this function
+(defmacro try! [e] `(match ~e ((Ok v#) v#) ((Err x#) (return (Err x#)))))
+(defmacro some! [e] `(match ~e ((Some v#) v#) (None (return None))))
+
+;; ============================================================================
+;; Memory
+;; ============================================================================
+
+(extern malloc [i64] -> Ptr)
+(extern free [Ptr])
+(extern realloc [Ptr i64] -> Ptr)
+(extern write [i32 Ptr i64] -> i64)
+(extern exit [i32])
+(extern lunula_write [i32 Ptr i64])      ; wasm import, only when a program prints
+
+(defn mem-alloc [n i64] -> Ptr
+  (when (or (< n 0) (> n 1152921504606846976)) (panic "allocation size out of range"))
+  (if-target wasm32 (wasm-alloc n)
+    (do (def p (malloc n))
+        (when (= p (raw/null)) (panic "out of memory"))
+        p)))
+(defn mem-free [p Ptr] (if-target wasm32 (wasm-free p) (free p)))
+(defn mem-realloc [p Ptr, old i64, n i64] -> Ptr
+  (if-target wasm32
+    (do (def q (wasm-alloc n))
+        (unless (= p (raw/null))
+          (raw/copy q p (if (< old n) old n))
+          (wasm-free p))
+        q)
+    (do (def q (realloc p n))
+        (when (= q (raw/null)) (panic "out of memory"))
+        q)))
+
+(include "core/heap.lun")
+
+;; ============================================================================
+;; Strings: [length, 4 bytes][number of owners, 4 bytes][bytes][NUL]
+;; ============================================================================
+
+(defn cstr [s str] -> Ptr (raw/add (as Ptr s) 8))
+
+;; a string of n bytes with undefined content; fill it before sharing it
+(defn str-alloc [n i64] -> str
+  (def p (mem-alloc (+ n 9)))
+  (str-head p n)
+  (raw/store8 p (+ n 8) 0)
+  (as str p))
+(defn str-head [p Ptr, n i64]                              ; a new string of n bytes with one owner
+  (def k (bit-and n 4294967295))
+  (when (!= k n) (panic "a string has less than 4 GB"))
+  (raw/store32 p 0 k)
+  (raw/store32 p 4 1))
+
+(defn str-from [p Ptr, n i64] -> str
+  (def s (str-alloc n))
+  (copy-bytes (cstr s) p n)
+  s)
+(defn str-dup [s str] -> str (str-from (cstr s) (.len s)))
+
+(defn copy-bytes [to Ptr, from Ptr, n i64]                 ; raw/copy, without a call if there are few bytes
+  (cond
+    ((> n 16) (raw/copy to from n))
+    ((>= n 8)                                              ; the first and the last 8 bytes, which can overlap
+     (def a (raw/load i64 from 0)) (def b (raw/load i64 from (- n 8)))
+     (raw/store to 0 a) (raw/store to (- n 8) b))
+    ((>= n 4)
+     (def a (raw/load32 from 0)) (def b (raw/load32 from (- n 4)))
+     (raw/store32 to 0 a) (raw/store32 to (- n 4) b))
+    ((> n 0)
+     (def a (raw/load8 from 0)) (def b (raw/load8 from (>> n 1))) (def c (raw/load8 from (- n 1)))
+     (raw/store8 to 0 a) (raw/store8 to (>> n 1) b) (raw/store8 to (- n 1) c))))
+
+(defn mem= [a Ptr, b Ptr, n i64] -> bool
+  (when (< n 8)
+    (when (>= n 4)
+      (return (and (= (raw/load32 a 0) (raw/load32 b 0)) (= (raw/load32 a (- n 4)) (raw/load32 b (- n 4))))))
+    (for [i 0 n] (when (!= (raw/load8 a i) (raw/load8 b i)) (return false)))
+    (return true))
+  (var i 0)
+  (while (< (+ i 8) n)
+    (when (!= (raw/load i64 a i) (raw/load i64 b i)) (return false))
+    (+= i 8))
+  (= (raw/load i64 a (- n 8)) (raw/load i64 b (- n 8))))   ; the last 8 bytes, which can overlap
+
+(defn find-byte [p Ptr, from i64, n i64, c i64] -> i64     ; the first place of the byte c in from..n, or n; 8 bytes at a time
+  (var i from)
+  (def all (* c 72340172838076673))                        ; c in each byte
+  (while (<= (+ i 8) n)
+    (def x (bit-xor (raw/load i64 p i) all))               ; now look for a byte 0
+    (def hit (bit-and (- x 72340172838076673) (bit-and (bit-not x) -9187201950435737472)))
+    (when (!= hit 0) (return (+ i (>> (raw/ctz hit) 3))))
+    (+= i 8))
+  (while (< i n) (when (= (raw/load8 p i) c) (return i)) (inc! i))
+  n)
+(defn str= [a str, b str] -> bool
+  (and (= (.len a) (.len b)) (mem= (cstr a) (cstr b) (.len a))))
+(defn str-compare [a str, b str] -> i64
+  (def n (if (< (.len a) (.len b)) (.len a) (.len b)))
+  (for [i 0 n]
+    (def d (- (at a i) (at b i)))
+    (when (!= d 0) (return d)))
+  (- (.len a) (.len b)))
+
+(defn hash-i64 [x i64] -> i64                              ; the high half is the best one
+  (def a (* (bit-xor x (>>> x 32)) -7046029254386353131))
+  (bit-xor a (>>> a 32)))
+(defn hash-str [s str] -> i64
+  (def p (cstr s))
+  (def n (.len s))
+  (var h (+ n 1))
+  (when (< n 8)
+    (def w (cond ((>= n 4) (bit-or (raw/load32 p 0) (<< (raw/load32 p (- n 4)) 32)))
+                 ((> n 0) (bit-or (raw/load8 p 0) (<< (raw/load8 p (>> n 1)) 8) (<< (raw/load8 p (- n 1)) 16)))
+                 (else 0)))
+    (return (hash-i64 (bit-xor (<< h 56) w))))
+  (var i 0)
+  (while (< (+ i 8) n)
+    (set! h (* (bit-xor h (raw/load i64 p i)) -7046029254386353131))
+    (set! h (bit-xor h (>>> h 32)))
+    (+= i 8))
+  (hash-i64 (bit-xor h (raw/load i64 p (- n 8)))))
+
+;; ============================================================================
+;; Vec, Bytes, StringBuilder
+;;
+;; The compiler releases the fields of a struct. What is behind a `Ptr` is the work of `drop`: `raw/store` gives
+;; a value to the memory, and `raw/take` gives it back. Elements that only change their place are moved as i64.
+;; ============================================================================
+
+(defstruct (Vec T) [data Ptr, len i64, cap i64])
+(impl (Vec T)
+  (defn new [cap i64] -> (Vec T) :ensures (= (.len result) 0)
+    (when (> cap 144115188075855872) (panic "allocation size out of range"))
+    (Vec :data (if (> cap 0) (mem-alloc (* cap 8)) (raw/null)) :len 0 :cap (if (> cap 0) cap 0)))
+  (defn grow [self]
+    (def n (if (< (.cap self) 4) 8 (* (.cap self) 2)))
+    (set! (.data self) (mem-realloc (.data self) (* (.cap self) 8) (* n 8)))
+    (set! (.cap self) n))
+  (defn push [self, x T]
+    (when (= (.len self) (.cap self)) (.grow self))
+    (def n (.len self))
+    (raw/store (.data self) (* n 8) x)
+    (set! (.len self) (+ n 1)))
+  ;; :strict-requires is proved under --strict; otherwise these check when they run
+  (defn pop [self] -> T :strict-requires (> (.len self) 0)
+    (def n (- (.len self) 1))
+    (when (< n 0) (panic "pop from an empty Vec"))
+    (set! (.len self) n)
+    (raw/take T (.data self) (* n 8)))
+  (defn last [self] -> T :strict-requires (> (.len self) 0) (at self (- (.len self) 1)))
+  (defn clear [self] (if (raw/ref? T) (.truncate self 0) (set! (.len self) 0)))
+  (defn truncate [self, n i64]
+    (when (and (>= n 0) (< n (.len self)))
+      (if (raw/ref? T)
+          (while (> (.len self) n) (.pop self))
+          (set! (.len self) n))))
+  (defn insert [self, i i64, x T] :strict-requires (and (>= i 0) (<= i (.len self)))
+    (when (or (< i 0) (> i (.len self))) (panic "Vec.insert index out of range"))
+    (.push self x)
+    (def d (.data self)) (def n (- (.len self) 1))
+    (def new (raw/load i64 d (* n 8)))
+    (raw/copy (raw/add d (+ (* i 8) 8)) (raw/add d (* i 8)) (* (- n i) 8))
+    (raw/store d (* i 8) new))
+  (defn remove [self, i i64] -> T :strict-requires (and (>= i 0) (< i (.len self)))
+    (at self i)                                            ; checks i
+    (def x (raw/take T (.data self) (* i 8)))
+    (raw/copy (raw/add (.data self) (* i 8)) (raw/add (.data self) (+ (* i 8) 8)) (* (- (.len self) 1 i) 8))
+    (set! (.len self) (- (.len self) 1))
+    x)
+  (defn swap-remove [self, i i64] -> T :strict-requires (and (>= i 0) (< i (.len self))) ; the last element takes its place
+    (at self i)
+    (def x (raw/take T (.data self) (* i 8)))
+    (def n (- (.len self) 1))
+    (raw/store (.data self) (* i 8) (raw/load i64 (.data self) (* n 8)))
+    (set! (.len self) n)
+    x)
+  (defn swap [self, i i64, j i64] :strict-requires (and (>= i 0) (< i (.len self)) (>= j 0) (< j (.len self)))
+    (at self i) (at self j)
+    (def d (.data self))
+    (def x (raw/load i64 d (* i 8)))
+    (raw/store d (* i 8) (raw/load i64 d (* j 8)))
+    (raw/store d (* j 8) x))
+  (defn reverse [self]
+    (var i 0) (var j (- (.len self) 1))
+    (while (< i j)
+      (.swap self i j)
+      (inc! i) (dec! j)))
+  (defn (map U) [self, f (fn [T] U)] -> (Vec U)
+    (def out (new (Vec U) (.len self)))
+    (for [i 0 (.len self)] (.push out (f (at self i))))
+    out)
+  (defn filter [self, f (fn [T] bool)] -> (Vec T)
+    (def out (new (Vec T) 8))
+    (for [i 0 (.len self)] (when (f (at self i)) (.push out (at self i))))
+    out)
+  (defn (fold A) [self, init A, f (fn [A T] A)] -> A
+    (var acc init)
+    (for [i 0 (.len self)] (set! acc (f acc (at self i))))
+    acc)
+  (defn drop [self]
+    (when (raw/ref? T) (for [i 0 (.len self)] (raw/take T (.data self) (* i 8)))) ; nobody gets it, so it goes away
+    (mem-free (.data self))))
+
+(defstruct Bytes [data Ptr, len i64, cap i64])
+(impl Bytes
+  (defn new [cap i64] -> Bytes :ensures (= (.len result) 0)
+    (Bytes :data (if (> cap 0) (mem-alloc cap) (raw/null)) :len 0 :cap (if (> cap 0) cap 0)))
+  (defn zeroed [n i64] -> Bytes :strict-requires (>= n 0) :ensures (= (.len result) n)
+    (when (< n 0) (panic "Bytes/zeroed: negative size"))
+    (def p (mem-alloc (+ n 1)))
+    (raw/fill p 0 n)
+    (Bytes :data p :len n :cap n))
+  (defn from-str [s str] -> Bytes :ensures (= (.len result) (.len s))
+    (def b (Bytes/zeroed (.len s)))
+    (raw/copy (.data b) (cstr s) (.len s))
+    b)
+  (defn reserve [self, extra i64]
+    (def need (+ (.len self) extra))
+    (when (> need (.cap self)) (.grow self need)))
+  (defn grow [self, need i64]
+    (def n (if (> need (* (.cap self) 2)) (+ need 16) (* (.cap self) 2)))
+    (set! (.data self) (mem-realloc (.data self) (.cap self) n))
+    (set! (.cap self) n))
+  (defn push [self, b i64]
+    (when (= (.len self) (.cap self)) (.reserve self 1))
+    (def n (.len self))
+    (raw/store8 (.data self) n b)
+    (set! (.len self) (+ n 1)))
+  (defn append [self, o Bytes]
+    (def n (.len o))
+    (.reserve self n)
+    (raw/copy (raw/add (.data self) (.len self)) (.data o) n)
+    (set! (.len self) (+ (.len self) n)))
+  (defn append-str [self, s str]
+    (.reserve self (.len s))
+    (raw/copy (raw/add (.data self) (.len self)) (cstr s) (.len s))
+    (set! (.len self) (+ (.len self) (.len s))))
+  (defn slice [self, a i64, b i64] -> Bytes
+    (def hi (if (> b (.len self)) (.len self) b))
+    (def lo (if (< a 0) 0 (if (> a hi) hi a)))
+    (def out (Bytes/zeroed (- hi lo)))
+    (raw/copy (.data out) (raw/add (.data self) lo) (- hi lo))
+    out)
+  (defn to-str [self] -> str (str-from (.data self) (.len self)))
+  (defn clear [self] (set! (.len self) 0))
+  (defn drop [self] (mem-free (.data self))))
+
+;; The buffer keeps room for a string header, so finish hands it over without copying.
+(defstruct StringBuilder [data Ptr, len i64, cap i64])
+(impl StringBuilder
+  (defn new [cap i64] -> StringBuilder
+    (def c (if (< cap 16) 16 cap))
+    (StringBuilder :data (mem-alloc (+ c 9)) :len 0 :cap c))
+  (defn reserve [self, extra i64]
+    (def need (+ (.len self) extra))
+    (when (> need (.cap self)) (.grow self need)))
+  (defn grow [self, need i64]
+    (def n (if (> need (* (.cap self) 2)) (+ need 16) (* (.cap self) 2)))
+    (set! (.data self) (mem-realloc (.data self) (+ (.cap self) 9) (+ n 9)))
+    (set! (.cap self) n))
+  (defn push [self, s str]
+    (def n (.len s))
+    (.reserve self n)
+    (copy-bytes (raw/add (.data self) (+ (.len self) 8)) (cstr s) n)
+    (set! (.len self) (+ (.len self) n)))
+  (defn push-byte [self, b i64]
+    (when (= (.len self) (.cap self)) (.reserve self 1))
+    (raw/store8 (.data self) (+ (.len self) 8) b)
+    (set! (.len self) (+ (.len self) 1)))
+  (defn push-i64 [self, v i64]
+    (when (< v 0) (.push-byte self 45))
+    (.reserve self 20)
+    ;; digits are produced from the negative side so i64::MIN works
+    (var x (if (< v 0) v (- v)))
+    (var n 1) (var t (/ x 10))
+    (while (!= t 0) (inc! n) (set! t (/ t 10)))
+    (var i (- n 1))
+    (def base (+ (.len self) 8))
+    (while (>= i 0)
+      (raw/store8 (.data self) (+ base i) (- 48 (% x 10)))
+      (set! x (/ x 10))
+      (dec! i))
+    (set! (.len self) (+ (.len self) n)))
+  (defn push-f64 [self, v f64] (.push self (f64->str v)))
+  (defn push-bool [self, b bool] (.push self (if b "true" "false")))
+  (defn finish [self] -> str
+    (when (= (.data self) (raw/null)) (return (str-alloc 0)))
+    (def p (.data self))
+    (str-head p (.len self))
+    (raw/store8 p (+ (.len self) 8) 0)
+    (set! (.data self) (raw/null))
+    (set! (.len self) 0)
+    (set! (.cap self) 0)
+    (as str p))
+  (defn clear [self] (set! (.len self) 0))
+  (defn drop [self] (mem-free (.data self))))
+
+;; ============================================================================
+;; Numbers to text
+;; ============================================================================
+
+(extern snprintf [Ptr i64 Ptr &] -> i32)
+(extern strtod [Ptr Ptr] -> f64)
+
+;; shortest decimal that reads back as the same f64
+(defn f64->str [v f64] -> str
+  (when (!= v v) (return (str-dup "nan")))
+  (when (= v (/ 1.0 0.0)) (return (str-dup "inf")))
+  (when (= v (/ -1.0 0.0)) (return (str-dup "-inf")))
+  (if-target wasm32
+    (f64->str-soft v)
+    (do
+      (def buf (Bytes/zeroed 40))
+      (var n 0) (var p 15)
+      (while (<= p 17)
+        (set! n (snprintf (.data buf) 40 (cstr "%.*g") (as i32 p) v))
+        (when (= (strtod (.data buf) (raw/null)) v) (break))
+        (inc! p))
+      (var plain true)
+      (for [i 0 n]
+        (def c (raw/load8 (.data buf) i))
+        (when (or (= c 46) (= c 101)) (set! plain false)))
+      (when plain
+        (raw/store8 (.data buf) n 46) (raw/store8 (.data buf) (+ n 1) 48)
+        (+= n 2))
+      (str-from (.data buf) n))))
+
+;; wasm has no printf: up to 9 decimals, exponent form outside 1e-5..1e15
+(defn f64->str-soft [v f64] -> str
+  (def sb (new StringBuilder 32))
+  (var x v)
+  (when (< x 0.0) (.push-byte sb 45) (set! x (- x)))
+  (var e 0)
+  (when (and (!= x 0.0) (or (>= x 1000000000000000.0) (< x 0.00001)))
+    (while (>= x 10.0) (set! x (/ x 10.0)) (inc! e))
+    (while (< x 1.0) (set! x (* x 10.0)) (dec! e)))
+  (var ip (as i64 x))
+  (var fp (as i64 (+ (* (- x (as f64 ip)) 1000000000.0) 0.5)))
+  (when (>= fp 1000000000) (-= fp 1000000000) (inc! ip))
+  (.push-i64 sb ip)
+  (.push-byte sb 46)
+  (var digits 9)
+  (while (and (> digits 1) (= (% fp 10) 0)) (set! fp (/ fp 10)) (dec! digits))
+  (var scale 1)
+  (for [i 1 digits] (*= scale 10))
+  (while (> scale 0)
+    (.push-byte sb (+ 48 (% (/ fp scale) 10)))
+    (set! scale (/ scale 10)))
+  (when (!= e 0) (.push-byte sb 101) (.push-i64 sb e))
+  (.finish sb))
+
+;; ============================================================================
+;; Output (stdout is buffered and flushed at exit) and failure
+;; ============================================================================
+
+(var out-buf (raw/null))
+(var out-len 0)
+(defn write-all [fd i64, p Ptr, n i64]
+  (var off 0)
+  (while (< off n)
+    (def k (write fd (raw/add p off) (- n off)))
+    (when (<= k 0) (return))
+    (+= off k)))
+(defn flush-out []
+  (if-target wasm32 (do)
+    (when (> out-len 0) (write-all 1 out-buf out-len) (set! out-len 0))))
+(defn print-raw [s str]
+  (if-target wasm32
+    (lunula_write 1 (cstr s) (.len s))
+    (do
+      (when (= out-buf (raw/null)) (set! out-buf (mem-alloc 65536)))
+      (when (> (+ out-len (.len s)) 65536) (flush-out))
+      (if (> (.len s) 65536)
+          (write-all 1 (cstr s) (.len s))
+          (do (raw/copy (raw/add out-buf out-len) (cstr s) (.len s))
+              (+= out-len (.len s)))))))
+(defn println-str [s str] (print-raw s) (print-raw "\n"))
+(defn eprint-raw [s str]
+  (if-target wasm32
+    (lunula_write 2 (cstr s) (.len s))
+    (do (flush-out) (write-all 2 (cstr s) (.len s)))))
+(defn eprintln-str [s str] (eprint-raw s) (eprint-raw "\n"))
+
+(defn fail-exit []
+  (if-target wasm32 (raw/trap) (do (flush-out) (exit 1) (raw/trap))))
+(defmacro panic [msg] `(do (core/panic-str ~msg) (raw/trap)))
+(defn panic-str [msg str] (eprintln-str (str "panic: " msg)) (fail-exit))
+(defn assert-fail [msg str] (eprintln-str msg) (fail-exit))
+(defn bounds-fail [i i64, len i64, where str]
+  (eprintln-str (str where ": index " i " is out of bounds for length " len))
+  (fail-exit))
+(defn div-fail [where str]
+  (eprintln-str (str where ": division by zero"))
+  (fail-exit))
+(defn test-number [] -> i64                                ; which test a program of `lunula test` runs: its first argument
+  (when (< (raw/argc) 2) (return 0))
+  (def p (raw/load Ptr (raw/argv) 8))
+  (var n 0) (var i 0)
+  (while (!= (raw/load8 p i) 0) (set! n (+ (* n 10) (- (raw/load8 p i) 48))) (inc! i))
+  n)
+
+;; ============================================================================
+;; Option, Result, Map, Heap, Arena
+;; ============================================================================
+
+(defenum (Option T) (Some T) None)
+(defenum (Result T E) (Ok T) (Err E))
+(impl (Option T)
+  (defn or-else [self, d T] -> T (match self ((Some v) v) (None d)))
+  (defn some? [self] -> bool (match self ((Some _) true) (None false))))
+(impl (Result T E)
+  (defn or-else [self, d T] -> T (match self ((Ok v) v) ((Err _) d)))
+  (defn ok? [self] -> bool (match self ((Ok _) true) ((Err _) false))))
+
+;; A reference that does not own its value. All `weak` references to a value are the same object, and the value owns it
+;; too: the compiler gives such a value one more word for it, and writes 0 into `at` when the value goes away.
+(defstruct (Weak T) [at i64])
+(impl (Weak T)
+  (defn new [] -> (Weak T) (Weak 0))                       ; to nothing
+  (defn get [self] -> (Option T)                           ; the value, as long as somebody owns it
+    (if (= (.at self) 0) None (Some (raw/ref T (as Ptr (.at self)))))))
+(defn (weak T) [x T] -> (Weak T)
+  (def side (raw/side x))
+  (when (= (raw/load Ptr side 0) (raw/null)) (raw/store side 0 (the (Weak T) (Weak (as i64 (as Ptr x))))))
+  (raw/load (Weak T) side 0))
+
+;; Hash map with i64 or str keys. Entries stay dense, so iteration by index (.key-at / .val-at) is fast.
+;;
+;; `slots` maps hashes to entries in 32 bits: the low bits, those of `mask`, are the number of the entry + 1, and the
+;; others are the same bits of the hash. The slots are in groups of 4, and the hash selects the group. `find` compares
+;; all 4 at the same time, so it almost never needs a second look. A full group sends new keys to the next one.
+;; The used slots of a group come first.
+(def BOTH 4294967297)                                      ; x * BOTH: x in both halves
+(def TOPS -9223372034707292160)                            ; the highest bit of both halves
+(defstruct (Map K V) [keys (Vec K), vals (Vec V), slots Ptr, mask i64, len i64])
+(impl (Map K V)
+  (defn new [cap i64] -> (Map K V)
+    (when (> cap 1073741824) (panic "allocation size out of range"))
+    (var n 16)
+    (while (< n (* cap 2)) (*= n 2))
+    (def s (mem-alloc (* n 4)))
+    (raw/fill s 0 (* n 4))
+    (Map :keys (new (Vec K) cap) :vals (new (Vec V) cap) :slots s :mask (- n 1) :len 0))
+  (defn slot [self, i i64] -> i64 (raw/load32 (.slots self) (* i 4)))
+  (defn find [self, k K] -> i64                            ; slot holding k, or the free slot for it
+    (def h (>>> (hash-of k) 32))
+    (def mask (.mask self))
+    (def bits (bit-xor mask 4294967295))
+    (def want (* (bit-and h bits) BOTH))
+    (def keep (* bits BOTH))
+    (var g (bit-and h (bit-and mask -4)))
+    (while true
+      (def p (raw/add (.slots self) (* g 4)))
+      ;; a half becomes 0 if its slot has the right bits of the hash
+      (def a (bit-and (bit-xor (raw/load i64 p 0) want) keep))
+      (def b (bit-and (bit-xor (raw/load i64 p 8) want) keep))
+      ;; bits 0 and 32: slots 0 and 1; bits 1 and 33: slots 2 and 3
+      (var m (bit-or (>>> (bit-and (- a BOTH) (bit-and (bit-not a) TOPS)) 31)
+                     (>>> (bit-and (- b BOTH) (bit-and (bit-not b) TOPS)) 30)))
+      (while (!= m 0)
+        (def q (raw/ctz m))
+        (def i (+ g (<< (bit-and q 1) 1) (>> q 5)))
+        (def e (bit-and (.slot self i) mask))
+        (when (> e 0) (when (= (at (.keys self) (- e 1)) k) (return i)))
+        (set! m (bit-and m (- m 1))))
+      (when (= (raw/load32 p 12) 0) (return (.room self g)))
+      (set! g (bit-and (+ g 4) mask))))
+  (defn room [self, g i64] -> i64                          ; the first free slot of a group that is not full
+    (var i g)
+    (while (!= (.slot self i) 0) (inc! i))
+    i)
+  (defn tie [self, i i64, e i64]                           ; slot i leads to entry number e
+    (def h (>>> (hash-of (at (.keys self) (- e 1))) 32))
+    (raw/store32 (.slots self) (* i 4) (bit-or (bit-and h (bit-not (.mask self))) e)))
+  (defn grow [self]
+    (def n (* (+ (.mask self) 1) 2))
+    (when (> n 2147483648) (panic "Map is full"))
+    (mem-free (.slots self))
+    (def s (mem-alloc (* n 4)))
+    (raw/fill s 0 (* n 4))
+    (set! (.slots self) s)
+    (set! (.mask self) (- n 1))
+    (def ks (.keys self))
+    (for [e 0 (.len ks)]
+      (def h (>>> (hash-of (at ks e)) 32))
+      (var g (bit-and h (- n 4)))
+      (while (!= (.slot self (+ g 3)) 0) (set! g (bit-and (+ g 4) (- n 1))))
+      (raw/store32 s (* (.room self g) 4) (bit-or (bit-and h (- 0 n)) (+ e 1)))))
+  (defn add [self, i i64, k K, v V]                        ; a new key; i is the free slot from `find`
+    (.push (.keys self) k)
+    (.push (.vals self) v)
+    (def n (.len (.keys self)))
+    (set! (.len self) n)
+    (.tie self i n)
+    (when (> (* n 2) (.mask self)) (.grow self)))
+  (defn put [self, k K, v V]
+    (def i (.find self k))
+    (def s (.slot self i))
+    (if (!= s 0)
+        (set! (at (.vals self) (- (bit-and s (.mask self)) 1)) v)
+        (.add self i k v)))
+  ;; The place of k in `vals`; a new key gets the value d first. So one search is enough to change a value:
+  ;; (def e (.entry m word 0)) (+= (at m.vals e) 1)
+  (defn entry [self, k K, d V] -> i64
+    :ensures (and (>= result 0) (< result (.len (.vals self))))
+    (def i (.find self k))
+    (def s (.slot self i))
+    (when (= s 0) (.add self i k d))
+    (def e (if (= s 0) (- (.len (.vals self)) 1) (- (bit-and s (.mask self)) 1)))
+    (when (or (< e 0) (>= e (.len (.vals self)))) (panic "Map is damaged")) ; so the caller needs no check
+    e)
+  (defn has [self, k K] -> bool (!= (.slot self (.find self k)) 0))
+  (defn get-or [self, k K, d V] -> V
+    (def s (.slot self (.find self k)))
+    (if (= s 0) d (at (.vals self) (- (bit-and s (.mask self)) 1))))
+  (defn get [self, k K] -> (Option V)
+    (def s (.slot self (.find self k)))
+    (if (= s 0) None (Some (at (.vals self) (- (bit-and s (.mask self)) 1)))))
+  (defn passer [self, g i64] -> i64                        ; a slot after the full group g whose key passed g, or -1
+    (def mask (.mask self))
+    (var j (bit-and (+ g 4) mask))
+    (while (!= j g)
+      (for [i j (+ j 4)]
+        (def f (.slot self i))
+        (when (!= f 0)
+          (def home (bit-and (>>> (hash-of (at (.keys self) (- (bit-and f mask) 1))) 32) (bit-and mask -4)))
+          (when (>= (bit-and (- j home) mask) (bit-and (- j g) mask)) (return i))))
+      (when (= (.slot self (+ j 3)) 0) (return -1))
+      (set! j (bit-and (+ j 4) mask)))
+    -1)
+  (defn remove [self, k K] -> bool
+    (def mask (.mask self))
+    (var i (.find self k))
+    (def s (.slot self i))
+    (when (= s 0) (return false))
+    (def e (bit-and s mask))
+    ;; A later group can have keys that passed this group when it was full: one of them fills the hole.
+    (var g (bit-and i -4))
+    (while (!= (.slot self (+ g 3)) 0)
+      (def j (.passer self g))
+      (when (< j 0) (break))
+      (raw/store32 (.slots self) (* i 4) (.slot self j))
+      (set! i j)
+      (set! g (bit-and i -4)))
+    (var last (+ g 3))                                     ; then the last used slot of the group does
+    (while (= (.slot self last) 0) (dec! last))
+    (raw/store32 (.slots self) (* i 4) (.slot self last))
+    (raw/store32 (.slots self) (* last 4) 0)
+    ;; the last entry fills the removed one's place
+    (def n (.len self))
+    (when (!= e n)
+      (def l (.find self (at (.keys self) (- n 1))))
+      (raw/store32 (.slots self) (* l 4) (bit-or (bit-and (.slot self l) (bit-not mask)) e)))
+    (set! (.len self) (- n 1))
+    (.swap-remove (.keys self) (- e 1))
+    (.swap-remove (.vals self) (- e 1))
+    true)
+  (defn key-at [self, i i64] -> K (at (.keys self) i))
+  (defn val-at [self, i i64] -> V (at (.vals self) i))
+  (defn clear [self]
+    (raw/fill (.slots self) 0 (* (+ (.mask self) 1) 4))
+    (.clear (.keys self))
+    (set! (.len self) 0)
+    (if (raw/ref? V) (set! (.vals self) (new (Vec V) 8)) (.clear (.vals self)))) ; a `drop` of an old value can use the map again
+  (defn drop [self] (mem-free (.slots self))))
+
+;; Max-heap, 4 children per node.
+(defstruct (Heap T) [items (Vec T)])
+(impl (Heap T)
+  (defn new [cap i64] -> (Heap T) (Heap :items (new (Vec T) cap)))
+  (defn size [self] -> i64 (.len (.items self)))
+  (defn push [self, x T]
+    (def v (.items self))
+    (.push v x)
+    (var i (- (.len v) 1))
+    (while (> i 0)
+      (def p (/ (- i 1) 4))
+      (when (>= (at v p) (at v i)) (break))
+      (.swap v i p)
+      (set! i p)))
+  (defn peek [self] -> T (at (.items self) 0))
+  (defn pop [self] -> T
+    (def v (.items self))
+    (def top (.swap-remove v 0))
+    (def n (.len v))
+    (var i 0)
+    (while true
+      (def c (+ (* i 4) 1))
+      (when (>= c n) (break))
+      (def end (if (< (+ c 4) n) (+ c 4) n))
+      (var b c)
+      (for [k (+ c 1) end] (when (> (at v k) (at v b)) (set! b k)))
+      (when (<= (at v b) (at v i)) (break))
+      (.swap v i b)
+      (set! i b))
+    top))
+
+;; Bump allocator: everything allocated from it is released together.
+(defstruct Arena [data Ptr, len i64, cap i64])
+(impl Arena
+  (defn new [cap i64] -> Arena (Arena :data (mem-alloc cap) :len 0 :cap cap))
+  (defn alloc [self, n i64] -> Ptr
+    (def at-byte (.len self))
+    (when (or (< n 0) (> n (.cap self))) (panic "Arena is full"))
+    (def end (+ at-byte (bit-and (+ n 7) -8)))
+    (when (> end (.cap self)) (panic "Arena is full"))
+    (set! (.len self) end)
+    (raw/add (.data self) at-byte))
+  (defn reset [self] (set! (.len self) 0))
+  (defn drop [self] (mem-free (.data self))))

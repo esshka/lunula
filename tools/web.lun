@@ -1,0 +1,16 @@
+;; web.lun — the compiler for a browser. `make web` builds it as wasm. web/lunula.js gives it files and calls it.
+;; Each call needs a new instance, because the compiler keeps its state in globals.
+(use ../compiler/main :as lunula)
+
+(defmacro write-std [& names]
+  `(do ~@(map (fn [n] `(fs/write-text ~(str "/std/" n) ~(read-file (str "std/" n)))) names)))
+(defn unpack []                                            ; the standard library travels inside the module
+  (write-std "core.lun" "core/heap.lun" "crypto.lun" "effect.lun" "enc.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
+             "lisp.lun" "lisp/machine.lun" "lisp/prims.lun" "math.lun" "net.lun" "sort.lun" "str.lun" "sys.lun" "time.lun" "ui.lun"))
+
+(defn compile [test bool] -> bool                          ; main.lun -> main.wasm
+  (set! lunula/g-target "wasm32")
+  (unless (lunula/front "main.lun" true) (return false))
+  (def out (lunula/emit-wasm test))
+  (and (= lunula/g-errors 0) (fs/write-bytes "main.wasm" out)))
+(defn verify [] (lunula/cmd-verify "main.lun") (do))       ; prints how many checks the prover removed

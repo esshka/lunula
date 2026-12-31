@@ -1,0 +1,190 @@
+;; contracts.lun — calls: what a call can change, and the proofs of :requires and :ensures.
+
+(defstruct Args [forms (Vec Form), ents (Vec i64)])        ; of a call: the value or length of each argument, and its entity or -1
+
+(defn own-args [f Fn] -> Args                              ; the parameters of f, seen from f itself
+  (def a (Args :forms (new (Vec Form)) :ents (new (Vec i64))))
+  (for [i 0 (.nparam f)]
+    (.push (.forms a) (if (>= (ent-oct i) 0) (f-var (ent-oct i)) (f-top)))
+    (.push (.ents a) i))
+  a)
+
+(defn ent-form [e i64, size bool] -> Form
+  (cond ((>= (ent-oct e) 0) (f-var (ent-oct e))) (size (f-range 0 OINF)) (else (f-top))))
+
+;; a contract expression of g with parameters replaced by arguments, and `result` by the entity res
+(defn sub-form [g Fn, n Node, a Args, res i64] -> Form
+  (def k (.k n))
+  (cond
+    ((= k N-INT) (f-const (.x n)))
+    ((= k N-LOCAL)
+     (cond ((= (.x n) (.resl g)) (ent-form res (has-len (.ty n))))
+           ((< (.x n) (.len (.forms a))) (f-weak-copy (at (.forms a) (.x n))))
+           (else (f-top))))
+    ((is-len n) (sub-form g (nk n 0) a res))
+    ((= k N-FIELD) (ent-form (sub-ent g n (.ents a) res false) (has-len (.ty n))))
+    ((and (= k N-BIN) (or (= (.x n) O-ADD) (= (.x n) O-SUB) (= (.x n) O-MUL)))
+     (def x (sub-form g (nk n 0) a res))
+     (def y (sub-form g (nk n 1) a res))
+     (cond ((= (.x n) O-SUB) (f-sub x y))
+           ((= (.x n) O-MUL) (f-mul x y))
+           ((is-const y) (f-add-const x (.lo y)))
+           ((is-const x) (f-add-const y (.lo x)))
+           (else (range-add (f-lo x) (f-hi x) (f-lo y) (f-hi y)))))
+    ((= k N-NEG) (f-sub (f-const 0) (sub-form g (nk n 0) a res)))
+    (else (f-top))))
+
+(defn is-clause [c Node] -> bool (and (= (.k c) N-BIN) (>= (.x c) O-EQ) (= (.ty (nk c 0)) TY-I64)))
+(defn assume-clause [g Fn, c Node, a Args, res i64]
+  (when (is-clause c) (assume-op (.x c) (sub-form g (nk c 0) a res) (sub-form g (nk c 1) a res))))
+(defn assume-promises [g Fn, a Args, res i64]
+  (for [i 0 (.len (.enss g))] (assume-clause g (at (.enss g) i) a res)))
+(defn prove-clause [g Fn, c Node, a Args, res i64] -> bool
+  (or (is-bot om)
+      (and (is-clause c) (proves (.x c) (sub-form g (nk c 0) a res) (sub-form g (nk c 1) a res)))))
+(defn known-clause [g Fn, c Node, a Args, res i64, names (Vec str)] -> str
+  (unless (is-clause c) (return "contracts compare integers and lengths"))
+  (tell-pair (show-node g (nk c 0) names) (sub-form g (nk c 0) a res) (show-node g (nk c 1) names) (sub-form g (nk c 1) a res)))
+
+;; --- calls ---------------------------------------------------------------------------------------
+
+(defn arg-form [n Node] -> Form
+  (def f (ev n))
+  (if (and (has-len (.ty n)) (!= (.k n) N-CALL)) (container-len n) f)) ; a call gives the length that it promises
+
+(defn ev-args [n Node, a Args]                             ; what a later argument changes is not known any more
+  (def nn (.len (.kids n)))
+  (for [i 0 nn]
+    (def v (nk n i))
+    (def f (arg-form v))
+    (for [j 0 i]
+      (set! (at (.forms a) j) (still (at (.forms a) j) v))
+      (when (rebinds v (nk n j)) (set! (at (.ents a) j) -1)))
+    (.push (.forms a) f)
+    (.push (.ents a) (ent-of v))))
+
+(defn check-requires [n Node, g Fn, a Args]
+  (for [i 0 (.len (.reqs g))]
+    (def c (at (.reqs g) i))
+    (cond
+      ((or (prove-clause g c a -1) (and (has-flag c F-STRICT) (.std (at g-fns ofn)))) (add-flag n (req-bit i)))
+      (oc-first
+       (def names (new (Vec str)))
+       (for [j 0 (.len (.kids n))] (.push names (show-expr (nk n j))))
+       (unproved n (req-bit i) "octagon_contract_violation"
+                 (str "cannot prove `" (show-node g c (new (Vec str))) "` required by `" (fn-short (.name g)) "`")
+                 (known-clause g c a -1 names) (show-node g c names))))))
+
+(defn is-hit [e i64, fi i64] -> bool                       ; can a call of fi give the place e another value?
+  (when (< e pl-n) (return false))
+  (def p (at pl (- e pl-n)))
+  (or (at wr-any fi) (bit-has (at wr-keys fi) (.key p)) (is-hit (.base p) fi)))
+
+(defn ev-call [n Node, a Args] -> Form
+  (def fi (.x n))
+  (def g (at g-fns fi))
+  (def nn (.len (.kids n)))
+  (ev-args n a)
+  (when orec (check-requires n g a))
+  (when (and (> (.len pl) 0) (call-writes fi))
+    (for [i 0 nn]                                          ; from here on, a name of a changed field means its new value
+      (def e (at (.ents a) i)) (def f (at (.forms a) i))
+      (when (and (>= e 0) (is-hit e fi)) (set! (at (.ents a) i) -1))
+      (when (>= (.v f) pl-first)
+        (cond ((= (.ty (nk n i)) TY-I64) (set! (at (.forms a) i) (f-weak f)))
+              ((< (at (.ents a) i) 0) (set! (at (.forms a) i) (f-range 0 OINF))))))
+    (forget-fields (at wr-keys fi) (at wr-any fi) -1))
+  (change-lengths n g a)
+  (when (= (.ty n) TY-NEVER) (go-dead))
+  (assume-promises g a -1)
+  (def size (has-len (.ty n)))
+  (var lo (if size 0 (- OINF))) (var hi OINF)              ; of the result, or of its length
+  (when (or size (= (.ty n) TY-I64))
+    (for [i 0 (.len (.enss g))]                            ; constant bounds promised by :ensures
+      (def c (at (.enss g) i))
+      (def r (if (and (= (.k c) N-BIN) (is-len (nk c 0))) (nk (nk c 0) 0) (if (= (.k c) N-BIN) (nk c 0) c)))
+      (when (and (= (.k r) N-LOCAL) (= (.x r) (.resl g)))
+        (def b (sub-form g (nk c 1) a -1))
+        (def op (.x c))
+        (cond ((and (= op O-GT) (> (f-lo b) (- OINF))) (set! lo (omax lo (+ (f-lo b) 1))))
+              ((= op O-GE) (set! lo (omax lo (f-lo b))))
+              ((and (= op O-LT) (< (f-hi b) OINF)) (set! hi (omin hi (- (f-hi b) 1))))
+              ((= op O-LE) (set! hi (omin hi (f-hi b))))
+              ((= op O-EQ) (set! lo (omax lo (f-lo b))) (set! hi (omin hi (f-hi b))))))))
+  (f-range lo hi))
+
+(defn change-lengths [n Node, g Fn, a Args]
+  (def nn (.len (.kids n)))
+  (def dn (.name (at g-defs (.def g))))
+  (def x (if (> nn 0) (ent-oct (at (.ents a) 0)) -1))
+  (cond
+    ((or (= dn "core/Vec.push") (= dn "core/Bytes.push"))
+     (mutate-len (nk n 0) x 1))
+    ((= dn "core/Vec.pop")
+     (when (>= x 0) (oadd (* x 2) (+ (* x 2) 1) -2))       ; pop only returns if there was an element
+     (mutate-len (nk n 0) x -1))
+    ((or (= dn "core/Vec.clear") (= dn "core/Bytes.clear"))
+     (mutate-len (nk n 0) x 0))
+    (else
+     (when (.muto g) (forget-aliased -1 2))
+     (for [i 0 nn]
+       (when (at (.mutp g) i) (mutate-len (nk n i) (ent-oct (at (.ents a) i)) 2))))))
+
+;; how: 0 becomes empty, 1 grows by one, -1 shrinks by one, 2 unknown
+(defn mutate-len [c Node, x i64, how i64]
+  (def step (or (= how 1) (= how -1)))
+  (when (or (!= (.k c) N-LOCAL) (.alias (ofn-local (.x c))))
+    (forget-aliased (if step x -1) (if step how 2)))                     ; every other shared container may be this one
+  (when (and (>= x 0) (can-resize (.ty c)))
+    (cond (step (oshift x how))
+          ((= how 0) (assign-form x (f-const 0)))
+          (else (forget-len x)))))
+
+;; --- results ------------------------------------------------------------------------------------------
+
+(defn check-promises [e Node]                              ; the function ends here: is each :ensures true?
+  (def f (at g-fns ofn))
+  (when (or (not orec) (= (.len (.enss f)) 0)) (return))
+  (def a (own-args f))
+  (for [i 0 (.len (.enss f))]
+    (def c (at (.enss f) i))
+    (cond ((prove-clause f c a (.resl f)) (add-flag e (ens-bit i)))
+          (oc-first
+           (def none (new (Vec str)))
+           (unproved e (ens-bit i) "octagon_ensures_violation"
+                     (str "cannot prove `" (show-node f c none) "` promised by `" (fn-short (.name f))
+                          (if (= (.ret f) TY-VOID) "` when it ends here" "` for this result"))
+                     (known-clause f c a (.resl f) none) (show-node f c none))))))
+
+(defn ev-ret [e Node]
+  (def f (at g-fns ofn))
+  (when (= (.len (.enss f)) 0) (ev e) (return))
+  (when (= (.ret f) TY-VOID) (ev e) (check-promises e) (return))
+  (def k (.k e))
+  (def nn (.len (.kids e)))
+  (cond
+    ((and (= k N-IF) (= nn 3))
+     (def s (ev-cond (nk e 0)))
+     (ev-ret (nk e 1))
+     (def t om)
+     (set! om s)
+     (ev-ret (nk e 2))
+     (join-into om t) (os-free t))
+    ((and (= k N-DO) (> nn 0))
+     (for [i 0 (- nn 1)] (ev (nk e i)))
+     (ev-ret (nk e (- nn 1))))
+    ((= k N-MATCH)
+     (ev (nk e 0))
+     (def start om)
+     (def acc (os-bot))
+     (for [i 1 nn]
+       (set! om (os-copy start))
+       (enter-arm (nk e i))
+       (ev-ret (nk (nk e i) 0))
+       (join-into acc om) (os-free om))
+     (os-free start)
+     (set! om acc))
+    ((= (.ty e) TY-NEVER) (ev e) (do))
+    (else
+     (assign-var (.resl f) e false)
+     (check-promises e))))

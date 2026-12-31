@@ -1,0 +1,173 @@
+;; stdlib.lun — standard library checks. Random inputs are seeded from the
+;; clock; SHA-256 and base64 are compared with the system's own tools.
+
+(var seed 1)
+(defn rnd [n i64] -> i64
+  (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647))
+  (% (>> seed 7) n))
+(defn tmp [] -> str (str "/tmp/lunula-std-" (sys/pid)))
+(defn shell [cmd str] -> str
+  (def f (tmp))
+  (assert= (sys/exec (str cmd " > " f ".out")) 0)
+  (str/trim (fs/read-text (str f ".out"))))
+
+(defn random-bytes [n i64] -> Bytes
+  (def b (new Bytes n))
+  (for [i 0 n] (.push b (rnd 256)))
+  b)
+
+(defn test-codecs []
+  (each [n [0 1 2 3 55 56 63 64 65 119 120 137 1000]]
+    (def b (random-bytes n))
+    (assert (fs/write-bytes (tmp) b))
+    (def want (str/slice (shell (str "(sha256sum " (tmp) " 2>/dev/null || shasum -a 256 " (tmp) ")")) 0 64))
+    (assert= (crypto/sha256 b) want)
+    (def e (enc/base64-encode b))
+    (assert= e (shell (str "base64 < " (tmp) " | tr -d '\\n'")))
+    (match (enc/base64-decode e)
+      ((Some d) (assert= (enc/hex d) (enc/hex b)))
+      (None (panic "base64 round trip"))))
+  (assert (not (.some? (enc/base64-decode "abc"))))
+  (assert (not (.some? (enc/base64-decode "ab!="))))
+  (assert (not (.some? (enc/base64-decode "a==="))))
+  (assert= (hash/crc32c-str "123456789") 3808858755)
+  (assert= (hash/crc32c (Bytes/zeroed 32)) 2324772522))
+
+(defn test-sort []
+  (each [n [0 1 2 63 64 65 5000]]
+    (def a (new (Vec i64) n))
+    (for [i 0 n] (.push a (- (* (rnd 1000003) (rnd 1000003)) 500000000000)))
+    (def b (.map a (fn [x i64] x)))
+    (sort/asc a)
+    (sort/natural b)
+    (assert (sort/sorted? a))
+    (for [i 0 n] (assert= (at a i) (at b i))))
+  (def edge [0 -1 9223372036854775807 -9223372036854775808 1])
+  (for [i 0 80] (.push edge i))
+  (sort/asc edge)
+  (assert= (at edge 0) -9223372036854775808)
+  (assert= (.last edge) 9223372036854775807)
+  (def words ["b" "a" "bb" ""])
+  (sort/by words (fn [x str, y str] -> bool (> (.len x) (.len y))))
+  (assert= (str/join words ",") "bb,b,a,"))
+
+(defn test-map []                                          ; against a plain array
+  (def m (new (Map i64 i64)))
+  (def ref (new (Vec i64)))
+  (for [i 0 500] (.push ref -1))
+  (for [step 0 20000]
+    (def k (rnd 500))
+    (if (= (rnd 3) 0)
+        (do (assert= (.remove m (* k 7919)) (>= (at ref k) 0)) (set! (at ref k) -1))
+        (do (.put m (* k 7919) step) (set! (at ref k) step))))
+  (var live 0)
+  (for [k 0 500]
+    (assert= (.get-or m (* k 7919) -1) (at ref k))
+    (when (>= (at ref k) 0) (inc! live)))
+  (assert= (.len m) live)
+  (def s (new (Map str str)))
+  (for [i 0 300] (.put s (str "key" i) (str "v" (* i i))))
+  (assert= (.or-else (.get s "key17") "none") "v289")
+  (assert= (.or-else (.get s "nope") "none") "none"))
+
+(defn test-heap []
+  (def h (new (Heap i64)))
+  (def v (new (Vec i64)))
+  (for [i 0 3000] (def x (rnd 100000)) (.push h x) (.push v x))
+  (sort/asc v)
+  (var i 2999)
+  (while (>= i 0) (assert= (.pop h) (at v i)) (dec! i))
+  (assert= (.size h) 0))
+
+(defn test-str []
+  (assert= (str/trim "  a b\n") "a b")
+  (assert= (str/replace "aXbXc" "X" "--") "a--b--c")
+  (assert= (.len (str/split "a,b,,c" \,)) 4)
+  (assert= (str/index-of "hello" "llo") 2)
+  (assert= (str/index-of "hello" "zz") -1)
+  (assert (and (str/starts-with "hello" "he") (str/ends-with "hello" "lo") (not (str/starts-with "h" "he"))))
+  (assert= (str/upper "abcZ1") "ABCZ1")
+  (assert= (str/to-i64 " -9223372036854775808") -9223372036854775808)
+  (assert= (str -9223372036854775808) "-9223372036854775808")
+  (assert= (str 0.1 " " 1.0 " " -2.5e-7 " " 123456789.125) "0.1 1.0 -2.5e-07 123456789.125")
+  (assert (< "abc" "abd" "b")))
+
+(defn test-json []
+  (each [s ["{}" "[]" " [ 1 , -0 , 1.5e+3 , true , null ] " "\"\\ud83d\\ude00\"" "0" "{\"a\":{\"b\":[{}]}}"]]
+    (assert (.valid? (json/parse s)) "valid JSON rejected"))
+  (each [s ["{" "[1 2]" "{\"a\" 1}" "{a:1}" "[01]" "nul" "\"\t\"" "+1" ".5" "[1]," "{\"a\":1,}" "'x'" "\"\\x\""
+            "" "   " "-" "-012" "7." "2e-" "\"\\k\"" "\"\\u00g1\"" "\"\\u12\"" "true false" "[null,]" "[,1]" "\"open" "[1}" "{\"a\"}"]]
+    (assert (not (.valid? (json/parse s))) "invalid JSON accepted"))
+  (def deep (new StringBuilder))
+  (for [i 0 100000] (.push deep "["))
+  (assert (not (.valid? (json/parse (.finish deep)))))     ; no stack overflow
+  (def d (json/parse "[{\"n\":\"A\\n\\\"\",\"v\":1.25},{\"z\\u0061\":[1,2],\"v\":7}]"))
+  (assert= (.at-get-str d 0 "n") "A\n\"")
+  (assert= (.at-get-f64 d 0 "v" 0.0) 1.25)
+  (assert= (.at-get-i64 d 1 "v" 0) 7)
+  (assert= (.at-get-i64 d 1 "za" -5) -5)
+  (assert= (.at-get-i64 d 9 "v" -1) -1)
+  (def o (json/parse "{\"name\":\"\\u0042ob\",\"debt\":-350,\"tags\":[]}"))
+  (assert= (.count o) 3)
+  (assert= (.get-i64 o "debt" 0) -350)
+  (assert= (.get-str o "name") "Bob")
+  (assert= (json/quote-str "a\"b\n") "\"a\\\"b\\n\""))
+
+(defn test-fs []
+  (def ln (str (tmp) ".ln"))
+  (assert (fs/write-text (tmp) "x"))
+  (assert= (sys/exec (str "ln -sf " (tmp) " " ln)) 0)
+  (assert= (fs/real-path ln) (fs/real-path (tmp)))
+  (assert (str/ends-with (fs/real-path ln) (tmp)))         ; /tmp itself can be a symlink
+  (assert= (fs/real-path "/no/such/file") "")
+  (sys/exec (str "rm -f " ln)) (do))
+
+(defn test-vec []
+  (def v [1 2 3 4])
+  (.insert v 0 9) (assert= (.remove v 2) 2) (.reverse v)
+  (assert= (str/join (.map v (fn [x i64] (str x))) " ") "4 3 1 9")
+  (assert= (.len (.filter v (fn [x i64] (> x 2)))) 3)
+  (def a (new Arena 64))
+  (def p (.alloc a 3)) (def q (.alloc a 8))
+  (assert= (- (as i64 q) (as i64 p)) 8))
+
+(defn test-map-random []                                   ; Map against a plain list of pairs, with random operations
+  (var x 12345) (var bad 0)
+  (for [round 0 60]
+    (def m (new (Map i64 i64))) (def ms (new (Map str i64)))
+    (def ks (new (Vec i64))) (def vs (new (Vec i64)))
+    (def span (+ 1 (* round 7)))
+    (for [i 0 1500]
+      (set! x (bit-and (+ (* x 1103515245) 12345) 2147483647))
+      (def k (* (- (% (>> x 8) span) 5) (if (= (% round 3) 0) 4294967296 1)))
+      (def op (% (>> x 4) 10))
+      (var at-i -1)
+      (for [j 0 ks.len] (when (= (at ks j) k) (set! at-i j)))
+      (cond ((< op 5) (.put m k i) (.put ms (str k) i) (if (< at-i 0) (do (.push ks k) (.push vs i)) (set! (at vs at-i) i)))
+            ((< op 9) (def r (.remove m k)) (def r2 (.remove ms (str k)))
+                      (when (or (!= r (>= at-i 0)) (!= r2 r)) (inc! bad))
+                      (when (>= at-i 0) (set! (at ks at-i) (.last ks)) (.pop ks) (set! (at vs at-i) (.last vs)) (.pop vs) (do)))
+            (else (def e (.entry m k 7)) (def e2 (.entry ms (str k) 7)) (when (< at-i 0) (.push ks k) (.push vs 7))
+                  (when (or (!= (.val-at m e) (.get-or m k -1)) (!= (.val-at ms e2) (.get-or ms (str k) -1))) (inc! bad))))
+      (when (or (!= m.len ks.len) (!= ms.len ks.len)) (inc! bad)))
+    (for [j 0 ks.len]
+      (when (!= (.get-or m (at ks j) -1) (at vs j)) (inc! bad))
+      (when (!= (.get-or ms (str (at ks j)) -1) (at vs j)) (inc! bad)))
+    (for [k 1000000 1000100] (when (.has m k) (inc! bad))))
+  (assert= bad 0))
+(deftest "entry" (def m (new (Map str i64))) (each [w ["a" "b" "a"]] (def e (.entry m w 10)) (+= (at m.vals e) 1)) (assert (and (= (.get-or m "a" 0) 12) (= m.len 2))))
+
+(defn main []
+  (set! seed (bit-or (bit-and (time/now-ns) 1073741823) 1))
+  (println "seed " seed)
+  (test-codecs) (println "codecs ok")
+  (test-sort) (println "sort ok")
+  (test-map) (println "map ok")
+  (test-heap) (println "heap ok")
+  (test-str) (println "str ok")
+  (test-json) (println "json ok")
+  (test-vec) (println "vec ok")
+  (test-map-random) (println "random map ok")
+  (test-fs) (println "fs ok")
+  (sys/exec (str "rm -f " (tmp) " " (tmp) ".out"))
+  (println "stdlib: all ok"))

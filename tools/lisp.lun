@@ -1,0 +1,76 @@
+;; bin/lisp — run, explore and hot-reload dynamic Lisp code (std/lisp).
+;;   lisp                 REPL
+;;   lisp file.scm        run a file
+;;   lisp --watch file    run it, keep a REPL open on the live program, reload the
+;;                        file whenever it changes, and call (tick) if it is defined
+(extern poll [Ptr i64 i32] -> i32)
+
+(defn input-ready [ms i64] -> bool
+  (def p (Bytes/zeroed 8))
+  (set! (at p 4) 1)                                        ; fd 0, POLLIN
+  (> (poll (.data p) 1 ms) 0))
+
+(defn setup [l lisp/Lisp]
+  (.bind l "now-ms" (fn [l lisp/Lisp, args i64] -> i64 (.float l (/ (as f64 (time/now-ns)) 1000000.0))))
+  (.bind l "exit" (fn [l lisp/Lisp, args i64] -> i64 (sys/exit (.to-i64 l (.car l args))) 0))
+  (.bind l "read-file" (fn [l lisp/Lisp, args i64] -> i64
+                         (def path (.to-str l (.car l args)))
+                         (if (fs/exists path) (.string l (fs/read-text path)) (.raise l (str "cannot read " path)))))
+  (.bind l "load" (fn [l lisp/Lisp, args i64] -> i64
+                    (def path (.to-str l (.car l args)))
+                    (if (fs/exists path)
+                        (match (.run l (fs/read-text path)) ((Ok v) v) ((Err e) (.raise l (str path ": " e))))
+                        (.raise l (str "cannot read " path))))))
+
+(defn load-file [l lisp/Lisp, path str, src str] -> bool
+  ;; check the whole file first, so a typo changes nothing
+  (match (.check l src) ((Ok _) (do)) ((Err e) (eprintln path ": " e " (nothing was changed)") (return false)))
+  (match (.run l src)
+    ((Ok _) true)
+    ((Err e) (eprintln path ": " e " (definitions above the error took effect)") false)))
+
+(var pending "")
+(defn repl-line [l lisp/Lisp] -> bool                      ; false at end of input
+  (def line (sys/read-line))
+  (when (= line "") (println) (return false))
+  (set! pending (str pending line))
+  (match (.run l pending)
+    ((Ok v) (def s (.show l v)) (when (and (!= s "#<void>") (!= (str/trim pending) "")) (println s)))
+    ((Err e) (when (.incomplete l) (print ". ") (return true)) (println "error: " e)))
+  (set! pending "")
+  (print "> ")
+  true)
+
+(defn watch [l lisp/Lisp, path str]
+  (var src (fs/read-text path))
+  (load-file l path src)
+  (println "watching " path) (print "> ")
+  (var open true)
+  (while true
+    (core/flush-out)
+    (if (and open (input-ready 10))
+        (set! open (repl-line l))
+        (unless open (sys/sleep-ms 10)))
+    (def now (fs/read-text path))
+    (when (and (!= now src) (> (.len now) 0))
+      (set! src now)
+      (def t0 (time/now-ns))
+      (def ok (load-file l path src))
+      (println (if ok "reloaded in " "reload failed (") (time/ms-since t0) (if ok " ms" " ms)")))
+    (def tick (.lookup l "tick"))
+    (when (!= (.show l tick) "#<void>")
+      (match (.call l tick (.nil l)) ((Ok _) (do)) ((Err e) (eprintln "tick: " e) (.define l "tick" (.lookup l "nil")) (ignore (.run l "(define tick (lambda () #f))")))))))
+
+(defn main [] -> i64
+  (def l (new lisp/Lisp))
+  (setup l)
+  (def a (sys/arg 1))
+  (cond ((= a "")
+         (println "Lunula Lisp. Ctrl-D quits.") (print "> ")
+         (while (repl-line l) (do))
+         0)
+        ((= a "--watch")
+         (if (fs/exists (sys/arg 2)) (watch l (sys/arg 2)) (eprintln "usage: lisp --watch file"))
+         1)
+        ((not (fs/exists a)) (eprintln "lisp: cannot read " a) 1)
+        (else (if (load-file l a (fs/read-text a)) 0 1))))

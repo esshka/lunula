@@ -1,0 +1,203 @@
+;; lockstep.lun — a loop around a loop that ends at a different trip for each element, for example the points of the
+;; Mandelbrot set. Several trips of the outer loop run at the same time. A mask for each says if its inner loop still
+;; runs; the results of the others wait. The inner loop ends when no mask is left. As in vloop.lun, this fast loop
+;; comes in front of the old one, which does the last trips.
+
+(var lk-head -1)                                           ; first block of the outer loop that changes, or -1
+(var lk-a (new (Vec Ins))) (var lk-b (new (Vec Ins))) (var lk-c (new (Vec Ins))) ; before, in and after the inner loop
+(var lk-any -1)                                            ; register: does one of them still run?
+(var lk-i -1) (var lk-iop 0) (var lk-iend -1)              ; and the counter that all have in common, or -1
+
+(defn straight [f MFn, from i64, to i64, out (Vec i64)] -> bool ; blocks from `from` to `to`, each with one successor
+  (var b from)
+  (while (!= b to)
+    (when (or (> (.len out) 8) (!= (.op (block-end (bk f b))) M-JMP)) (return false))
+    (.push out b)
+    (set! b (.n (block-end (bk f b)))))
+  (.push out to)
+  true)
+(defn only-pure [f MFn, bs (Vec i64)] -> bool
+  (for [bi 0 (.len bs)]
+    (def code (.code (bk f (at bs bi))))
+    (for [k 0 (- (.len code) 1)] (unless (or (is-pure (at code k)) (= (.op (at code k)) M-PHI)) (return false))))
+  true)
+(defn set-lanes [v i64, u i64, r i64] (.push vm-v v) (.push vm-u u) (.push vm-r r))
+(defn vmove [d i64, a i64] (.push vc-to (new-ins M-MOV d a 0)))
+(defn vupdate [op i64, d i64, a i64, b i64]                ; d = a (op) b for a register with several definitions
+  (def i (new-ins M-V d a op)) (set! (.b i) b) (set! (.w i) 8) (.push vc-to i))
+
+(defn try-lockstep [f MFn, l i64] -> bool
+  (def o (at lp-up l))
+  (def h (at lo-seq (at lp-head o))) (def ih (at lo-seq (at lp-head l)))
+  (def p (pre-of l))
+  (when (or (< p 0) (not (find-counter f o)) (!= iv-step 1) (and (!= iv-op O-LT) (!= iv-op O-NE)) (not (find-phis f o)) (= (.len su-reg) 0)) (return false))
+  (for [j 0 (.len su-next)] (when (!= (sum-op (at su-next j)) O-ADD) (return false)))
+  (def olatch iv-latch) (def oend iv-end) (def oi iv-i)
+  (def before (new (Vec i64))) (def after (new (Vec i64))) (def chain (new (Vec i64)))
+  (unless (straight f h p before) (return false))
+  ;; the inner loop: a chain of blocks, and every way out goes to the same block
+  (def ips (at lo-pre ih))
+  (def latch (if (= (at ips 0) p) (at ips 1) (at ips 0)))
+  (var m -1) (var b ih) (var going true)
+  (while going
+    (.push chain b)
+    (def e (block-end (bk f b)))
+    (when (or (> (.len chain) 8) (!= (at lp-of b) l)) (return false))
+    (if (= (.op e) M-JMP)
+        (set! b (.n e))
+        (do (when (and (!= (.op e) M-BRC) (!= (.op e) M-BRF)) (return false))
+            (def x (at (.args e) 0)) (def y (at (.args e) 1))
+            (when (= (in-loop l x) (in-loop l y)) (return false))
+            (def out (if (in-loop l x) y x))
+            (when (and (>= m 0) (!= out m)) (return false))
+            (set! m out)
+            (set! b (if (in-loop l x) x y))))
+    (when (= b ih) (set! going false)))
+  (when (or (< m 0) (!= (.len chain) (.len (at lp-body l))) (!= (at chain (- (.len chain) 1)) latch) (not (straight f m olatch after))) (return false))
+  (when (!= (.len (at lp-body o)) (+ (.len before) (.len chain) (.len after))) (return false))
+  (unless (and (only-pure f before) (only-pure f chain) (only-pure f after)) (return false))
+  (var floats 0)
+  (for [bi 0 (.len chain)] (def code (.code (bk f (at chain bi)))) (for [k 0 (.len code)] (when (= (.op (at code k)) M-FBIN) (inc! floats))))
+  (when (< floats 3) (return false))                       ; cheap work does not pay for the masks
+  (for [bi 0 (.len after)]                                 ; values of the inner loop must come through the phis of m
+    (def code (.code (bk f (at after bi))))
+    (for [k 0 (.len code)]
+      (unless (and (= bi 0) (= (.op (at code k)) M-PHI))
+        (reads (at code k))
+        (for [j 0 (.len ra-read)] (when (in-loop l (at lo-seq (at df-num (at ra-read j)))) (return false))))))
+  (set! vc-l o)
+  (def blocks (new (Vec i64)))
+  (for [k 0 (.len before)] (.push blocks (at before k))) (for [k 0 (.len chain)] (.push blocks (at chain k))) (for [k 0 (.len after)] (.push blocks (at after k)))
+  (count-in-loop f blocks)
+  (unless (only-ends-leave f o) (return false))
+  ;; is there room for a full step?
+  (set! vc-ok true) (set! vc-w 8) (set! vc-n 4)
+  (set! vc-pre (new (Vec Ins))) (set! vc-post (new (Vec Ins)))
+  (set! lk-a (new (Vec Ins))) (set! lk-b (new (Vec Ins))) (set! lk-c (new (Vec Ins)))
+  (.clear vm-v) (.clear vm-u) (.clear vm-r) (.clear pt-key) (.clear pt-reg) (.clear ma-ins)
+  (def wide (* 2 vc-n))
+  (set! vc-to vc-pre) (set! vp-all -1)
+  (set! vp-op O-LT) (set! vp-end oend) (set! vp-i oi)
+  (set! vp-lim (vplus oend (- 1 wide)))
+  (also (vcmp O-LT vp-lim oend)) (also (vcmp O-LT oi vp-lim))
+  (def zero (vop V-DUP (vk 0) -1 -1 0))
+  (def ones (vop V-EQ zero zero -1 0))
+  (def accs (new (Vec i64)))
+  (for [j 0 (* vc-n (.len su-reg))] (def acc (vn-reg T-V)) (vmove acc zero) (.push accs acc))
+  ;; before the inner loop
+  (set! vc-to lk-a)
+  (set! lk-i -1)
+  (def code (.code (bk f ih)))
+  (var np 0)
+  (while (= (.op (at code np)) M-PHI) (inc! np))
+  (def pv (new (Vec i64)))                                 ; the lanes of the phis: np * vc-n registers, or -1 for the common counter
+  (def le (block-end (bk f latch)))
+  (set! iv-latch latch)
+  (for [k 0 np]
+    (def i (at code k))
+    (def next (phi-from i latch))
+    (def s (step-of l i))
+    (def common (and (!= s 0) (stays o (phi-from i p)) (= (.op le) M-BRC) (= (.a le) next) (stays o (.b le)) (= (at lu-uses (.d i)) 1) (= (at lu-uses next) 2)))
+    (when common
+      (set! lk-i (vn-reg T-I))
+      (set! lk-iop (if (= (at (.args le) 0) ih) (.n le) (not-op (.n le)))) (set! lk-iend (.b le))
+      (vmove lk-i (phi-from i p)))
+    (for [u 0 vc-n]
+      (if common
+          (.push pv -1)
+          (do (def r (vn-reg T-V)) (vmove r (in-lanes (phi-from i p) u)) (.push pv r)))))
+  (for [k 0 np] (for [u 0 vc-n] (when (>= (at pv (+ (* k vc-n) u)) 0) (set-lanes (.d (at code k)) u (at pv (+ (* k vc-n) u))))))
+  (def run (new (Vec i64)))                                ; masks: does the inner loop still run?
+  (for [u 0 vc-n] (def r (vn-reg T-V)) (vmove r ones) (.push run r))
+  (def mc (.code (bk f m)))
+  (var nm 0)
+  (while (= (.op (at mc nm)) M-PHI) (inc! nm))
+  (def res (new (Vec i64)))                                ; the lanes of the phis of m
+  (for [k 0 (* nm vc-n)] (def r (vn-reg T-V)) (vmove r zero) (.push res r))
+  ;; the inner loop
+  (set! vc-to lk-b)
+  (for [bi 0 (.len chain)]
+    (def x (at chain bi))
+    (def e (block-end (bk f x)))
+    (when (and (!= (.op e) M-JMP) (or (!= x latch) (< lk-i 0)))
+      (def way (if (= (at (.args e) 0) m) 0 1))            ; 0: the loop ends if the comparison is true
+      (for [u 0 vc-n]
+        (def c (in-mask (.n e) (.a e) (.b e) (= (.op e) M-BRF) u))
+        (def now (if (= way 0) (vop V-AND (at run u) c -1 0) (vop V-BIC (at run u) c -1 0)))
+        (for [k 0 nm]
+          (def v (phi-from (at mc k) x))
+          (unless (and (is-k v) (= (k-of v) 0))
+            (def r (at res (+ (* k vc-n) u)))
+            (vupdate V-OR r r (vop V-AND now (in-lanes v u) -1 0))))
+        (vupdate (if (= way 0) V-BIC V-AND) (at run u) (at run u) c))))
+  (when (>= lk-i 0) (for [k 0 nm] (for [u 0 vc-n] (in-lanes (phi-from (at mc k) latch) u) (do)))) ; needed after the loop
+  (def nexts (new (Vec i64)))
+  (for [k 0 np] (for [u 0 vc-n] (.push nexts (if (< (at pv (+ (* k vc-n) u)) 0) -1 (in-lanes (phi-from (at code k) latch) u)))))
+  (for [j 0 (.len nexts)] (when (>= (at nexts j) 0) (def t (vn-reg T-V)) (vmove t (at nexts j)) (set! (at nexts j) t)))
+  (for [j 0 (.len nexts)] (when (>= (at nexts j) 0) (vmove (at pv j) (at nexts j))))
+  (when (>= lk-i 0)
+    (def st (new-ins M-BIN lk-i lk-i O-ADD))
+    (for [k 0 np] (when (< (at pv (* k vc-n)) 0) (set! (.b st) (vk (step-of l (at code k))))))
+    (.push lk-b st))
+  (var left (at run 0))
+  (for [u 1 vc-n] (set! left (vop V-OR left (at run u) -1 0)))
+  (set! lk-any (vop V-ANY left -1 -1 0))
+  ;; after it: those that ran to the end, and the sums
+  (set! vc-to lk-c)
+  (when (>= lk-i 0)
+    (for [k 0 nm]
+      (for [u 0 vc-n]
+        (def r (at res (+ (* k vc-n) u)))
+        (vupdate V-OR r r (vop V-AND (at run u) (in-lanes (phi-from (at mc k) latch) u) -1 0)))))
+  (for [k 0 nm] (for [u 0 vc-n] (set-lanes (.d (at mc k)) u (at res (+ (* k vc-n) u)))))
+  (for [j 0 (.len su-reg)]
+    (set! su-seen 0)
+    (set! su-op O-ADD)
+    (for [u 0 vc-n] (unless (add-parts (at su-next j) (at su-reg j) u (at accs (+ (* j vc-n) u))) (return false)))
+    (when (!= (* vc-n (at lu-uses (at su-reg j))) su-seen) (return false)))
+  (unless vc-ok (return false))
+  (for [k 0 (.len ct-reg)]
+    (def i (new-ins M-BIN (at ct-reg k) (at ct-reg k) O-ADD)) (set! (.b i) (vk (* wide (at ct-step k))))
+    (.push lk-c i))
+  (finish-sums accs true)
+  (set! vp-ok vp-all)
+  (set! lk-head h)
+  (set! (.k (block-end (bk f olatch))) MARK)
+  true)
+
+(defn plan-lockstep [f MFn]                                ; SSA form, with the tables of gvn
+  (set! lk-head -1)
+  (find-dominators f) (find-loops f) (find-defs f) (vn-cover f)
+  (for [l 0 (.len lp-head)]
+    (when (and (< lk-head 0) (>= (at lp-up l) 0) (not (has-i lp-up l)))
+      (def h (at lo-seq (at lp-head (at lp-up l))))
+      (unless (or (has-i lk-done h) (.cold (bk f h)))
+        (.push lk-done h)
+        (when (try-lockstep f l) (do))))))
+(var lk-done (new (Vec i64)))
+
+(defn add-lockstep [f MFn]                                 ; plain code
+  (find-dominators f) (find-loops f)
+  (def h lk-head)
+  (def l (loop-of-head h))
+  (def latch (if (>= l 0) (find-mark f l) -1))
+  (def p (if (>= l 0) (pre-of l) -1))
+  (when (or (< latch 0) (< p 0)) (return))
+  (def e (block-end (bk f latch)))
+  (def x (if (in-loop l (at (.args e) 0)) (at (.args e) 1) (at (.args e) 0)))
+  (def like (bk f h))
+  (def g (add-block f vc-pre like)) (def a (add-block f lk-a like)) (def b (add-block f lk-b like))
+  (def b2 (add-block f (new (Vec Ins)) like)) (def c (add-block f lk-c like)) (def t (add-block f vc-post like))
+  (.push lk-done a) (.push vc-done b)
+  (def e1 (new-ins M-BR -1 vp-ok 0)) (set! (.args e1) (two a h)) (.push vc-pre e1)
+  (.push lk-a (new-ins M-JMP -1 -1 b))
+  (def e2 (new-ins M-BR -1 lk-any 0)) (set! (.args e2) (two b2 c)) (.push lk-b e2)
+  (if (>= lk-i 0)
+      (do (def e3 (new-ins M-BRC -1 lk-i lk-iop)) (set! (.b e3) lk-iend) (set! (.args e3) (two b c)) (.push (.code (bk f b2)) e3))
+      (.push (.code (bk f b2)) (new-ins M-JMP -1 -1 b)))
+  (def e4 (new-ins M-BRC -1 vp-i vp-op)) (set! (.b e4) vp-lim) (set! (.args e4) (two a t)) (.push lk-c e4)
+  (def e5 (new-ins M-BRC -1 vp-i vp-op)) (set! (.b e5) vp-end) (set! (.args e5) (two h x)) (.push vc-post e5)
+  (redirect (block-end (bk f p)) h g)
+  (def new-blocks (new (Vec i64)))
+  (.push new-blocks g) (.push new-blocks a) (.push new-blocks b) (.push new-blocks b2) (.push new-blocks c) (.push new-blocks t)
+  (for [k 0 (.len new-blocks)] (set! (.order f) (put-before (.order f) h (at new-blocks k)))))

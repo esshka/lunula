@@ -1,0 +1,4 @@
+The pictures in this folder (*.webp) and the Lunula logo (logo.svg, favicon.svg, logo-painted.webp):
+Copyright (c) 2026 eugeny. All rights reserved. The MIT license of the repository does not include them.
+
+The fonts (*.woff2) have the SIL Open Font License: see OFL.txt.

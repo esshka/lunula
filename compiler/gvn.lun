@@ -1,0 +1,271 @@
+;; gvn.lun — no repeated work: equal calculations, reads of memory that a register already has, branches
+;; with a known answer, and results that nobody reads. Needs SSA form.
+
+(var vn-num 0)                                             ; number of the block being read
+(var vn-out (new (Vec Ins)))                               ; its new code
+(var ht-head (new (Vec i64)))                              ; table of calculations: hash -> last entry
+(var ht-slot (new (Vec i64))) (var ht-next (new (Vec i64))) (var ht-ins (new (Vec Ins))) (var ht-at (new (Vec i64)))
+
+(defn hash-ins [i Ins] -> i64
+  (var h (+ (* (.op i) 31) (.n i)))
+  (set! h (+ (* h 1000003) (.a i))) (set! h (+ (* h 1000003) (.b i))) (set! h (+ (* h 1000003) (.c i)))
+  (set! h (+ (* h 31) (.k i)))
+  (for [j 0 (.len (.args i))] (set! h (+ (* h 1000003) (at (.args i) j))))
+  (bit-and (bit-xor h (>> h 23)) 4095))
+(defn find-same [i Ins] -> i64
+  (var e (at ht-head (hash-ins i)))
+  (while (>= e 0)
+    (when (and (same-ins (at ht-ins e) i) (dominates (at ht-at e) vn-num)) (return (.d (at ht-ins e))))
+    (set! e (at ht-next e)))
+  -1)
+(defn note-ins [i Ins]
+  (def h (hash-ins i))
+  (.push ht-slot h) (.push ht-ins i) (.push ht-at vn-num) (.push ht-next (at ht-head h))
+  (set! (at ht-head h) (- (.len ht-ins) 1)))
+
+(defn vn-put [i Ins] -> i64                                ; add i to the new code if it is necessary; the register with its result
+  (var n 0) (var going true)
+  (while (and going (< n 40))
+    (inc! n)
+    (def r (simpler i))
+    (when (>= r 0) (return r))
+    (when (= r KEEP) (set! going false)))
+  (def pure (is-pure i))
+  (when pure (def s (find-same i)) (when (>= s 0) (return s)))
+  (when (is-load i)
+    (def s (held-in av i)) (when (>= s 0) (return s))
+    (def h (half-word i)) (when (>= h 0) (return h)))
+  (cond ((is-store i) (forget-store i))
+        ((or (is-barrier i) (= (.op i) M-COPY) (= (.op i) M-FILL)) (forget-touched i))
+        (else (do)))
+  (when (>= (.d i) 0) (set! (at vn-def (.d i)) i))
+  (cond (pure (note-ins i))
+        ((is-load i) (remember i))
+        ((or (= (.op i) M-ST) (= (.op i) M-STX)) (remember-store i))
+        (else (do)))
+  (.push vn-out i)
+  (.d i))
+
+(defn each-rep [i Ins]                                     ; use the final registers, also in a phi
+  (def op (.op i))
+  (set! (.a i) (rep (.a i))) (set! (.b i) (rep (.b i))) (set! (.c i) (rep (.c i)))
+  (when (or (< op M-BR) (> op M-SEL))
+    (for [k 0 (.len (.args i))]
+      (when (or (!= op M-PHI) (= (% k 2) 1)) (set! (at (.args i) k) (rep (at (.args i) k)))))))
+
+(defn same-phi [i Ins] -> i64                              ; the register that i is a copy of, or -1
+  (var u -1)
+  (def n (/ (.len (.args i)) 2))
+  (for [k 0 n]
+    (def v (rep (at (.args i) (+ (* k 2) 1))))
+    (set! (at (.args i) (+ (* k 2) 1)) v)
+    (when (!= v (.d i)) (if (or (= u -1) (= u v)) (set! u v) (set! u -2))))
+  (when (>= u 0) (return u))
+  (for [k 0 (.len vn-out)]
+    (def p (at vn-out k))
+    (when (and (= (.op p) M-PHI) (= (at (.cls vn-f) (.d p)) (at (.cls vn-f) (.d i))) (same-args (.args p) (.args i))) (return (.d p))))
+  -1)
+
+(defn learn-from [f MFn, p i64, b i64, num i64]            ; b runs only after p
+  (def e (block-end (bk f p)))
+  (when (and (= (.op e) M-BRC) (!= (at (.args e) 0) (at (.args e) 1)))
+    (def s (set-of (.n e)))
+    (learn (rep (.a e)) (rep (.b e)) (if (= (at (.args e) 0) b) s (- 7 s)) (is-unsigned (.n e)) num)))
+
+(defn gvn [f MFn] -> bool                                  ; true if blocks went away, so a second run can find more
+  (find-dominators f)
+  (find-loops f)
+  (set! vn-f f)
+  (def nv (.len (.cls f)))
+  (.clear vn-rep) (.clear vn-def)
+  (for [v 0 nv] (.push vn-rep v) (.push vn-def g-noins))
+  (for [i 0 (.len lo-seq)]
+    (def code (.code (bk f (at lo-seq i))))
+    (for [k 0 (.len code)] (when (>= (.d (at code k)) 0) (set! (at vn-def (.d (at code k))) (at code k)))))
+  (find-private f)
+  (if (= (.len ht-head) 0)
+      (do (fill ht-head 4096 -1) (fill kn-head 1024 -1))
+      (do (for [e 0 (.len ht-slot)] (set! (at ht-head (at ht-slot e)) -1)) ; only what the last function used
+          (for [e 0 (.len kn-a)] (set! (at kn-head (kn-slot (at kn-a e) (at kn-b e))) -1))))
+  (.clear ht-next) (.clear ht-ins) (.clear ht-at) (.clear ht-slot)
+  (.clear kn-a) (.clear kn-b) (.clear kn-set) (.clear kn-u) (.clear kn-at) (.clear kn-next)
+  (set! av-end (new (Vec (Vec Ins))))
+  (for [b 0 (.len (.blks f))] (.push av-end (new (Vec Ins))))
+  (var cut false)
+  (for [i 0 (.len lo-seq)]
+    (def b (at lo-seq i))
+    (def x (bk f b))
+    (def ps (at lo-pre b))
+    (set! vn-num i)
+    (set! vn-out (new (Vec Ins)))
+    (set! av (new (Vec Ins)))
+    (var back false)
+    (for [j 0 (.len ps)] (when (>= (num-of (at ps j)) i) (set! back true)))
+    (cond ((and (= (.len ps) 1) (not back))
+           (def from (at av-end (at ps 0)))
+           (for [j 0 (.len from)] (.push av (at from j)))
+           (learn-from f (at ps 0) b i))
+          ((and back (>= (at lp-of b) 0) (= (at lp-head (at lp-of b)) i) (>= (pre-of (at lp-of b)) 0))
+           (def from (at av-end (pre-of (at lp-of b))))
+           (for [j 0 (.len from)] (.push av (at from j)))
+           (forget-loop f (at lp-of b)))
+          ((and (not back) (> i 0)) (merge-held f b ps vn-out))
+          (else (do)))
+    (for [j 0 (.len tr-at)] (when (= (at tr-at j) b) (def t (at tr-ins j)) (set! (.a t) (rep (.a t))) (.push av t)))
+    (def code (.code x))
+    (def n (.len code))
+    (for [k 0 n]
+      (def e (at code k))
+      (cond
+        ((= (.op e) M-PHI)
+         (def r (same-phi e))
+         (if (>= r 0) (set! (at vn-rep (.d e)) r) (.push vn-out e)))
+        ((= k (- n 1))
+         (each-rep e)
+         (when (simpler-end e) (set! cut true))
+         (.push vn-out e))
+        (else
+         (def d (.d e))
+         (each-rep e)
+         (def r (vn-put e))
+         (when (and (>= d 0) (!= r d)) (set! (at vn-rep d) r)))))
+    (set! (.code x) vn-out)
+    (set! (at av-end b) av))
+  (for [i 0 (.len lo-seq)]                                 ; what goes back into a loop was not known when the loop started
+    (def code (.code (bk f (at lo-seq i))))
+    (for [k 0 (.len code)] (each-rep (at code k))))
+  (.clear tr-at) (.clear tr-ins)
+  (when cut (drop-blocks f))
+  cut)
+
+(defn drop-blocks [f MFn]                                  ; after a branch became a jump: paths that do not exist any more
+  (find-order f)
+  (def order (new (Vec i64)))
+  (for [i 0 (.len (.order f))] (when (>= (num-of (at (.order f) i)) 0) (.push order (at (.order f) i))))
+  (set! (.order f) order)
+  (for [i 0 (.len lo-seq)]
+    (def b (at lo-seq i))
+    (def code (.code (bk f b)))
+    (var k 0)
+    (while (= (.op (at code k)) M-PHI)
+      (def as (.args (at code k)))
+      (def keep (new (Vec i64)))
+      (for [j 0 (/ (.len as) 2)]
+        (when (has-i (at lo-pre b) (at as (* j 2))) (.push keep (at as (* j 2))) (.push keep (at as (+ (* j 2) 1)))))
+      (set! (.args (at code k)) keep)
+      (inc! k))))
+
+;; --- values that memory brings from one trip of a loop to the next ----------------------------------------------
+;; If only the loop itself writes a field that it reads, a phi at the start of the loop has the value, and the next
+;; run of gvn uses it. So the length of a growing Vec stays in a register. The end of a trip reads the field for the
+;; phi; gvn finds that value in a register too.
+(var tr-at (new (Vec i64)))                                ; first block of a loop
+(var tr-ins (new (Vec Ins)))                               ; a read whose result is known there
+(defn only-own-writes [f MFn, l i64, i Ins] -> bool        ; do the writes in loop l either go to the same place as i reads, or surely not?
+  (def body (at lp-body l))
+  (for [bi 0 (.len body)]
+    (def b (bk f (at body bi)))
+    (unless (.cold b)                                      ; a rare path reads the field again
+      (for [k 0 (.len (.code b))]
+        (def x (at (.code b) k))
+        (cond ((is-store x)
+               (when (and (may-touch x i) (not (and (= (.op x) M-ST) (= (rep (.a x)) (rep (.a i))) (= (.n x) (.n i)) (= (.w x) 8)))) (return false)))
+              ((or (= (.op x) M-COPY) (= (.op x) M-FILL) (and (is-barrier x) (or (not (is-call (.op x))) (is-real-call b k))))
+               (when (changes x i) (return false)))
+              (else (do))))))
+  true)
+(defn share-trips [f MFn] -> bool                          ; right after gvn: it uses av-end
+  (.clear tr-at) (.clear tr-ins)
+  (when (= (.len lp-head) 0) (return false))
+  (find-defs f)
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (def ps (at lo-pre h))
+    (def p (pre-of l))
+    (when (and (>= p 0) (= (.len ps) 2) (not (.cold (bk f h))))
+      (def latch (if (= (at ps 0) p) (at ps 1) (at ps 0)))
+      (def phis (new (Vec Ins))) (def seen (new (Vec Ins)))
+      (def body (at lp-body l))
+      (for [bi 0 (.len body)]
+        (def code (.code (bk f (at body bi))))
+        (for [k 0 (.len code)]
+          (def i (at code k))
+          (when (and (= (.op i) M-LD) (or (= (.k i) A-HDR) (>= (.k i) A-FLD)) (< (.len phis) 40)
+                     (not (.cold (bk f (at body bi)))) (dominates (at df-num (.a i)) (num-of p)))
+            (var ok true)
+            (for [j 0 (.len seen)] (when (same-read (at seen j) i) (set! ok false)))
+            (.push seen i)
+            (when (and ok (only-own-writes f l i))
+              (var u (rep (held-in (at av-end p) i)))
+              (when (< u 0) (set! u (read-again f p i)))
+              (def y (read-again f latch i))
+              (def x (new-ins M-PHI (vn-reg (at (.cls f) (.d i))) -1 0))
+              (set! (.args x) (two p u)) (.push (.args x) latch) (.push (.args x) y)
+              (.push phis x)
+              (set! (at vn-def (.d x)) x)
+              (.push tr-at h)
+              (.push tr-ins (Ins :op M-LD :d (.d x) :a (.a i) :b -1 :c -1 :n (.n i) :w (.w i) :k (.k i) :args g-noints))))))
+      (when (> (.len phis) 0)
+        (def code (.code (bk f h)))
+        (for [k 0 (.len code)] (.push phis (at code k)))
+        (set! (.code (bk f h)) phis))))
+  (> (.len tr-at) 0))
+(defn read-again [f MFn, b i64, i Ins] -> i64              ; the read i at the end of block b
+  (def d (vn-reg (at (.cls f) (.d i))))
+  (def x (Ins :op M-LD :d d :a (.a i) :b -1 :c -1 :n (.n i) :w (.w i) :k (.k i) :args g-noints))
+  (set! (at vn-def d) x)
+  (before-end (bk f b) x)
+  d)
+
+;; --- results that nobody reads ----------------------------------------------------------------------------------
+
+(var dc-need (new (Vec bool)))                             ; register -> somebody reads it
+(var dc-work (new (Vec i64)))
+(defn want-v [v i64] (when (and (>= v 0) (not (at dc-need v))) (set! (at dc-need v) true) (.push dc-work v)))
+(defn want-all [i Ins] (reads i) (def vs (copy-i ra-read)) (for [j 0 (.len vs)] (want-v (at vs j))))
+(defn idle-memory [i Ins] -> i64                           ; the object that i only writes or frees, or -1; needs find-private
+  (def op (.op i))
+  (def p (cond ((is-store i) (.a i)) ((= op M-FILL) (.a i))
+               ((and (= op M-EXT) (= (.name (at g-exts (.n i))) "free")) (at (.args i) 0))
+               (else -1)))
+  (when (< p 0) (return -1))
+  (def r (root-of p))
+  (if (and (= (.op (at vn-def r)) M-EXT) (= (.name (at g-exts (.n (at vn-def r)))) "malloc") (is-private r)) r -1))
+
+(defn no-dead [f MFn]                                      ; after gvn, whose tables it uses
+  (vn-cover f)
+  (find-private f)
+  (set! dc-need (falses (.len (.cls f))))
+  (.clear dc-work)
+  (def idle (new (Vec Ins))) (def idle-r (new (Vec i64)))  ; writes to objects that maybe nobody reads
+  (for [i 0 (.len lo-seq)]
+    (def x (bk f (at lo-seq i)))
+    (dead-stores f x)
+    (for [k 0 (.len (.code x))]
+      (def e (at (.code x) k))
+      (unless (or (is-pure e) (is-load e) (= (.op e) M-PHI))
+        (def r (idle-memory e))
+        (cond ((>= r 0) (.push idle e) (.push idle-r r))
+              ((and (= (.op e) M-EXT) (= (.name (at g-exts (.n e))) "malloc") (is-private (.d e)) (is-k (at (.args e) 0)) (< (k-of (at (.args e) 0)) 65536)) (do))
+              (else (want-all e))))))
+  (var again true)
+  (while again
+    (while (> (.len dc-work) 0)
+      (def i (at vn-def (.pop dc-work)))
+      (when (> (.op i) 0) (want-all i)))
+    (set! again false)
+    (for [k 0 (.len idle)]
+      (when (and (>= (at idle-r k) 0) (at dc-need (at idle-r k)))
+        (set! (at idle-r k) -1)
+        (want-all (at idle k))
+        (set! again true))))
+  (for [k 0 (.len idle)] (when (>= (at idle-r k) 0) (set! (.op (at idle k)) 0)))
+  (for [i 0 (.len lo-seq)]
+    (def x (bk f (at lo-seq i)))
+    (def keep (new (Vec Ins)))
+    (for [k 0 (.len (.code x))]
+      (def e (at (.code x) k))
+      (def d (.d e))
+      (def can-go (or (is-pure e) (is-load e) (= (.op e) M-PHI) (and (= (.op e) M-EXT) (= (.name (at g-exts (.n e))) "malloc") (is-private d))))
+      (unless (or (= (.op e) 0) (and (>= d 0) can-go (not (at dc-need d)))) (.push keep e)))
+    (set! (.code x) keep)))

@@ -1,0 +1,11 @@
+;; Counts 5M pseudo-random keys in a hash map with 500K different keys.
+(defn main []
+  (def m (new (Map i64 i64)))
+  (var x 42)
+  (for [i 0 5000000]
+    (set! x (bit-and (+ (* x 1103515245) 12345) 2147483647))
+    (def e (.entry m (% (>> x 8) 500000) 0))
+    (+= (at m.vals e) 1))
+  (var top 0)
+  (for [i 0 m.len] (set! top (max top (.val-at m i))))
+  (println m.len " " top))

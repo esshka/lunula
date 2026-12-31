@@ -1,0 +1,9 @@
+;; Builds, counts and drops binary trees: small objects that own other objects.
+(defstruct Tree [left (Option Tree), right (Option Tree)])
+(defn build [d i64] -> (Option Tree) (if (= d 0) None (Some (Tree (build (- d 1)) (build (- d 1))))))
+(defn count [t (Option Tree)] -> i64 (match t ((Some x) (+ 1 (count x.left) (count x.right))) (None 0)))
+(defn main []
+  (var s 0)
+  (for [i 0 200] (def t (build 14)) (+= s (count t)))
+  (def long (build 20))
+  (println s " " (count long)))

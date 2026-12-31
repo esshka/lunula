@@ -1,0 +1,259 @@
+;; effect.lun — algebraic effects: a function asks for something, and the nearest handler decides
+;; what happens: answer and continue, continue later, or never continue.
+;;
+;;   (use std/effect [defeffect handle resume])
+;;   (defeffect Gen (yield [x i64]))
+;;   (defn count-to [n i64] (for [i 0 n] (yield i)))
+;;   (handle (count-to 1000)
+;;     (yield [x] k (println x) (when (< x 3) (resume k))))   ; 0 1 2 3
+;;
+;; The body of a `handle` runs on a stack of its own, a fiber. An operation switches to the stack
+;; where the handler was installed, and `resume` switches back. The compiler knows only
+;; `raw/switch`, `defcap` and `:gives`; all the rest is here.
+;;
+;; Memory: a continuation that nobody resumes frees its stack when it goes out of scope, but not
+;; the values that the stopped code owns. The arguments and the answer of an operation go through a box:
+;; `raw/store` gives them to the box, and `raw/take` gives them to the code on the other side.
+
+(extern mprotect [Ptr i64 i32] -> i32)
+
+(def STACK 8388608)                                        ; as large as the main one; only touched pages use memory
+(def EDGE 65536)                                           ; below it: touching this stops the program
+
+;; A closure of any type, only to keep it. Releasing a closure does not need its type.
+(deftype Any (fn [] void))
+(defn- nothing [])
+(defn- (any F) [f F] -> Any
+  (def p (core/mem-alloc 8))
+  (raw/store p 0 f)
+  (def a (raw/take Any p 0))
+  (core/mem-free p)
+  a)
+
+;; sp must be the first field, back the second and body the third: raw/switch stores stack pointers there.
+(defstruct Fiber [sp Ptr, back Ptr, body Any, memory Ptr, stack Ptr, box Ptr, ; box: arguments, answer or result
+                  up i64, gen i64, base i64, top i64, event i64,
+                  keys (Vec i64), fns (Vec Any), calls (Vec Ptr)]) ; one entry per operation; entry 0 is the end of the body
+
+;; The type of a continuation: resume it with an A, and its `handle` gives an R. The number is a
+;; fiber and the number of its uses, so an old one can never reach something new.
+(defstruct (Cont A R) [id i64])
+(defstruct (Handler R) [fiber i64])
+
+(var fibers (first-fibers))                                ; number 0 is the main stack
+(var spare (new (Vec i64)))                                ; fibers that can be used again
+(var grave (new (Vec Any)))                                ; closures to release later: the last one can be running
+(var cur 0)                                                ; the fiber that runs now
+(var to-fiber 0) (var to-event 0)                          ; where the next operation goes
+(var ids 0)
+(var keys (new (Map str i64)))
+
+(defn- new-fiber [memory Ptr, stack Ptr] -> Fiber
+  (Fiber :sp (raw/null) :back (raw/null) :body nothing :memory memory :stack stack :box (core/mem-alloc 128)
+         :up 0 :gen 1 :base 0 :top 0 :event 0 :keys (new (Vec i64)) :fns (new (Vec Any)) :calls (new (Vec Ptr))))
+(defn- first-fibers [] -> (Vec Fiber) [(new-fiber (raw/null) (raw/null))])
+(impl Fiber
+  (defn drop [self] :performs []
+    (unless (= self.memory (raw/null)) (mprotect (raw/add self.stack (- EDGE)) EDGE 3))
+    (core/mem-free self.memory)
+    (core/mem-free self.box)))
+
+(defn- grow []
+  (def p (core/mem-alloc (+ STACK (* 2 EDGE))))
+  (def edge (bit-and (+ (as i64 p) (- EDGE 1)) (- EDGE)))
+  (when (!= (mprotect (as Ptr edge) EDGE 0) 0) (panic "cannot protect the end of a stack"))
+  (when (>= (.len fibers) 1048576) (panic "too many stopped computations"))
+  (.push fibers (new-fiber p (as Ptr (+ edge EDGE))))
+  (.push spare (- (.len fibers) 1)))
+
+(defn- finish [id i64]                                     ; this fiber will not run again
+  (def f (at fibers id))
+  (def old grave)
+  (set! grave f.fns)
+  (set! f.fns old)
+  (.push grave f.body)
+  (set! f.body nothing)
+  (.clear old)
+  (.clear f.keys) (.clear f.calls)
+  (+= f.gen 1)
+  (.push spare id))
+
+;; --- running a body ------------------------------------------------------------------------------------
+
+(defn- (start T) []                                        ; the first function on the stack of a fiber
+  (raw/store (.box (at fibers cur)) 0 ((raw/load (fn [] T) (as Ptr (at fibers cur)) 16)))
+  (def f (at fibers cur))
+  (set! f.event 0)
+  (set! f.top cur)
+  (set! cur f.up)
+  (raw/switch (as Ptr f) f.back))
+
+(defn- make [body Any, start-fn Ptr, end-fn Any, end-call Ptr] -> i64
+  (when (= (.len spare) 0) (grow))
+  (def id (.pop spare))
+  (def f (at fibers id))
+  (set! f.body body)
+  (.push f.keys 0) (.push f.fns end-fn) (.push f.calls end-call)
+  (def sp (raw/add f.stack (- STACK 32)))
+  (raw/store sp 0 (raw/load Ptr start-fn 0))
+  (raw/store sp 8 1) (raw/store sp 16 0) (raw/store sp 24 0)
+  (set! f.sp sp)
+  id)
+
+;; Continue the fibers from t up to b, and serve what comes back: the end of the body, or an operation.
+(defn- (enter R) [b i64, t i64] -> R
+  (set! (.up (at fibers b)) cur)
+  (set! cur t)
+  (raw/switch (raw/add (as Ptr (at fibers b)) 8) (.sp (at fibers t)))
+  (def f (at fibers b))
+  (def from f.top)
+  (def g (at fibers from))
+  (def fun (as Ptr (at f.fns f.event))) (def call (at f.calls f.event))
+  (def k (bit-or (<< g.gen 20) from))
+  (when (= f.event 0) (finish b))
+  (if (= call (raw/null))                                  ; no `return` clause: the result of the body is the answer
+      (raw/take R g.box 0)
+      (become ((as (fn [Ptr Ptr i64] R) call) fun g.box k))))
+
+(defn (handler T) [body (fn [] T)] -> (Handler T) :performs []
+  (Handler (make (any body) (as Ptr (inst start T)) nothing (raw/null))))
+(defn- (end-call T R) [f (fn [T] R), box Ptr, k i64] -> R (become (f (raw/take T box 0))))
+(defn- (end-call0 R) [f (fn [] R), box Ptr, k i64] -> R (become (f)))
+(defn (handler1 T R) [body (fn [] T), end (fn [T] R)] -> (Handler R) :performs []
+  (Handler (make (any body) (as Ptr (inst start T)) (any end) (as Ptr (inst end-call T R)))))
+(defn (handler0 R) [body (fn [] void), end (fn [] R)] -> (Handler R) :performs []
+  (Handler (make (any body) (as Ptr (inst start void)) (any end) (as Ptr (inst end-call0 R)))))
+(defn (on F R) [h (Handler R), key i64, f F, call Ptr] :performs []
+  (def x (at fibers h.fiber))
+  (.push x.keys key) (.push x.fns (any f)) (.push x.calls call))
+(defn (run R) [h (Handler R)] -> R :performs []
+  (def b h.fiber)
+  (when (= b 0) (panic "this handler has already run"))
+  (set! h.fiber 0)
+  ((inst enter R) b b))
+
+;; --- operations and continuations ----------------------------------------------------------------------------
+
+(defn new-id [] -> i64 :performs [] (inc! ids) ids)
+(defn key [id i64, types str] -> i64 :performs []          ; under `lunula watch`, new types make a new operation
+  (def s (str id " " types))
+  (unless (.has keys s) (.put keys (str id " " types) (+ (.len keys) 1)))
+  (.get-or keys s 0))
+
+(defn ask [key i64, name str] -> Ptr :performs []          ; find the handler; returns the place for the arguments
+  (var b cur)
+  (while (> b 0)
+    (def f (at fibers b))
+    (for [i 1 (.len f.keys)]
+      (when (= (at f.keys i) key)
+        (set! to-fiber b)
+        (set! to-event i)
+        (return (.box (at fibers cur)))))
+    (set! b f.up))
+  (panic (str "`" name "` has no handler here")))
+(defn stop [box Ptr] :performs []                          ; run the handler; returns when somebody resumes
+  (def me (at fibers cur))
+  (def f (at fibers to-fiber))
+  (set! me.base to-fiber)
+  (set! f.event to-event)
+  (set! f.top cur)
+  (set! cur f.up)
+  (raw/switch (as Ptr me) f.back))
+
+(defn- claim [k i64] -> i64                                ; a continuation runs at most one time
+  (def t (bit-and k 1048575))
+  (def f (at fibers t))
+  (when (!= f.gen (>> k 20)) (panic "this continuation was already used"))
+  (+= f.gen 1)
+  t)
+(defn (resume0 R) [k (Cont void R)] -> R :performs []
+  (def t (claim k.id))
+  (become ((inst enter R) (.base (at fibers t)) t)))
+(defn (resume1 A R) [k (Cont A R), v A] -> R :performs []
+  (def t (claim k.id))
+  (raw/store (.box (at fibers t)) 0 v)
+  (become ((inst enter R) (.base (at fibers t)) t)))
+
+(defn (own A R) [k (Cont A R)] -> (Cont A R) :performs [] (take k)) ; so that a clause can give it away with `take`
+(defn- cancel [k i64]
+  (var i (bit-and k 1048575))
+  (when (= (.gen (at fibers i)) (>> k 20))
+    (def b (.base (at fibers i)))
+    (while (!= i b) (def up (.up (at fibers i))) (finish i) (set! i up))
+    (finish b)))
+(impl (Cont A R)
+  (defn new [id i64] -> (Cont A R) :performs [] (Cont id))
+  (defn drop [self] :performs [] (cancel self.id)))
+
+;; --- the forms -----------------------------------------------------------------------------------------------------
+
+(comptime
+  (defn effect-names [ps] (map first (partition 2 ps)))
+  (defn effect-types [ps] (map second (partition 2 ps)))
+  (defn effect-op [cap op]                                 ; the definitions for one operation
+    (let [n (first op)
+          ps (if (vector? (second op)) (second op) (error "expected (name [parameter type ...] -> type)"))
+          res (if (= (nth op 2) '->) (nth op 3) 'void)
+          ans (if (= res 'never) 'void res)
+          part (symbol (str cap "/" n))
+          sub (fn [s] (symbol (str n ":" s)))
+          box (gensym "box") f (gensym "f") k (gensym "k") h (gensym "h")
+          clause `(fn [~@(effect-types ps) (effect/Cont ~ans R)] R)
+          stores (map (fn [i] `(raw/store ~box ~(* i 8) ~(nth (effect-names ps) i))) (range (count (effect-names ps))))
+          loads (map (fn [i] `(raw/take ~(nth (effect-types ps) i) ~box ~(* i 8))) (range (count (effect-types ps))))]
+      (if (> (count stores) 16) (error "an operation can have 16 parameters"))
+      `((var ~(sub "id") (effect/new-id))
+        (def ~(sub "key") (effect/key ~(sub "id") ~(str ps res)))
+        (defn ~n ~ps -> ~res :performs [~part]
+          (def ~box (effect/ask ~(sub "key") ~(str part)))
+          ~@stores
+          (effect/stop ~box)
+          ~(cond ((= res 'never) `(core/panic ~(str "`" part "` does not return, so it cannot be resumed")))
+                 (else `(raw/take ~res ~box 0))))
+        (defn (~(sub "call") R) [~f ~clause ~box Ptr ~k i64] -> R :performs []
+          (become (~f ~@loads (new (effect/Cont ~ans R) ~k))))
+        (defn (~(sub "on") R) [~h (effect/Handler R) ~f ~clause] :performs []
+          (effect/on ~h ~(sub "key") ~f (as Ptr (inst ~(sub "call") R))))
+        (defn (~(sub "in") T) [~f (fn [] T)] -> (fn [] T) :performs [] :gives [~part] ~f))))
+
+  ;; `(resume k ...)` as the last thing a clause does: a tail call, so a loop of operations needs no stack
+  (defn effect-last [k f]
+    (let [h (if (list? f) (first f) nil)
+          end (fn [xs] (concat (take-n (- (count xs) 1) xs) (list (effect-last k (last xs)))))
+          arms (fn [n] (concat (take-n n f) (map end (drop n f))))]
+      (cond ((not (list? f)) f)
+            ((and (or (= h 'resume) (= h 'effect/resume)) (= (second f) k)) `(become (~h (take ~k) ~@(drop 2 f))))
+            ((and (or (= h 'do) (= h 'when) (= h 'unless) (= h 'let)) (> (count f) 1)) (end f))
+            ((= h 'if) (concat (take-n 2 f) (map (fn [x] (effect-last k x)) (drop 2 f))))
+            ((= h 'cond) (arms 1))
+            ((= h 'match) (arms 2))
+            (else f))))
+  (defn effect-clause [c]                                  ; (name [parameters] k body...)
+    (if (or (not (list? c)) (< (count c) 4) (not (vector? (second c))) (not (symbol? (nth c 2))))
+        (error "expected a clause (operation [parameters] k body...)")
+        (let [k (nth c 2) k0 (gensym "k") body (drop 3 c)]
+          `(fn [~@(second c) ~k0]
+             (def ~k (effect/own ~k0))
+             ~@(take-n (- (count body) 1) body)
+             ~(effect-last k (last body)))))))
+
+(defmacro defeffect [name & ops]
+  (if (empty? ops) (error "an effect needs operations: (defeffect Name (operation [parameter type ...] -> type) ...)"))
+  `(do (defcap ~name ~@(map first ops))
+       ~@(reduce concat '() (map (fn [op] (effect-op name op)) ops))))
+
+(defmacro handle [body & clauses]
+  (let [ends (filter (fn [c] (= (first c) 'return)) clauses)
+        ops (filter (fn [c] (!= (first c) 'return)) clauses)
+        sub (fn [c s] (symbol (str (first c) ":" s)))
+        b (gensym "body") h (gensym "handler")
+        given (reduce (fn [acc c] `(~(sub c "in") ~acc)) b ops)
+        end (if (empty? ends) nil (first ends))]
+    `(let [~b (fn [] ~body)
+           ~h ~(cond ((not end) `(effect/handler ~given))
+                     ((empty? (second end)) `(effect/handler0 ~given (fn [] ~@(drop 2 end))))
+                     (else `(effect/handler1 ~given (fn ~(second end) ~@(drop 2 end)))))]
+       ~@(map (fn [c] `(~(sub c "on") ~h ~(effect-clause c))) ops)
+       (effect/run ~h))))
+
+(defmacro resume [k & v] (if (empty? v) `(effect/resume0 ~k) `(effect/resume1 ~k ~(first v))))

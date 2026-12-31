@@ -1,0 +1,412 @@
+;; memory.lun — which reads and writes can touch the same bytes, and which values memory holds. Needs SSA form.
+
+(var vn-f mf)                                              ; the function being improved
+(var vn-rep (new (Vec i64)))                               ; register -> the register to use in its place
+(var vn-def (new (Vec Ins)))                               ; register -> the instruction that sets it
+
+(defn rep [v i64] -> i64
+  (when (< v 0) (return v))
+  (var x v)
+  (while (!= (at vn-rep x) x) (set! x (at vn-rep x)))
+  x)
+(defn made-by [v i64] -> i64 (.op (at vn-def v)))
+
+(defn is-load [i Ins] -> bool (or (= (.op i) M-LD) (= (.op i) M-LDX) (= (.op i) M-VLD)))
+(defn is-store [i Ins] -> bool (or (= (.op i) M-ST) (= (.op i) M-STX) (= (.op i) M-VST)))
+(defn is-barrier [i Ins] -> bool                           ; it can change any memory that others know
+  (or (is-call (.op i)) (and (= (.op i) M-UN) (= (.n i) U-FENCE))))
+;; No effect, and the same result each time. A division is in this group because ARM64 gives 0 for a
+;; zero divisor; on a processor that stops there, `hoist` must not move it.
+(defn is-pure [i Ins] -> bool
+  (def op (.op i))
+  (or (and (<= op M-ADR) (>= op M-INT)) (and (>= op M-BIN) (<= op M-PADD) (not (and (= op M-UN) (= (.n i) U-FENCE))))
+      (and (>= op M-PICK) (<= op M-V))))
+
+;; --- fresh memory ----------------------------------------------------------------------------------
+;; What malloc returned is different from every other object. If its address stays in this function,
+;; a call can change it only if the call gets the address.
+
+(var fr-out (new (Vec bool)))                              ; register -> does its address leave the function?
+(var fr-kept (new (Vec bool)))                             ; register -> is its address stored somewhere?
+
+(var fx-fresh (new (Vec bool)))                            ; symbol -> does the function always return a new object?
+(defn is-fresh [i Ins] -> bool                             ; does it return memory that nobody else has?
+  (when (= (.op i) M-CALL) (return (at fx-fresh (.n i))))
+  (when (= (.op i) M-EXT)
+    (def s (.name (at g-exts (.n i))))
+    (return (or (= s "malloc") (= s "realloc"))))
+  false)
+(defn root-of [v0 i64] -> i64                              ; the register with the start of the object that v0 points into
+  (var v (rep v0))
+  (while (or (= (made-by v) M-PADD) (and (= (made-by v) M-UN) (or (= (.n (at vn-def v)) U-FENCE) (= (.n (at vn-def v)) U-I2P))))
+    (set! v (rep (.a (at vn-def v)))))
+  v)
+(defn is-private [r i64] -> bool (and (is-fresh (at vn-def r)) (not (at fr-out r))))
+
+(var fr-gone (new (Vec i64)))                              ; addresses that leave
+(defn leaves [v i64]
+  (when (>= v 0) (def r (root-of v)) (set! (at fr-out r) true) (.push fr-gone r)))
+(var fr-inner (new (Vec i64))) (var fr-outer (new (Vec i64))) ; an address stored in another object
+(defn find-private [f MFn]
+  (def nv (.len (.cls f)))
+  (set! fr-out (falses nv)) (set! fr-kept (falses nv))
+  (.clear fr-inner) (.clear fr-outer) (.clear fr-gone)
+  (fill fr-seen nv 0)
+  (def rets (new (Vec i64)))
+  (for [bi 0 (.len lo-seq)]
+    (def b (bk f (at lo-seq bi)))
+    (def code (.code b))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (def op (.op i))
+      (cond
+        ((or (is-load i) (= op M-PADD) (= op M-CMP) (= op M-BRC) (= op M-FILL)) (do))
+        ((or (= op M-ST) (= op M-STX))
+         (def v (if (= op M-ST) (.b i) (.c i)))
+         (when (!= (at (.cls f) v) T-F)
+           (set! (at fr-kept (root-of v)) true)
+           (.push fr-inner (root-of v)) (.push fr-outer (root-of (.a i)))))
+        ((and (= op M-UN) (or (= (.n i) U-FENCE) (= (.n i) U-I2P))) (do))
+        ((and (= op M-EXT) (= (.name (at g-exts (.n i))) "free")) (do))
+        ((and (= op M-EXT) (= (.name (at g-exts (.n i))) "realloc")) ; the new block holds all that the old one did
+         (.push fr-inner (root-of (at (.args i) 0))) (.push fr-outer (.d i)))
+        ((and (is-call op) (never-returns b k)) (do))      ; nobody sees the object after that
+        ((= op M-RET) (when (= (.ret f) T-P) (.push rets (root-of (.a i)))))
+        ((= op M-CALL) (for [j 0 (.len (.args i))] (when (fx-leaks (.n i) j) (leaves (at (.args i) j)))))
+        (else
+         (reads i)
+         (def n (.len fr-gone))
+         (for [j 0 (.len ra-read)] (when (!= (at (.cls f) (at ra-read j)) T-F) (leaves (at ra-read j))))
+         (when (is-merge op) (.truncate fr-gone n))))))       ; only one more name in this function: let-go looks through it
+  (for [k 0 (.len fr-gone)] (let-go (at fr-gone k) -1))
+  (for [k 0 (.len fr-inner)] (let-go (at fr-inner k) (at fr-outer k)))
+  (spread-out)
+  (set! fr-new (> (.len rets) 0))
+  (for [k 0 (.len rets)] (def r (at rets k)) (unless (and (is-private r) (not (at fr-kept r))) (set! fr-new false)))
+  (for [k 0 (.len rets)] (set! (at fr-out (at rets k)) true))
+  (spread-out)
+  (set! fr-some false)
+  (for [bi 0 (.len lo-seq)]
+    (def code (.code (bk f (at lo-seq bi))))
+    (for [k 0 (.len code)] (when (and (>= (.d (at code k)) 0) (is-private (.d (at code k)))) (set! fr-some true)))))
+(var fr-some false)                                        ; is there an object that is new and private?
+(var fr-new false)                                         ; does this function return a new object?
+(defn spread-out []                                        ; what an object holds leaves the function together with it
+  (var again true)
+  (while again
+    (set! again false)
+    (for [k 0 (.len fr-inner)]
+      (def r (at fr-outer k))
+      (unless (or (at fr-out (at fr-inner k)) (is-private r)) (set! (at fr-out (at fr-inner k)) true) (set! again true)))))
+
+;; The address v is stored somewhere or leaves. If it came out of another object, it is one more name for something in
+;; there, and nobody follows that name: so the things that it can be count as known outside. If the object is a parameter,
+;; the parameter counts as leaving, so a caller does the same for the object that it gave.
+(var fr-seen (new (Vec i64)))                              ; register -> bit 0: let-go saw it, bit n: open-up saw it for depth n
+(defn seen [v i64, bit i64] -> bool
+  (def old (at fr-seen v))
+  (set! (at fr-seen v) (bit-or old (<< 1 bit)))
+  (!= (bit-and (>> old bit) 1) 0))
+(defn is-merge [op i64] -> bool (or (= op M-PHI) (= op M-PICK)))
+(defn old-block [i Ins] -> i64                             ; i makes a block larger: the block before, or -1
+  (if (and (= (.op i) M-EXT) (= (.name (at g-exts (.n i))) "realloc")) (root-of (at (.args i) 0)) -1))
+(defn let-go [v i64, to i64]                               ; to: the object that gets it, or -1
+  (def i (at vn-def v)) (def c (at (.cls vn-f) v))
+  (def old (old-block i))
+  (cond ((>= old 0)                                        ; it holds what the old block did. Back in the same object, nothing left
+         (def o (at vn-def old))
+         (unless (and (is-load o) (= (root-of (.a o)) to)) (let-go old to)))
+        ((and (>= to 0) (= (old-block (at vn-def to)) v)) (do)) ; the same block, larger
+        ((or (is-fresh i) (= c T-F) (seen v 0)) (do))
+        ((is-merge (.op i)) (for [k 0 (.len (.args i))] (when (or (= (.op i) M-PICK) (= (% k 2) 1)) (let-go (root-of (at (.args i) k)) -1))))
+        ((is-load i) (when (or (!= c T-I) (and (= (.w i) 8) (< (.k i) A-FLD))) (open-up (root-of (.a i)) 1))) ; elements that change their place are read as numbers
+        ((and (= (.op i) M-CALL) (= c T-P)) (open-args i))
+        (else (do))))
+(defn open-args [i Ins]                                    ; the call i gives something that can be anywhere in its arguments
+  (for [k 0 (.len (.args i))]
+    (def a (at (.args i) k))
+    (when (= (at (.cls vn-f) a) T-P) (open-up (root-of a) 1))))
+(defn open-up [o i64, depth i64]                           ; what is `depth` steps inside of o gets known outside, with all in it
+  (def i (at vn-def o))
+  (def old (old-block i))
+  (cond ((seen o depth) (do))
+        ((>= old 0) (open-up old depth) (open-new o depth))
+        ((is-fresh i) (open-new o depth))
+        ((= (.op i) 0) (set! (at fr-out o) true))
+        ((is-load i) (open-up (root-of (.a i)) (if (< depth 6) (+ depth 1) 1)))
+        ((= (.op i) M-CALL) (open-args i))
+        ((is-merge (.op i)) (for [k 0 (.len (.args i))] (when (or (= (.op i) M-PICK) (= (% k 2) 1)) (open-up (root-of (at (.args i) k)) depth))))
+        (else (do))))
+(defn open-new [o i64, depth i64]
+  (for [k 0 (.len fr-inner)]
+    (when (= (at fr-outer k) o)
+      (def x (at fr-inner k))
+      (cond ((= x (old-block (at vn-def o))) (do))
+            ((= depth 1) (set! (at fr-out x) true))
+            (else (open-up x (- depth 1)))))))
+
+(defn maybe-kept [r i64, deep i64] -> bool                 ; can the address r be one that this function stored in a private object?
+  (def i (at vn-def r))
+  (def op (.op i))
+  (cond ((or (is-fresh i) (= op 0) (= op M-ADR) (= op M-INT) (= op M-EXT) (= op M-ICALL)) false)
+        ((= deep 0) true)
+        ((is-load i) (def c (root-of (.a i))) (or (and (is-private c) (holds-any c)) (maybe-kept c (- deep 1))))
+        ((= op M-CALL)
+         (for [k 0 (.len (.args i))]
+           (def v (at (.args i) k))
+           (when (= (at (.cls vn-f) v) T-P)
+             (def c (root-of v))
+             (when (or (and (is-private c) (holds-any c)) (maybe-kept c (- deep 1))) (return true))))
+         false)
+        (else true)))
+(defn holds-any [c i64] -> bool (for [k 0 (.len fr-outer)] (when (= (rep (at fr-outer k)) c) (return true))) false)
+
+;; What a call of a function can do, known after its own first steps.
+(var fx-known (new (Vec bool)))                            ; symbol -> is the rest valid?
+(var fx-write (new (Vec bool)))                            ; does it change memory that its caller can see?
+(var fx-out (new (Vec (Vec bool))))                        ; parameter -> can its address be somewhere after the call?
+(defn fx-init []
+  (set! fx-fresh (falses (.len m-syms)))
+  (set! fx-known (falses (.len m-syms))) (set! fx-write (falses (.len m-syms)))
+  (set! fx-out (new (Vec (Vec bool))))
+  (for [i 0 (.len m-syms)] (.push fx-out (new (Vec bool)))))
+(defn fx-leaks [s i64, p i64] -> bool (or (not (at fx-known s)) (at (at fx-out s) p)))
+(defn fx-note [f MFn]                                      ; SSA form, with the tables of gvn
+  (find-private f)
+  (var writes false) (var tail false)
+  (for [bi 0 (.len lo-seq)]
+    (def b (bk f (at lo-seq bi)))
+    (for [k 0 (.len (.code b))]
+      (def i (at (.code b) k))
+      (def op (.op i))
+      (cond ((or (is-store i) (= op M-COPY) (= op M-FILL)) (unless (is-private (root-of (.a i))) (set! writes true)))
+            ((or (= op M-TAIL) (= op M-TAILI)) (set! writes true) (set! tail true))
+            ((and (is-call op) (never-returns b k)) (do))
+            ((= op M-CALL) (when (or (not (at fx-known (.n i))) (at fx-write (.n i))) (set! writes true)))
+            ((= op M-EXT)
+             (def s (.name (at g-exts (.n i))))
+             (unless (or (= s "malloc") (and (= s "free") (is-private (root-of (at (.args i) 0))))) (set! writes true)))
+            ((is-barrier i) (set! writes true))
+            (else (do)))))
+  (def out (new (Vec bool)))
+  (for [k 0 (.len (.params f))] (.push out (at fr-out (at (.params f) k))))
+  (set! (at fx-out (.sym f)) out)
+  (set! (at fx-fresh (.sym f)) (and fr-new (not tail)))
+  (set! (at fx-write (.sym f)) writes)
+  (set! (at fx-known (.sym f)) true))
+
+(defn other-object [a i64, b i64] -> bool                  ; do the addresses a and b belong to different objects?
+  (def x (root-of a)) (def y (root-of b))
+  (when (= x y) (return false))
+  (def dx (at vn-def x)) (def dy (at vn-def y))
+  (def nx (is-fresh dx)) (def ny (is-fresh dy))
+  (when (and (= (.op dx) M-ADR) (= (.op dy) M-ADR)) (return (!= (.n dx) (.n dy))))
+  (or (and nx ny) (and nx (= (.op dy) M-ADR)) (and ny (= (.op dx) M-ADR)) (and nx (only-here x y)) (and ny (only-here y x))))
+(defn only-here [x i64, y i64] -> bool                     ; x is new and private: is y surely something else?
+  (and (not (at fr-out x)) (or (not (at fr-kept x)) (not (maybe-kept y 4)))))
+
+(defn same-class [a i64, b i64] -> bool                    ; can fields of these alias classes be the same memory?
+  (cond ((or (= a A-FIX) (= b A-FIX)) false)
+        ((or (= a A-ANY) (= b A-ANY) (= a b)) true)
+        ((= a A-HDR) (>= b A-FLD))
+        ((= b A-HDR) (>= a A-FLD))
+        (else false)))
+(defn same-kind [s Ins, l Ins] -> bool
+  (def cs (= (.k s) A-CNT)) (def cl (= (.k l) A-CNT))
+  (when (= cs cl) (return (same-class (.k s) (.k l))))
+  (def c (if cs s l)) (def o (if cs l s))                  ; a count is the upper half of a word that is first written as a whole
+  (or (= (.k o) A-ANY)
+      (and (or (= (.k o) A-HDR) (= (.k o) A-EL)) (or (= (.op o) M-LD) (= (.op o) M-ST))
+           (< (.n o) (+ (.n c) 4)) (< (.n c) (+ (.n o) (.w o))))))
+(defn may-touch [s Ins, l Ins] -> bool                     ; can the store s change what l reads (or overwrites)?
+  (unless (same-kind s l) (return false))
+  (def as (rep (.a s))) (def al (rep (.a l)))
+  (def by-n (and (or (= (.op s) M-ST) (= (.op s) M-VST)) (or (= (.op l) M-LD) (= (.op l) M-ST) (= (.op l) M-VLD) (= (.op l) M-VST))))
+  (when (and by-n (= as al))
+    (return (and (< (.n s) (+ (.n l) (.w l))) (< (.n l) (+ (.n s) (.w s))))))
+  (when (and (= (.op s) M-STX) (or (= (.op l) M-LDX) (= (.op l) M-STX)) (= as al) (= (.n s) (.n l)) (= (.w s) (.w l)) (= (.n s) (.w s)))
+    (def d (index-gap (rep (.b s)) (rep (.b l))))          ; a[i] and a[i + 1]
+    (when (= d 1) (return false)))
+  (not (other-object as al)))
+(defn index-gap [a i64, b i64] -> i64                      ; 0: equal, 1: surely different, -1: not known
+  (when (= a b) (return 0))
+  (def da (at vn-def a)) (def db (at vn-def b))
+  (when (and (= (.op da) M-INT) (= (.op db) M-INT)) (return (if (= (.n da) (.n db)) 0 1)))
+  (def xa (if (is-plus-k da) (rep (.a da)) a)) (def ka (if (is-plus-k da) (.n (at vn-def (rep (.b da)))) 0))
+  (def xb (if (is-plus-k db) (rep (.a db)) b)) (def kb (if (is-plus-k db) (.n (at vn-def (rep (.b db)))) 0))
+  (if (= xa xb) (if (= ka kb) 0 1) -1))
+(defn is-plus-k [i Ins] -> bool (and (= (.op i) M-BIN) (= (.n i) O-ADD) (= (.k i) 0) (= (made-by (rep (.b i))) M-INT)))
+
+;; --- what memory holds ---------------------------------------------------------------------------------
+
+(var av (new (Vec Ins)))                                   ; reads whose results are still what memory holds
+(var av-end (new (Vec (Vec Ins))))                         ; block -> the same list at its end
+
+(defn same-ins [a Ins, b Ins] -> bool
+  (and (= (.op a) (.op b)) (= (.a a) (.a b)) (= (.b a) (.b b)) (= (.c a) (.c b)) (= (.n a) (.n b)) (= (.w a) (.w b)) (= (.k a) (.k b))
+       (= (at (.cls vn-f) (.d a)) (at (.cls vn-f) (.d b))) (same-args (.args a) (.args b))))
+(defn same-args [a (Vec i64), b (Vec i64)] -> bool
+  (when (!= (.len a) (.len b)) (return false))
+  (for [i 0 (.len a)] (when (!= (at a i) (at b i)) (return false)))
+  true)
+(defn held-in [v (Vec Ins), i Ins] -> i64                  ; the register that has what i would read, or -1
+  (var j (- (.len v) 1))
+  (while (>= j 0) (when (same-read (at v j) i) (return (.d (at v j)))) (dec! j))
+  -1)
+(defn same-read [a Ins, b Ins] -> bool                     ; what a gave is what b would read; fields are first written with A-HDR
+  (and (= (.op a) (.op b)) (= (rep (.a a)) (.a b)) (= (rep (.b a)) (.b b)) (= (.n a) (.n b)) (= (.w a) (.w b))
+       (or (= (.k a) (.k b)) (and (= (.k a) A-HDR) (or (= (.k b) A-FIX) (>= (.k b) A-FLD))) (and (= (.k a) A-EL) (= (.k b) A-CNT)))
+       (= (at (.cls vn-f) (.d a)) (at (.cls vn-f) (.d b)))))
+(defn forget-store [s Ins]
+  (var n 0)
+  (for [i 0 (.len av)] (def e (at av i)) (unless (may-touch s e) (set! (at av n) e) (inc! n)))
+  (.truncate av n))
+(var met-at (new (Vec i64)))                               ; object -> the last call that could reach it; new sets for each call cost too much
+(var met-now 0)
+(defn met [r i64] -> bool (and (< r (.len met-at)) (= (at met-at r) met-now)))
+(defn meet-it [r i64] (while (<= (.len met-at) r) (.push met-at 0)) (set! (at met-at r) met-now))
+(defn forget-shared [i Ins]                                ; after the call i: only objects that it cannot reach stay known
+  (unless fr-some
+    (var n 0)
+    (for [j 0 (.len av)] (def e (at av j)) (when (= (.k e) A-FIX) (set! (at av n) e) (inc! n)))
+    (.truncate av n)
+    (return))
+  (inc! met-now)
+  (var any false)                                          ; it gets an address that can be any of the stored ones
+  (for [k 0 (.len (.args i))]
+    (def v (at (.args i) k))
+    (when (= (at (.cls vn-f) v) T-P)                       ; an address that became a number left the function
+      (def r (root-of v))
+      (meet-it r)
+      (when (maybe-kept r 4) (set! any true))))
+  (var again true)
+  (while again
+    (set! again false)
+    (for [k 0 (.len fr-inner)]
+      (when (and (met (rep (at fr-outer k))) (not (met (rep (at fr-inner k))))) (meet-it (rep (at fr-inner k))) (set! again true))))
+  (var n 0)
+  (for [j 0 (.len av)]
+    (def e (at av j))
+    (def r (root-of (.a e)))
+    (when (or (= (.k e) A-FIX) (and (is-private r) (not (met r)) (not (and any (at fr-kept r))))) (set! (at av n) e) (inc! n)))
+  (.truncate av n))
+(defn remember [i Ins]
+  (when (> (.len av) 200)
+    (for [j 100 (.len av)] (set! (at av (- j 100)) (at av j)))
+    (.truncate av (- (.len av) 100)))
+  (.push av i))
+(defn half-word [i Ins] -> i64                             ; i reads 4 bytes of a word with a known constant: a register with them, or -1
+  (when (or (!= (.op i) M-LD) (!= (.w i) 4) (and (!= (.k i) A-FIX) (!= (.k i) A-CNT))) (return -1))
+  (for [j 0 (.len av)]
+    (def e (at av j))
+    (def by (- (.n i) (.n e)))
+    (when (and (= (.op e) M-LD) (= (.w e) 8) (= (.k e) A-HDR) (= (rep (.a e)) (.a i)) (or (= by 0) (= by 4)) (= (made-by (rep (.d e))) M-INT))
+      (return (new-k (bit-and (>> (k-of (rep (.d e))) (* by 8)) 4294967295)))))
+  -1)
+(defn remember-store [i Ins]                               ; a read of the same place gives what was stored
+  (when (or (= (.w i) 8) (and (= (.w i) 4) (= (bit-and (can-be (if (= (.op i) M-ST) (.b i) (.c i)) 2) -4294967296) 0)))
+    (remember (Ins :op (if (= (.op i) M-ST) M-LD M-LDX) :d (if (= (.op i) M-ST) (.b i) (.c i)) :a (.a i)
+                   :b (if (= (.op i) M-ST) -1 (.b i)) :c -1 :n (.n i) :w (.w i) :k (.k i) :args g-noints))))
+
+(defn forget-loop [f MFn, l i64]                           ; what the blocks of a loop can change
+  (def body (at lp-body l))
+  (for [bi 0 (.len body)]
+    (def b (bk f (at body bi)))
+    (for [k 0 (.len (.code b))]
+      (def i (at (.code b) k))
+      (cond ((is-store i) (forget-store i))
+            ((and (is-barrier i) (or (not (is-call (.op i))) (is-real-call b k))) (forget-touched i))
+            ((or (= (.op i) M-COPY) (= (.op i) M-FILL)) (forget-touched i))
+            (else (do))))))
+(defn forget-touched [i Ins]                               ; a call, a copy or a fill
+  (def op (.op i))
+  (when (or (and (= op M-CALL) (at fx-known (.n i)) (not (at fx-write (.n i)))) (and (= op M-EXT) (= (.name (at g-exts (.n i))) "malloc"))) (return))
+  (if (or (= op M-COPY) (= op M-FILL) (and (= op M-EXT) (= (.name (at g-exts (.n i))) "free")))
+      (do (def p (if (= op M-EXT) (at (.args i) 0) (.a i)))
+          (var n 0)
+          (for [j 0 (.len av)] (def e (at av j)) (when (other-object p (.a e)) (set! (at av n) e) (inc! n)))
+          (.truncate av n))
+      (forget-shared i)))
+
+(defn changes [i Ins, x Ins] -> bool                       ; can the call, copy or fill i change what the read x gives?
+  (def old av)
+  (set! av (new (Vec Ins)))
+  (.push av x)
+  (forget-touched i)
+  (def gone (= (.len av) 0))
+  (set! av old)
+  gone)
+
+(var mm-new 0)                                             ; number of phis that merge-held made in this block
+(defn merge-held [f MFn, b i64, ps (Vec i64), out (Vec Ins)] ; only what memory holds on all paths; new phis go to out
+  (set! av (new (Vec Ins)))
+  (set! mm-new 0)
+  (var warm 0)                                             ; the first path that is not rare
+  (while (and (< warm (.len ps)) (.cold (bk f (at ps warm)))) (inc! warm))
+  (when (= warm (.len ps)) (set! warm 0))
+  (def first (at av-end (at ps warm)))
+  (for [i 0 (.len first)]
+    (def e (at first i))
+    (var same true) (var all true)
+    (def vals (new (Vec i64)))
+    (.push vals (at ps warm)) (.push vals (.d e))
+    (for [j 0 (.len ps)]
+      (when (and all (!= j warm))
+        (def p (at ps j))
+        (var v (held-in (at av-end p) e))
+        ;; a rare path that lost a field, for example after an array grew, reads it again
+        (when (and (< v 0) (= (.op e) M-LD) (or (= (.k e) A-HDR) (>= (.k e) A-FLD)) (.cold (bk f p)) (not (.cold (bk f b))) (< mm-new 12)
+                   (= (.op (block-end (bk f p))) M-JMP))
+          (set! v (vn-reg (at (.cls f) (.d e))))
+          (def rd (Ins :op (.op e) :d v :a (rep (.a e)) :b -1 :c -1 :n (.n e) :w (.w e) :k (.k e) :args g-noints))
+          (set! (at vn-def v) rd)
+          (before-end (bk f p) rd)
+          (.push (at av-end p) rd))
+        (if (< v 0) (set! all false) (do (when (!= v (.d e)) (set! same false)) (.push vals p) (.push vals v)))))
+    (when all
+      (if same
+          (.push av e)
+          (when (and (< mm-new 12) (not (.cold (bk f b))))
+            (inc! mm-new)
+            (def p (new-ins M-PHI (vn-reg (at (.cls f) (.d e))) -1 0))
+            (set! (.args p) vals)
+            (set! (at vn-def (.d p)) p)
+            (.push out p)
+            (.push av (Ins :op (.op e) :d (.d p) :a (.a e) :b (.b e) :c -1 :n (.n e) :w (.w e) :k (.k e) :args g-noints)))))))
+
+(defn vn-reg [c i64] -> i64                                ; a new register
+  (.push (.cls vn-f) c)
+  (def v (- (.len (.cls vn-f)) 1))
+  (.push vn-rep v) (.push vn-def g-noins)
+  (.push fr-out false) (.push fr-kept false)
+  v)
+
+;; --- stores that nobody reads ------------------------------------------------------------------------------
+
+(defn copy-as [i Ins, k i64] -> Ins (Ins :op (.op i) :d (.d i) :a (.a i) :b (.b i) :c (.c i) :n (.n i) :w (.w i) :k k :args (.args i)))
+(defn dead-stores [f MFn, b Blk]                           ; a store that a later one in the same block replaces
+  (def code (.code b))
+  (def later (new (Vec Ins)))
+  (var dead 0)
+  (var k (- (.len code) 1))
+  (while (>= k 0)
+    (def i (at code k))
+    (cond
+      ((or (= (.op i) M-ST) (= (.op i) M-STX))
+       (var hit false)
+       (for [j 0 (.len later)]
+         (def s (at later j))
+         (when (and (= (.op s) (.op i)) (= (.a s) (.a i)) (= (.n s) (.n i)) (= (.w s) (.w i)) (or (= (.op s) M-ST) (= (.b s) (.b i)))) (set! hit true)))
+       (if hit (do (set! (.op i) 0) (inc! dead)) (when (< (.len later) 60) (.push later i))))
+      ((is-load i)
+       (var n 0)
+       (def any (copy-as i A-ANY))                         ; the first writes of an object that never changes count too
+       (for [j 0 (.len later)] (def s (at later j)) (unless (may-touch s any) (set! (at later n) s) (inc! n)))
+       (.truncate later n))
+      ((or (is-barrier i) (= (.op i) M-COPY) (= (.op i) M-FILL)) (.clear later))
+      (else (do)))
+    (dec! k))
+  (when (> dead 0)
+    (def keep (new (Vec Ins)))
+    (for [j 0 (.len code)] (when (!= (.op (at code j)) 0) (.push keep (at code j))))
+    (set! (.code b) keep)))

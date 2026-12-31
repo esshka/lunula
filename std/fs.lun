@@ -1,0 +1,40 @@
+;; fs — whole-file reads and writes.
+(extern open [Ptr i32] -> i32)                           ; for reading: the mode is left out
+(extern read [i32 Ptr i64] -> i64)
+(extern close [i32] -> i32)
+(extern access [Ptr i32] -> i32)
+(extern fopen [Ptr Ptr] -> Ptr)
+(extern fwrite [Ptr i64 i64 Ptr] -> i64)
+(extern fclose [Ptr] -> i32)
+(extern realpath [Ptr Ptr] -> Ptr)
+(extern unlink [Ptr] -> i32)
+(extern chmod [Ptr i32] -> i32)
+
+(defn exists [path str] -> bool :performs [fs/Read] (= (access (core/cstr path) 0) 0))
+(defn real-path [path str] -> str :performs [fs/Read]      ; absolute, with symlinks followed; "" if missing
+  (def buf (Bytes/zeroed 4096))
+  (sys/from-c (realpath (core/cstr path) (.data buf))))
+(defn read-bytes [path str] -> Bytes :performs [fs/Read]   ; empty if unreadable
+  (def out (new Bytes 4096))
+  (def fd (open (core/cstr path) 0))
+  (when (< fd 0) (return out))
+  (while true
+    (.reserve out 65536)
+    (def n (read fd (raw/add (.data out) (.len out)) 65536))
+    (when (<= n 0) (break))
+    (set! (.len out) (+ (.len out) n)))
+  (close fd)
+  out)
+(defn read-text [path str] -> str :performs [fs/Read]
+  (def b (read-bytes path))
+  (.to-str b))
+(defn write-ptr [path str, p Ptr, n i64] -> bool :performs [fs/Write]
+  (def f (fopen (core/cstr path) (core/cstr "wb")))
+  (when (= f (raw/null)) (return false))
+  (def w (fwrite p 1 n f))
+  (and (= (fclose f) 0) (= w n)))
+(defn write-text [path str, s str] -> bool :performs [fs/Write] (write-ptr path (core/cstr s) (.len s)))
+(defn write-bytes [path str, b Bytes] -> bool :performs [fs/Write] (write-ptr path (.data b) (.len b)))
+(defn write-program [path str, b Bytes] -> bool :performs [fs/Write] ; a new file that can be run
+  (unlink (core/cstr path))                                ; macOS stops a program whose signed file is changed in place
+  (and (write-ptr path (.data b) (.len b)) (= (chmod (core/cstr path) 493) 0)))

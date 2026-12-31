@@ -1,0 +1,79 @@
+#!/bin/sh
+# Run the test groups at the same time. Needs clang, node and python3.
+#   tests/all.sh              every group
+#   tests/all.sh hot fuzz     only these
+ALL="examples runner fmt errors wasm web asan memory owners lisp octagon soundness effects arm64 backends loops net hot fuzz"
+cd "$(dirname "$0")/.." || exit 1
+case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
+L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+ok() { if [ "$1" = 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; fail=1; fi; }
+
+t_examples() {
+  for e in hello inventory contracts structs effects vm macros embed_lisp strict; do
+    $L run examples/$e.lun > "$T/$e.out" 2>&1; ok $? "example $e"
+  done
+  $L test examples/structs.lun > /dev/null; ok $? "lunula test"
+  ln -s "$PWD/$L" "$T/lc" && ln -s lc "$T/lc2" && "$T/lc2" run examples/hello.lun > /dev/null &&
+    PATH="$T:$PATH" lc run examples/hello.lun > /dev/null; ok $? "lunula through a symlink"
+  ! $L build examples/hello.lun -o 2> /dev/null; ok $? "-o without a name is refused"
+  $L check examples/hot.lun > /dev/null; ok $? "check examples/hot.lun"
+  for f in bench/*.lun; do $L check --strict "$f" > /dev/null; ok $? "check --strict $f"; done
+}
+t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures and crashes"; }
+t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
+t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }
+t_wasm() {  # the same program must print the same thing natively and as wasm
+  for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership; do
+    $L run $p.lun > "$T/n" 2>&1 && $L build --target wasm32 $p.lun -o "$T/w.wasm" &&
+      node tests/run-wasm.mjs "$T/w.wasm" > "$T/w" && cmp -s "$T/n" "$T/w"; ok $? "native == wasm: $p"
+  done
+  $L build --target wasm32 examples/counter.lun -o web/counter.wasm 2> /dev/null; ok $? "ui example builds"
+  $L build --target wasm32 examples/calendar.lun -o "$T/c.wasm" &&
+    node tests/run-wasm.mjs "$T/c.wasm" days_in_month 29 2028 2 > /dev/null &&
+    node tests/run-wasm.mjs "$T/c.wasm" weekday 3 2026 12 31 > /dev/null; ok $? "wasm exports"
+}
+t_web() {  # the compiler as wasm, and each program of the tutorial
+  $L build --target wasm32 tools/web.lun -o "$T/web.wasm" 2> /dev/null && node tests/web.mjs "$T/web.wasm"; ok $? "the compiler in a browser, and docs/TUTORIAL.md"
+}
+t_asan() {
+  for p in ownership stdlib lisp; do tests/asan.sh tests/$p.lun > "$T/asan" 2>&1; r=$?; [ $r = 0 ] || cat "$T/asan"; ok $r "AddressSanitizer: $p"; done
+}
+t_memory() {  # nothing is released too early, twice or never
+  for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/memory.lun > /dev/null; ok $? "when values go away, with the backend $b"; done
+  [ -n "$OWN" ] || return
+  export LUNULA_HEAP=check
+  for p in examples/hello examples/inventory examples/contracts examples/structs examples/effects examples/vm examples/macros \
+           examples/embed_lisp examples/strict tests/ownership tests/stdlib; do $L run $p.lun > "$T/m" 2>&1; r=$?; [ $r = 0 ] || tail -3 "$T/m"; ok $r "no leak: $p"; done
+  for p in memory effects optimizer; do $L test tests/$p.lun > "$T/m" 2>&1; r=$?; [ $r = 0 ] || tail -3 "$T/m"; ok $r "no leak: tests/$p"; done
+  for p in examples/inventory examples/structs examples/embed_lisp tests/ownership; do
+    $L build --target wasm32 $p.lun -o "$T/m.wasm" && node tests/run-wasm.mjs "$T/m.wasm" > "$T/m" 2>&1; ok $? "no leak as wasm: $p"; done
+  unset LUNULA_HEAP
+  python3 tests/memory.py "${MEMORY:-40}"; ok $? "random programs that share and drop values"
+}
+t_owners() { LUNULA_HOME=. $L run tests/owncheck.lun; ok $? "the compiler sees releases that are wrong"; }
+t_lisp() { $L run tests/lisp.lun; ok $? "std/lisp (every case also with constant garbage collection)"; }
+t_octagon() { $L run tests/octagon.lun; ok $? "octagon closure vs textbook"; }
+t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
+t_effects() { for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/effects.lun > /dev/null; ok $? "effects with the backend $b"; done; }
+t_arm64() { python3 tests/arm64.py; ok $? "ARM64 instructions against a table from clang"; }
+t_backends() { [ -z "$OWN" ] || python3 tests/backends.py "${BACKENDS:-40}"; ok $? "our own backend and LLVM agree on random programs"; }
+t_loops() {
+  for b in $OWN llvm; do LUNULA_CHECK=1 LUNULA_BACKEND=$b $L test tests/optimizer.lun > /dev/null; ok $? "a program for each pass of the optimizer, with the backend $b"; done
+  [ -z "$OWN" ] || python3 tests/loops.py "${LOOPS:-30}"; ok $? "loops that our optimizer changes, against LLVM without optimization"
+  [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
+}
+t_net() { python3 tests/net.py; ok $? "std/net against a local server"; }
+t_hot() { python3 tests/hot.py; ok $? "hot reload"; }
+t_fuzz() { python3 tests/fuzz.py "${FUZZ:-200}"; ok $? "verifier fuzzing"; }
+
+for g in ${*:-$ALL}; do
+  case " $ALL " in *" $g "*) ;; *) echo "unknown group $g; choose from: $ALL" >&2; exit 2 ;; esac
+done
+for g in ${*:-$ALL}; do
+  (fail=0; "t_$g"; exit $fail) > "$T/$g.log" 2>&1 &
+  pids="$pids $g:$!"
+done
+fail=0
+for p in $pids; do wait "${p#*:}" || fail=1; cat "$T/${p%:*}.log"; done
+[ $fail = 0 ] && echo "all passed"
+exit $fail

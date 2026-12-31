@@ -1,0 +1,106 @@
+;; holds.lun — what a value of each type can hold, and what its release can do.
+
+;; --- sets of small numbers ---------------------------------------------------------
+
+(defn bit-has [v (Vec i64), i i64] -> bool
+  (and (< (>> i 6) (.len v)) (!= (bit-and (>> (at v (>> i 6)) (bit-and i 63)) 1) 0)))
+(defn bit-add [v (Vec i64), i i64] -> bool                 ; true if it is new
+  (while (<= (.len v) (>> i 6)) (.push v 0))
+  (def old (at v (>> i 6)))
+  (set! (at v (>> i 6)) (bit-or old (<< 1 (bit-and i 63))))
+  (!= (at v (>> i 6)) old))
+(defn bits-add [v (Vec i64), w (Vec i64)] -> bool          ; true if v grows
+  (while (< (.len v) (.len w)) (.push v 0))
+  (var more false)
+  (for [k 0 (.len w)]
+    (def old (at v k))
+    (when (!= (bit-or old (at w k)) old) (set! (at v k) (bit-or old (at w k))) (set! more true)))
+  more)
+(defn bits-meet [v (Vec i64), w (Vec i64)] -> bool
+  (for [k 0 (if (< (.len v) (.len w)) (.len v) (.len w))]
+    (when (!= (bit-and (at v k) (at w k)) 0) (return true)))
+  false)
+
+;; --- types -----------------------------------------------------------------------------
+
+(var hd-raw (new (Vec i64)))                               ; structs that the program makes from an address: it manages their memory
+(var hd-all (new (Vec i64)))                               ; everything that some closure captures
+(var hd-seen (new (Vec i64)))
+
+(defn managed [t i64] -> bool                              ; does the compiler release such values?
+  (and (is-ref t) (not (bit-has hd-raw t)) (or (!= (ty-kind t) K-ENUM) (> (.len (.fields (at g-tys t))) 0))))
+(defn has-count [t i64] -> bool                            ; is there room for a count? Only a struct needs an extra word
+  (or (!= (ty-kind t) K-STRUCT) (.counted (at g-tys t))))
+(var hd-hook (new (Vec i64)))                              ; type -> its `drop` method, or -1
+(var hd-hooks (new (Vec (Vec i64))))                       ; type -> all the `drop` methods that a release of its value can run
+(defn hook-of [t i64] -> i64 (at hd-hook t))
+
+(defn scan-casts [std bool, n Node]
+  (when (= (.k n) N-SIDE)
+    (def t (.ty (nk n 0)))
+    (def as (new (Vec i64)))
+    (.push as t)
+    (set! (.weak (at g-tys t)) (inst-type (.get-or g-defkey "core/Weak" -1) as g-nosx)))
+  (when (and (= (.k n) N-CAST) (= (.x n) 0))
+    (def from (.ty (nk n 0)))
+    (when (and (= from TY-PTR) (not std) (= (ty-kind (.ty n)) K-STRUCT)) (bit-add hd-raw (.ty n)) (do))
+    ;; nobody knows which functions such a value can be, so all follow the simplest rules
+    (when (and (= (ty-kind (.ty n)) K-FN) (= from TY-PTR)) (set! (.foreign (at g-tys (.ty n))) true))
+    (when (and (= (.ty n) TY-PTR) (= (ty-kind from) K-FN)) (set! (.foreign (at g-tys from)) true)))
+  (when (and (= (.k n) N-LOAD) (= (ty-kind (.ty n)) K-FN)) (set! (.foreign (at g-tys (.ty n))) true))
+  (for [i 0 (.len (.kids n))] (scan-casts std (nk n i))))
+
+(defn check-weak [n Node]                                  ; nobody can tell when a value goes away that the program made from an address
+  (when (and (= (.k n) N-CAST) (= (.x n) 0) (= (.ty (nk n 0)) TY-PTR) (= (ty-kind (.ty n)) K-STRUCT) (>= (.weak (at g-tys (.ty n))) 0) (bit-has hd-raw (.ty n)))
+    (diag (.file n) (.line n) (.col n) "invalid_weak" (str "the program uses `weak` with " (ty-name (.ty n)) ", so its values cannot come from an address")))
+  (for [i 0 (.len (.kids n))] (check-weak (nk n i))))
+
+(defn hold-type [out (Vec i64), t i64]                     ; t and all that is inside
+  (when (and (managed t) (bit-add out t))
+    (def ty (at g-tys t))
+    (when (>= (.weak ty) 0) (hold-type out (.weak ty)))
+    (when (and (= (.kind ty) K-STRUCT) (= (.name (at g-defs (.decl ty))) "core/Weak")) (return)) ; it does not own its T
+    (for [i 0 (.len (.fields ty))] (hold-type out (at (.fields ty) i)))
+    (cond ((!= (.kind ty) K-FN) (for [i 0 (.len (.args ty))] (hold-type out (at (.args ty) i))))
+          ((.foreign ty) (bits-add out hd-all) (do))
+          (else (for [i 0 (.len (.caps ty))] (hold-type out (at (.caps ty) i)))))))
+
+(defn find-holds []
+  (for [i 0 (.len g-fns)] (scan-casts (.std (at g-fns i)) (.body (at g-fns i))))
+  (when (> (.len hd-raw) 0) (for [i 0 (.len g-fns)] (check-weak (.body (at g-fns i)))))
+  (for [j 0 (.len iv-ty)]                                  ; what closures of each function type capture
+    (def f (at g-fns (at iv-fn j)))
+    (def ty (at g-tys (at iv-ty j)))
+    (for [i 0 (.len (.capi f))]
+      (def t (.ty (at (.locals f) (at (.capi f) i))))
+      (when (managed t) (.push (.caps ty) t) (hold-type hd-all t))))
+  (def with (new (Vec i64)))
+  (for [t 0 (.len g-tys)]
+    (.push hd-hook (if (= (ty-kind t) K-STRUCT) (method-inst t "drop") -1))
+    (when (>= (at hd-hook t) 0) (.push with t)))
+  (for [t 0 (.len g-tys)]
+    (def h (.holds (at g-tys t)))
+    (when (is-ref t) (hold-type h t))
+    (def hs (new (Vec i64)))
+    (for [i 0 (.len with)] (when (bit-has h (at with i)) (.push hs (at hd-hook (at with i)))))
+    (.push hd-hooks hs)))
+
+;; --- the effects of a release ---------------------------------------------------------------
+
+(defn hook-bits [t i64] -> i64                             ; the capabilities that it needs
+  (var bits 0)
+  (def hs (at hd-hooks t))
+  (for [i 0 (.len hs)] (set! bits (bit-or bits (.eff (at g-fns (at hs i))))))
+  bits)
+
+(var rel-ty (new (Vec i64)))                               ; the types of values that the code of n itself can release
+(defn releases [f Fn, n Node]
+  (.clear rel-ty)
+  (when (and (or (has-flag n F-FRESH) (has-flag n F-LATE)) (managed (.ty n))) (.push rel-ty (.ty n)))
+  (when (has-flag n F-FREEOLD) (.push rel-ty (.ty (nk n (- (.len (.kids n)) 1)))))
+  (when (and (= (.k n) N-LET) (.own (at (.locals f) (.x n)))) (.push rel-ty (.ty (at (.locals f) (.x n))))))
+(defn end-releases [f Fn]                                  ; and the end of f: its parameters that belong to it
+  (.clear rel-ty)
+  (for [i 0 (.len (.locals f))]
+    (def l (at (.locals f) i))
+    (when (and (.param l) (.own l)) (.push rel-ty (.ty l)))))

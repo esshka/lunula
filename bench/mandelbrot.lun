@@ -1,0 +1,17 @@
+;; Points of a 1000 x 1000 grid that stay bounded for 50 steps.
+(def N 1000)
+(defn stays [cr f64, ci f64] -> bool
+  (var zr 0.0) (var zi 0.0)
+  (for [i 0 50]
+    (def rr (* zr zr)) (def ii (* zi zi))
+    (when (> (+ rr ii) 4.0) (return false))
+    (set! zi (+ (* 2.0 zr zi) ci))
+    (set! zr (+ (- rr ii) cr)))
+  true)
+(defn main []
+  (var n 0)
+  (for [y 0 N]
+    (def ci (- (/ (* 2.0 (as f64 y)) (as f64 N)) 1.0))
+    (for [x 0 N]
+      (when (stays (- (/ (* 2.0 (as f64 x)) (as f64 N)) 1.5) ci) (inc! n))))
+  (println n))

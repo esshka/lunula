@@ -1,0 +1,35 @@
+;; Structs, methods, drop, tests. Try: lunula test examples/structs.lun
+(defstruct Tank [level i64, size i64])
+(impl Tank
+  (defn empty [size i64] -> Tank (Tank :level 0 :size size)) ; no self: call it as Tank/empty
+  (defn room [self] -> i64 (- self.size self.level))
+  (defn fill! [self, n i64] -> i64                         ; how much did not fit
+    (def used (min n (.room self)))
+    (+= self.level used)
+    (- n used))
+  (defn show [self] -> str (str self.level " of " self.size))) ; used by println and str
+
+;; `drop` runs when the owner of the value goes out of scope
+(defstruct Tag [name str])
+(impl Tag (defn drop [self] (println "</" self.name ">")))
+(defn open [name str] -> Tag (println "<" name ">") (Tag name))
+
+(defn main []
+  (def page (open "page"))
+  (def tank (Tank/empty 50))
+  (each [n [20 25 30]]
+    (def p (open "p"))
+    (def extra (.fill! tank n))
+    (println tank (if (> extra 0) (str ", " extra " too much") "")))
+  (println "end of " page.name))
+
+(deftest "a tank never holds more than its size"
+  (def t (Tank/empty 10))
+  (assert= (.fill! t 7) 0)
+  (assert= (.fill! t 7) 4)
+  (assert= (.room t) 0))
+(deftest "two names, one tank"
+  (def a (Tank 1 9))
+  (def b a)
+  (set! b.level 6)
+  (assert= (.room a) 3))

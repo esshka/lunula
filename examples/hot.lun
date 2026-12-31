@@ -1,0 +1,8 @@
+;; lunula watch examples/hot.lun      then edit `message` or `speed` and save
+(var frames 0)
+(def speed 1)
+(defn message [] -> str "edit me")
+(defn main [] (println "running; change this file and save it"))
+(defn tick []
+  (+= frames speed)
+  (when (= (% frames 100) 0) (println (message) " " frames)))

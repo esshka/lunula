@@ -1,0 +1,152 @@
+;; fmt.lun — one format for source text: indentation and spaces. Line breaks stay where the author made them.
+;; The scanner keeps what the reader drops, and takes the end of each atom and string from the reader.
+
+(def FT-ATOM 1) (def FT-OPEN 2) (def FT-CLOSE 3) (def FT-COMMA 4)
+(def FT-MARK 5)                                            ; ' ` ~ ~@ #_ in front of a form
+(def FT-LINE 6) (def FT-BLOCK 7)                           ; comments
+
+(defstruct Tok [kind i64, a i64, b i64, nl i64, col i64])  ; bytes a to b, after nl newlines, from column col
+
+;; An open bracket. `n` counts its elements; `arg` is the column of the second one if it is on the line of the first, or -1.
+(defstruct Frame [col i64, n i64, arg i64, head str, square bool, clause i64, call bool, body bool])
+(def CL-NONE 0) (def CL-TEST 1) (def CL-HANDLER 2)         ; a clause of cond or match, or of handle
+
+;; The forms that take a body, as in web/syntax.js. A macro of the same file with `& body` is one too.
+(def FM-BODY " comptime def defcap defeffect defenum defmacro defn defn- defstruct deftest deftype dotimes doto each extern fn for handle if-target impl let loop match unless var when while ")
+(var fm-body "")
+
+(defn fm-token [c i64, marked bool] -> i64                 ; moves over one token and gives its kind
+  (def line r-line) (def col r-col)
+  (cond ((= c 59) (while (and (< r-pos r-len) (!= (r-peek) 10)) (r-adv)) FT-LINE)
+        ((and (= c 35) (= (r-peek2) 124))
+         (r-adv) (r-adv)
+         (while (and (< r-pos r-len) (not (and (= (r-peek) 124) (= (r-peek2) 35)))) (r-adv))
+         (when (>= r-pos r-len) (diag r-file line col "syntax" "unterminated #| comment"))
+         (r-adv) (r-adv)
+         FT-BLOCK)
+        ((= c 44) (r-adv) FT-COMMA)
+        ((or (= c 40) (= c 91)) (r-adv) FT-OPEN)
+        ((or (= c 41) (= c 93)) (r-adv) FT-CLOSE)
+        ((= c 34) (r-string line col) FT-ATOM)
+        ((or (= c 39) (= c 96)) (r-adv) FT-MARK)
+        ((= c 126) (when (= (r-peek2) 64) (r-adv)) (r-adv) FT-MARK)
+        ((and (= c 35) (= (r-peek2) 95) (not marked)) (r-adv) (r-adv) FT-MARK) ; after a mark, the reader sees an atom
+        (else (r-atom line col) FT-ATOM)))
+
+(defn fm-scan [path str, src str] -> (Vec Tok)             ; stops at the first error, which g-errors counts
+  (.push g-files path)
+  (.push g-srcs src)
+  (set! r-src src) (set! r-len (str/len src)) (set! r-pos 0)
+  (set! r-line 1) (set! r-col 1) (set! r-file (- (.len g-files) 1))
+  (set! g-errors 0)
+  (def out (new (Vec Tok)))
+  (def lines (new (Vec i64))) (def cols (new (Vec i64))) (def round (new (Vec bool))) ; the open brackets
+  (var nl 0) (var marked false)
+  (while (and (< r-pos r-len) (= g-errors 0))
+    (def c (r-peek))
+    (when (<= c 32)
+      (when (= c 10) (inc! nl))
+      (r-adv)
+      (continue))
+    (def a r-pos) (def line r-line) (def col r-col)
+    (def k (fm-token c marked))
+    (when (= k FT-OPEN) (.push lines line) (.push cols col) (.push round (= c 40)))
+    (when (= k FT-CLOSE)
+      (cond ((= (.len round) 0) (diag r-file line col "syntax" "unexpected closing bracket"))
+            ((!= (.pop round) (= c 41)) (diag r-file line col "syntax" "mismatched closing bracket"))
+            (else (.pop lines) (.pop cols) (do))))
+    (cond ((= k FT-MARK) (set! marked true))
+          ((or (= k FT-ATOM) (= k FT-OPEN) (= k FT-CLOSE)) (set! marked false)))
+    (.push out (Tok :kind k :a a :b r-pos :nl nl :col (- col 1)))
+    (set! nl 0))
+  (when (and (= g-errors 0) (> (.len round) 0))
+    (def i (- (.len round) 1))
+    (diag r-file (at lines i) (at cols i) "syntax" (if (at round i) "this `(` is never closed" "this `[` is never closed")))
+  out)
+
+(defn fm-text [src str, t Tok] -> str
+  (var b (.b t))
+  (when (= (.kind t) FT-LINE) (while (<= (str/byte-at src (- b 1)) 32) (dec! b)))
+  (str/slice src (.a t) b))
+
+(defn fm-macros [src str, toks (Vec Tok)]                  ; adds the names of macros with `& body` to fm-body
+  (set! fm-body FM-BODY)
+  (for [i 0 (.len toks)]
+    (when (= (fm-text src (at toks i)) "defmacro")
+      (var j (+ i 2))
+      (while (and (< (+ j 1) (.len toks)) (!= (.kind (at toks j)) FT-CLOSE))
+        (when (and (= (fm-text src (at toks j)) "&") (= (fm-text src (at toks (+ j 1))) "body"))
+          (set! fm-body (str fm-body (fm-text src (at toks (+ i 1))) " ")))
+        (inc! j)))))
+
+(defn fm-indent [f Frame] -> i64                           ; the column of a new line in f
+  (cond ((.body f) (+ (.col f) 2))
+        ((>= (.arg f) 0) (.arg f))
+        (else (+ (.col f) (if (.call f) 2 1)))))
+
+(defn fm-open [up Frame, col i64, square bool] -> Frame
+  (def clause (cond ((.square up) CL-NONE)
+                    ((and (= (.head up) "cond") (>= (.n up) 2)) CL-TEST)
+                    ((and (= (.head up) "match") (>= (.n up) 3)) CL-TEST)
+                    ((and (= (.head up) "handle") (>= (.n up) 3)) CL-HANDLER)
+                    (else CL-NONE)))
+  (Frame :col col :n 0 :arg -1 :head "" :square square :clause clause :call false :body false))
+
+(defn fm-element [f Frame, k i64, text str, col i64, same bool] ; f gets one more element, at col; same: on the line of the one before
+  (inc! (.n f))
+  (cond ((.square f) (do))
+        ((and (= (.n f) 1) (= k FT-ATOM))
+         (set! (.head f) text)
+         (set! (.call f) (!= (.clause f) CL-TEST))
+         (set! (.body f) (or (= (.clause f) CL-HANDLER)
+                             (and (.call f) (str/contains fm-body (str " " text " "))))))
+        ((and (= (.n f) 2) same) (set! (.arg f) col))))
+
+(defn fm-width [s str, a i64] -> i64                       ; characters from byte a, counted like the reader
+  (var n 0)
+  (for [i a (str/len s)] (when (!= (bit-and (str/byte-at s i) 192) 128) (inc! n)))
+  n)
+
+(defn fm-print [src str, toks (Vec Tok)] -> str
+  (def sb (new StringBuilder))
+  (def open (new (Vec Frame)))
+  (.push open (Frame :col -1 :n 0 :arg -1 :head "" :square true :clause CL-NONE :call false :body false))
+  (var col 0) (var last FT-OPEN) (var marked false)
+  (var was -1) (var now -1)                                ; the column of the last comment, before and after
+  (for [i 0 (.len toks)]
+    (def t (at toks i))
+    (def k (.kind t))
+    (def text (fm-text src t))
+    (def f (at open (- (.len open) 1)))
+    (def fresh (or (= i 0) (> (.nl t) 0)))
+    (var want 0)
+    (if fresh
+        (do
+          (when (> i 0) (.push sb (if (> (.nl t) 1) "\n\n" "\n")))
+          (set! col 0)
+          ;; a comment below a comment continues it
+          (set! want (if (and (= k FT-LINE) (= last FT-LINE) (= (.col t) was)) now (fm-indent f))))
+        (do
+          (def tight (or (= last FT-OPEN) (= last FT-MARK) (= k FT-CLOSE) (= k FT-COMMA)))
+          (def splice (and (= last FT-MARK) (= (str/byte-at text 0) 64) (= (str/byte-at src (- (.b (at toks (- i 1))) 1)) 126))) ; `~ @x` is not `~@x`
+          (set! want (+ col (if (and tight (not splice)) 0 1)))
+          (when (= k FT-LINE) (set! want (if (> (.col t) col) (.col t) (+ col 1))))))
+    (for [j col want] (.push-byte sb 32))
+    (when (= k FT-LINE) (set! was (.col t)) (set! now want))
+    (when (and (not marked) (or (= k FT-ATOM) (= k FT-OPEN) (= k FT-MARK))) (fm-element f k text want (not fresh)))
+    (cond ((= k FT-MARK) (set! marked true))
+          ((or (= k FT-ATOM) (= k FT-OPEN)) (set! marked false)))
+    (when (= k FT-OPEN) (.push open (fm-open f want (= text "["))))
+    (when (= k FT-CLOSE) (.pop open) (do))
+    (.push sb text)
+    (def nl (str/last-index text 10))
+    (set! col (if (>= nl 0) (fm-width text (+ nl 1)) (+ want (fm-width text 0))))
+    (set! last k))
+  (.push sb "\n")
+  (.finish sb))
+
+(defn format [path str, src str] -> str                    ; the formatted text; only good if g-errors is 0
+  (def toks (fm-scan path src))
+  (when (or (> g-errors 0) (= (.len toks) 0)) (return src))
+  (fm-macros src toks)
+  (fm-print src toks))

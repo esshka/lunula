@@ -1,0 +1,207 @@
+;; json — strict RFC 8259. Parsing validates the whole text and remembers where
+;; the top-level elements start; lookups decode values on demand.
+
+(defstruct JsonDoc [src str, tops (Vec i64), root i64, ok bool])
+
+(var p-src "") (var p-i 0) (var p-tops (new (Vec i64)))
+
+(defn- ch [] -> i64 (str/byte-at p-src p-i))
+(defn- ws [] (while (or (= (ch) 32) (= (ch) 10) (= (ch) 13) (= (ch) 9)) (inc! p-i)))
+(defn- digit? [c i64] -> bool (and (>= c \0) (<= c \9)))
+(defn- hex-digit [c i64] -> i64
+  (cond ((digit? c) (- c \0)) ((and (>= c \a) (<= c \f)) (- c 87)) ((and (>= c \A) (<= c \F)) (- c 55)) (else -1)))
+
+(defn- p-string [] -> bool
+  (when (!= (ch) 34) (return false))
+  (inc! p-i)
+  (def n (.len p-src))
+  (while (< p-i n)
+    (def c (ch))
+    (inc! p-i)
+    (cond ((= c 34) (return true))
+          ((< c 32) (return false))
+          ((= c 92)
+           (def x (ch))
+           (inc! p-i)
+           (if (= x \u)
+               (for [k 0 4] (when (< (hex-digit (ch)) 0) (return false)) (inc! p-i))
+               (unless (or (= x 34) (= x 92) (= x 47) (= x \b) (= x \f) (= x \n) (= x \r) (= x \t)) (return false))))))
+  false)
+(defn- digits [] -> bool
+  (unless (digit? (ch)) (return false))
+  (while (digit? (ch)) (inc! p-i))
+  true)
+(defn- p-number [] -> bool
+  (when (= (ch) \-) (inc! p-i))
+  (if (= (ch) \0) (inc! p-i) (unless (digits) (return false)))
+  (when (= (ch) \.) (inc! p-i) (unless (digits) (return false)))
+  (when (or (= (ch) \e) (= (ch) \E))
+    (inc! p-i)
+    (when (or (= (ch) \+) (= (ch) \-)) (inc! p-i))
+    (unless (digits) (return false)))
+  true)
+(defn- word [w str] -> bool
+  (for [k 0 (.len w)] (when (!= (ch) (at w k)) (return false)) (inc! p-i))
+  true)
+
+(defn- p-value [depth i64] -> bool                         ; depth 0 records top-level offsets
+  (when (> depth 512) (return false))
+  (ws)
+  (def c (ch))
+  (cond
+    ((or (= c \{) (= c \[))
+     (def close (if (= c \{) \} \]))
+     (inc! p-i)
+     (ws)
+     (when (= (ch) close) (inc! p-i) (return true))
+     (while true
+       (ws)
+       (when (= depth 0) (.push p-tops p-i))
+       (when (= c \{)
+         (unless (p-string) (return false))
+         (ws)
+         (when (!= (ch) \:) (return false))
+         (inc! p-i))
+       (unless (p-value (+ depth 1)) (return false))
+       (ws)
+       (def d (ch))
+       (inc! p-i)
+       (when (= d close) (return true))
+       (when (!= d \,) (return false))))
+    ((= c 34) (p-string))
+    ((or (= c \-) (digit? c)) (p-number))
+    ((= c \t) (word "true"))
+    ((= c \f) (word "false"))
+    ((= c \n) (word "null"))
+    (else false)))
+
+(defn parse [s str] -> JsonDoc
+  (def src s)
+  (set! p-src src) (set! p-i 0)
+  (def tops (new (Vec i64)))
+  (set! p-tops tops)
+  (ws)
+  (def root p-i)
+  (def ok (and (p-value 0) (do (ws) (= p-i (.len src)))))
+  (JsonDoc :src src :tops tops :root root :ok ok))
+
+(defn- skip [src str, i i64] -> i64                        ; end of the (already valid) value at i
+  (set! p-src src) (set! p-i i)
+  (p-value 1)
+  p-i)
+(defn- key-is [src str, i i64, key str] -> bool            ; the string literal at i equals key?
+  (def n (.len key))
+  (var plain true)
+  (for [k 0 n]
+    (def c (str/byte-at src (+ i 1 k)))
+    (when (= c 92) (set! plain false) (break))
+    (when (!= c (at key k)) (return false)))
+  (if plain
+      (= (str/byte-at src (+ i 1 n)) 34)
+      (= (decode src i) key)))
+(defn- hex4 [src str, i i64] -> i64
+  (var v 0)
+  (for [k 0 4] (set! v (+ (* v 16) (hex-digit (str/byte-at src (+ i k))))))
+  v)
+(defn- decode [src str, i0 i64] -> str                     ; string literal at i0, unescaped
+  (def sb (new StringBuilder))
+  (var i (+ i0 1))
+  (while true
+    (def c (str/byte-at src i))
+    (inc! i)
+    (when (or (= c 34) (> i (.len src))) (break))
+    (if (!= c 92)
+        (.push-byte sb c)
+        (do
+          (def x (str/byte-at src i))
+          (inc! i)
+          (if (!= x \u)
+              (.push-byte sb (cond ((= x \n) 10) ((= x \t) 9) ((= x \r) 13) ((= x \b) 8) ((= x \f) 12) (else x)))
+              (do
+                (var v (hex4 src i))
+                (+= i 4)
+                (when (and (>= v 55296) (< v 56320) (= (str/byte-at src i) 92) (= (str/byte-at src (+ i 1)) \u))
+                  (def lo (hex4 src (+ i 2)))
+                  (when (and (>= lo 56320) (< lo 57344))
+                    (set! v (+ 65536 (<< (- v 55296) 10) (- lo 56320)))
+                    (+= i 6)))
+                (when (and (>= v 55296) (< v 57344)) (set! v 65533))    ; lone surrogate
+                (utf8 sb v))))))
+  (.finish sb))
+(defn- utf8 [sb StringBuilder, c i64]
+  (cond ((< c 128) (.push-byte sb c))
+        ((< c 2048) (.push-byte sb (bit-or 192 (>> c 6))) (.push-byte sb (bit-or 128 (bit-and c 63))))
+        (else
+         (if (< c 65536)
+             (.push-byte sb (bit-or 224 (>> c 12)))
+             (do (.push-byte sb (bit-or 240 (>> c 18))) (.push-byte sb (bit-or 128 (bit-and (>> c 12) 63)))))
+         (.push-byte sb (bit-or 128 (bit-and (>> c 6) 63)))
+         (.push-byte sb (bit-or 128 (bit-and c 63))))))
+
+(defn- skip-ws [src str, i i64] -> i64 (set! p-src src) (set! p-i i) (ws) p-i)
+(defn- value-after-key [src str, i i64] -> i64             ; i is at the key's opening quote
+  (set! p-src src) (set! p-i i)
+  (p-string) (ws)
+  (inc! p-i) (ws)
+  p-i)
+(defn- find-key [src str, i0 i64, key str] -> i64          ; value offset in the object at i0, or -1
+  (when (!= (str/byte-at src i0) \{) (return -1))
+  (var i (skip-ws src (+ i0 1)))
+  (while (= (str/byte-at src i) 34)
+    (def hit (key-is src i key))
+    (def v (value-after-key src i))
+    (when hit (return v))
+    (set! i (skip-ws src (skip src v)))
+    (when (!= (str/byte-at src i) \,) (return -1))
+    (set! i (skip-ws src (+ i 1))))
+  -1)
+(defn- num? [src str, i i64] -> bool (and (>= i 0) (or (= (str/byte-at src i) \-) (digit? (str/byte-at src i)))))
+(defn- int-at [src str, i i64, d i64] -> i64
+  (unless (num? src i) (return d))
+  (def end (skip src i))
+  (var v 0)
+  (def neg (= (str/byte-at src i) \-))
+  (for [k (if neg (+ i 1) i) end]
+    (def c (str/byte-at src k))
+    (unless (digit? c) (return (as i64 (float-at src i 0.0))))
+    (set! v (- (* v 10) (- c \0))))
+  (if neg v (- v)))
+(defn- float-at [src str, i i64, d f64] -> f64
+  (unless (num? src i) (return d))
+  (str/to-f64 (str/slice src i (skip src i))))
+(defn- str-at [src str, i i64] -> str
+  (if (and (>= i 0) (= (str/byte-at src i) 34)) (decode src i) (core/str-alloc 0)))
+
+(impl JsonDoc
+  (defn valid? [self] -> bool self.ok)
+  (defn count [self] -> i64 (if self.ok (.len self.tops) 0)) ; elements or members at the top level
+  (defn elem [self, i i64] -> i64
+    (if (and self.ok (>= i 0) (< i (.len self.tops))) (at self.tops i) -1))
+  (defn find [self, key str] -> i64 (if self.ok (find-key self.src self.root key) -1))
+  (defn has [self, key str] -> bool (>= (.find self key) 0))
+  (defn get-i64 [self, key str, d i64] -> i64 (int-at self.src (.find self key) d))
+  (defn get-f64 [self, key str, d f64] -> f64 (float-at self.src (.find self key) d))
+  (defn get-str [self, key str] -> str (str-at self.src (.find self key)))
+  (defn at-i64 [self, i i64, d i64] -> i64 (int-at self.src (.elem self i) d))
+  (defn at-str [self, i i64] -> str (str-at self.src (.elem self i)))
+  (defn at-get-i64 [self, i i64, key str, d i64] -> i64
+    (def e (.elem self i))
+    (if (< e 0) d (int-at self.src (find-key self.src e key) d)))
+  (defn at-get-f64 [self, i i64, key str, d f64] -> f64
+    (def e (.elem self i))
+    (if (< e 0) d (float-at self.src (find-key self.src e key) d)))
+  (defn at-get-str [self, i i64, key str] -> str
+    (def e (.elem self i))
+    (if (< e 0) (core/str-alloc 0) (str-at self.src (find-key self.src e key)))))
+
+(defn quote-str [s str] -> str                             ; s as a JSON string literal
+  (def sb (new StringBuilder (+ (.len s) 2)))
+  (.push-byte sb 34)
+  (for [i 0 (.len s)]
+    (def c (at s i))
+    (cond ((or (= c 34) (= c 92)) (.push-byte sb 92) (.push-byte sb c))
+          ((= c 10) (.push sb "\\n"))
+          ((< c 32) (.push sb "\\u00") (.push-byte sb (+ \0 (>> c 4))) (.push-byte sb (at "0123456789abcdef" (bit-and c 15))))
+          (else (.push-byte sb c))))
+  (.push-byte sb 34)
+  (.finish sb))

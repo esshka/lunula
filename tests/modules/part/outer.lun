@@ -1,0 +1,3 @@
+;; An include is found next to the file that names it, not next to the module.
+(include "inner.lun")
+(defn outer [] -> i64 (+ (inner) 1))

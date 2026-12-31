@@ -1,0 +1,312 @@
+;; instance.lun — type syntax to types, monomorphized types and functions, scopes.
+
+;; ============================================================================
+;; Types
+;; ============================================================================
+
+(defn tp-find [s str] -> i64
+  (for [i 0 (.len c-tpn)] (when (= (at c-tpn i) s) (return (at c-tpt i))))
+  -1)
+
+(defn prim-of [s str] -> i64
+  (cond ((= s "i64") TY-I64) ((= s "f64") TY-F64) ((= s "bool") TY-BOOL) ((= s "str") TY-STR)
+        ((= s "Ptr") TY-PTR) ((= s "void") TY-VOID) ((= s "i32") TY-I32) (else -1)))
+
+(defn parse-type [e Sexp] -> i64
+  (cond
+    ((= (.tag e) S-SYM)
+     (def p (prim-of (.s e)))
+     (when (>= p 0) (return p))
+     (when (= (.s e) "Self")
+       (when (< c-self 0) (err e "undefined_type" "`Self` is only valid inside impl"))
+       (return c-self))
+     (def t (tp-find (.s e)))
+     (when (>= t 0) (return t))
+     (def d (resolve (.s e) c-mod e))
+     (when (or (< d 0) (= (.kind (at g-defs d)) D-FN))
+       (err e "undefined_type" (str "unknown type `" (.s e) "`"))
+       (return TY-NEVER))
+     (inst-type d (new (Vec i64)) e))
+    ((head-is e "fn")
+     (def args (new (Vec i64)))
+     (when (or (< (nkids e) 2) (!= (.tag (kid e 1)) S-VEC))
+       (err e "syntax" "expected (fn [arg types] return-type)") (return TY-NEVER))
+     (for [i 0 (nkids (kid e 1))] (.push args (parse-type (kid (kid e 1) i))))
+     (fn-type args (if (> (nkids e) 2) (parse-type (kid e 2)) TY-VOID)))
+    ((and (is-list e) (> (nkids e) 0) (= (.tag (kid e 0)) S-SYM))
+     (def d (resolve (.s (kid e 0)) c-mod e))
+     (when (< d 0) (err e "undefined_type" (str "unknown type `" (.s (kid e 0)) "`")) (return TY-NEVER))
+     (def args (new (Vec i64)))
+     (for [i 1 (nkids e)] (.push args (parse-type (kid e i))))
+     (inst-type d args e))
+    (else (err e "syntax" "expected a type") TY-NEVER)))
+
+(defstruct Ctx [mod i64, tpn (Vec str), tpt (Vec i64), self i64])
+(defn save-ctx [] -> Ctx (Ctx :mod c-mod :tpn c-tpn :tpt c-tpt :self c-self))
+(defn load-ctx [c Ctx] (set! c-mod (.mod c)) (set! c-tpn (.tpn c)) (set! c-tpt (.tpt c)) (set! c-self (.self c)))
+(defn enter-ctx [m i64, tpn (Vec str), tpt (Vec i64), self i64]
+  (set! c-mod m) (set! c-tpn tpn) (set! c-tpt tpt) (set! c-self self))
+
+(defn inst-type [d i64, args (Vec i64), e Sexp] -> i64
+  (def df (at g-defs d))
+  (def k (.kind df))
+  (unless (or (= k D-STRUCT) (= k D-ENUM) (= k D-ALIAS))
+    (err e "undefined_type" (str "`" (.name df) "` is not a type")) (return TY-NEVER))
+  (when (!= (.len args) (.len (.tps df)))
+    (err e "type_arity" (str "`" (.name df) "` takes " (.len (.tps df)) " type argument(s), got " (.len args)))
+    (return TY-NEVER))
+  (for [i 0 (.len args)] (when (= (at args i) TY-NEVER) (return TY-NEVER)))
+  (def sv (save-ctx))
+  (when (= k D-ALIAS)
+    (enter-ctx (.mod df) (.tps df) args -1)
+    (def r (parse-type (kid (.sx df) 2)))
+    (load-ctx sv)
+    (return r))
+  (def sb (new StringBuilder))
+  (if (= (.len args) 0)
+      (.push sb (.name df))
+      (do (.push sb "(") (.push sb (.name df))
+          (for [i 0 (.len args)] (.push sb " ") (.push sb (ty-name (at args i))))
+          (.push sb ")")))
+  (def key (.finish sb))
+  (def old (.get-or g-tykey key -1))
+  (when (>= old 0) (return old))
+  (def t (add-ty (if (= k D-STRUCT) K-STRUCT K-ENUM) key d args))
+  (def ty (at g-tys t))
+  (enter-ctx (.mod df) (.tps df) args t)
+  (if (= k D-STRUCT)
+      (do
+        (def fs (kid (.sx df) 2))
+        (when (or (!= (.tag fs) S-VEC) (= (% (nkids fs) 2) 1))
+          (err fs "syntax" "expected [field type ...]") (load-ctx sv) (return t))
+        (var i 0)
+        (while (< i (nkids fs))
+          (.push (.fnames ty) (.s (kid fs i)))
+          (.push (.fields ty) (parse-type (kid fs (+ i 1))))
+          (+= i 2)))
+      (for [i 2 (nkids (.sx df))]
+        (def v (kid (.sx df) i))
+        (.push (.voff ty) (.len (.fields ty)))
+        (.push (.fnames ty) (if (is-list v) (.s (kid v 0)) (.s v)))
+        (when (is-list v)
+          (for [j 1 (nkids v)] (.push (.fields ty) (parse-type (kid v j)))))
+        (.push (.vcnt ty) (- (.len (.fields ty)) (at (.voff ty) (- i 2))))))
+  (load-ctx sv)
+  t)
+
+(defn core-type [name str] -> i64
+  (inst-type (.get-or g-defkey (str "core/" name) -1) (new (Vec i64)) g-nosx))
+(defn vec-type [elem i64] -> i64
+  (def a (new (Vec i64))) (.push a elem)
+  (inst-type (.get-or g-defkey "core/Vec" -1) a g-nosx))
+(defn is-vec [t i64] -> bool
+  (and (= (ty-kind t) K-STRUCT) (= (.name (at g-defs (.decl (at g-tys t)))) "core/Vec")))
+(defn is-bytes [t i64] -> bool (= (ty-name t) "core/Bytes"))
+(defn has-len [t i64] -> bool (or (= t TY-STR) (is-vec t) (is-bytes t)))
+
+;; bind type parameters by matching a parameter's type syntax against a type
+(defn unify [e Sexp, t i64, tps (Vec str), out (Vec i64), m i64]
+  (when (or (< t 0) (= t TY-NEVER)) (return))
+  (cond
+    ((= (.tag e) S-SYM)
+     (for [i 0 (.len tps)]
+       (when (and (= (at tps i) (.s e)) (< (at out i) 0)) (set! (at out i) t))))
+    ((and (head-is e "fn") (= (ty-kind t) K-FN))
+     (def ps (kid e 1)) (def ty (at g-tys t))
+     (when (= (nkids ps) (.len (.args ty)))
+       (for [i 0 (nkids ps)] (unify (kid ps i) (at (.args ty) i) tps out m))
+       (when (> (nkids e) 2) (unify (kid e 2) (.decl ty) tps out m))))
+    ((and (is-list e) (or (= (ty-kind t) K-STRUCT) (= (ty-kind t) K-ENUM)))
+     (def ty (at g-tys t))
+     (def d (resolve (.s (kid e 0)) m e))
+     (when (and (= d (.decl ty)) (= (- (nkids e) 1) (.len (.args ty))))
+       (for [i 0 (.len (.args ty))] (unify (kid e (+ i 1)) (at (.args ty) i) tps out m))))
+    (else (do))))
+
+;; the type an expression parameter has if all its type parameters are known, else -1
+(defn known-type [e Sexp, tps (Vec str), out (Vec i64), m i64] -> i64
+  (unless (ty-closed e tps out) (return -1))
+  (def sv (save-ctx))
+  (enter-ctx m tps out c-self)
+  (def t (parse-type e))
+  (load-ctx sv)
+  t)
+(defn ty-closed [e Sexp, tps (Vec str), out (Vec i64)] -> bool
+  (when (= (.tag e) S-SYM)
+    (for [i 0 (.len tps)] (when (= (at tps i) (.s e)) (return (>= (at out i) 0))))
+    (return true))
+  (for [i 0 (nkids e)] (unless (ty-closed (kid e i) tps out) (return false)))
+  true)
+
+(defn unbound [n i64] -> (Vec i64)
+  (def v (new (Vec i64)))
+  (for [i 0 n] (.push v -1))
+  v)
+
+(defn need-bound [d i64, targs (Vec i64), e Sexp] -> bool
+  (for [i 0 (.len targs)]
+    (when (< (at targs i) 0)
+      (err e "cannot_infer" (str "cannot infer type parameter `" (at (.tps (at g-defs d)) i) "` of `"
+                                 (.name (at g-defs d)) "`; use (the Type expr) or (inst name types...)"))
+      (return false)))
+  true)
+
+;; ============================================================================
+;; Function instances
+;; ============================================================================
+
+(defn new-fn [name str, d i64, m i64, sx Sexp] -> i64
+  (.push g-fns (Fn :name name :def d :mod m :sx sx :bstart 0 :ptys (new (Vec i64)) :nparam 0 :ret TY-VOID
+                   :locals (new (Vec Local)) :body g-dummy :reqs (new (Vec Node)) :enss (new (Vec Node)) :resl -1
+                   :caps -1 :perf -1 :eff 0 :done false :parent -1 :capo (new (Vec i64)) :capi (new (Vec i64))
+                   :fresh true :gives 0 :lm (new (Vec i64)) :pesc (new (Vec bool)) :pret (new (Vec bool)) :mutp (new (Vec bool)) :muto false
+                   :pown (new (Vec bool)) :pder (new (Vec bool)) :ppin (new (Vec bool)) :rown false :fixed false :kills (new (Vec i64)) :vty -1
+                   :tpn (new (Vec str)) :tpt (new (Vec i64)) :self -1 :std (.std (at g-mods m)) :reach false :inferret false))
+  (- (.len g-fns) 1))
+
+(defn cap-set [e Sexp] -> i64
+  (var bits 0)
+  (when (!= (.tag e) S-VEC) (err e "syntax" "expected [capabilities]") (return 0))
+  (for [i 0 (nkids e)]
+    (var b (cap-bit (.s (kid e i))))
+    (when (< b 0)
+      (def d (resolve (.s (kid e i)) c-mod e))
+      (when (and (>= d 0) (= (.kind (at g-defs d)) D-CAP)) (set! b (.x (at g-defs d)))))
+    (if (= b -1)
+        (err (kid e i) "unknown_capability" (str "unknown capability `" (.s (kid e i)) "`"))
+        (set! bits (bit-or bits b))))
+  bits)
+
+(defn parse-ret [e Sexp] -> i64 (if (is-sym e "never") TY-NEVER (parse-type e)))
+
+;; header: params at index p, then `-> type` and keyword clauses. `want` can give the types of a closure.
+(defn parse-header [fi i64, p i64, want i64]
+  (def f (at g-fns fi))
+  (def e (.sx f))
+  (when (or (>= p (nkids e)) (!= (.tag (kid e p)) S-VEC))
+    (err e "syntax" "expected a parameter vector") (set! (.bstart f) (nkids e)) (return))
+  (def ps (kid e p))
+  (var i 0)
+  (when (and (= (ty-kind want) K-FN) (> (nkids ps) 0) (= (nkids ps) (.len (.args (at g-tys want))))) ; [a b] without types
+    (while (< i (nkids ps)) (add-param f (.s (kid ps i)) (at (.args (at g-tys want)) i)) (inc! i)))
+  (when (and (= i 0) (> (nkids ps) 0) (is-sym (kid ps 0) "self") (>= c-self 0))
+    (add-param f "self" c-self) (set! i 1))
+  (while (< i (nkids ps))
+    (when (>= (+ i 1) (nkids ps))
+      (err (kid ps i) "syntax" (str "parameter `" (.s (kid ps i)) "` needs a type")) (break))
+    (add-param f (.s (kid ps i)) (parse-type (kid ps (+ i 1))))
+    (+= i 2))
+  (var j (+ p 1))
+  (set! (.inferret f) true)
+  (when (and (< (+ j 1) (nkids e)) (is-sym (kid e j) "->"))
+    (set! (.ret f) (parse-ret (kid e (+ j 1))))
+    (set! (.inferret f) false)
+    (+= j 2))
+  (while (and (< (+ j 1) (nkids e)) (= (.tag (kid e j)) S-KW))
+    (def k (.s (kid e j)))
+    (cond ((= k "with") (set! (.caps f) (cap-set (kid e (+ j 1)))))
+          ((= k "performs") (set! (.perf f) (cap-set (kid e (+ j 1)))))
+          ((= k "gives") (set! (.gives f) (bit-and (cap-set (kid e (+ j 1))) C-USER)))
+          ((or (= k "requires") (= k "ensures") (= k "strict-requires")) (do))
+          (else (err (kid e j) "syntax" (str "unknown clause :" k))))
+    (+= j 2))
+  (set! (.bstart f) j))
+
+(defn add-param [f Fn, name str, t i64]
+  (.push (.ptys f) t)
+  (.push (.pesc f) false)
+  (.push (.pret f) false)
+  (.push (.mutp f) false)
+  (.push (.pown f) false) (.push (.pder f) false) (.push (.ppin f) false)
+  (.push (.locals f) (new-local name t false true 0))
+  (inc! (.nparam f)))
+
+(defn inst-fn [d i64, targs (Vec i64), e Sexp] -> i64
+  (def df (at g-defs d))
+  (def sb (new StringBuilder))
+  (.push sb (.name df))
+  (when (> (.len targs) 0)
+    (.push sb "<")
+    (for [i 0 (.len targs)] (when (> i 0) (.push sb ",")) (.push sb (ty-name (at targs i))))
+    (.push sb ">"))
+  (def key (.finish sb))
+  (def old (.get-or g-fnkey key -1))
+  (when (>= old 0) (return old))
+  (def fi (new-fn key d (.mod df) (.sx df)))
+  (.put g-fnkey key fi)
+  (def f (at g-fns fi))
+  (set! (.tpn f) (.tps df))
+  (set! (.tpt f) targs)
+  (def sv (save-ctx))
+  (enter-ctx (.mod df) (.tps df) targs -1)
+  (unless (is-sym (.own df) "nil") (set! c-self (parse-type (.own df))))
+  (set! (.self f) c-self)
+  (if (= (.x df) 1)
+      (set! (.bstart f) 2)                                ; deftest: name then body
+      (parse-header fi 2 -1))
+  (when (and (is-sym (.own df) "nil") (= (.name df) "main/main") (!= (.ret f) TY-I64) (!= (.ret f) TY-VOID))
+    (err (.sx df) "type_mismatch" "main returns i64 or nothing"))
+  (load-ctx sv)
+  fi)
+
+(defn core-fn [name str] -> i64
+  (def d (.get-or g-defkey (str "core/" name) -1))
+  (when (< d 0) (eprintln "internal: core/" name " is missing") (sys/exit 1))
+  (inst-fn d (new (Vec i64)) g-nosx))
+
+(defn method-def [t i64, name str] -> i64
+  (def k (ty-kind t))
+  (if (or (= k K-STRUCT) (= k K-ENUM))
+      (.get-or g-defkey (str (.name (at g-defs (.decl (at g-tys t)))) "." name) -1)
+      -1))
+
+(defn method-inst [t i64, name str] -> i64                 ; method without own type params
+  (def d (method-def t name))
+  (when (< d 0) (return -1))
+  (inst-fn d (.args (at g-tys t)) g-nosx))
+
+;; --- scopes -----------------------------------------------------------------
+
+(defn add-local [name str, t i64, mut bool, e Sexp] -> i64
+  (def f (at g-fns c-fn))
+  (.push (.locals f) (new-local name t mut false (.line e)))
+  (def id (- (.len (.locals f)) 1))
+  (scope-push name id c-fn)
+  id)
+(defn scope-push [name str, id i64, fi i64] (.push c-sn name) (.push c-si id) (.push c-sf fi))
+(defn scope-pop [mark i64] (.truncate c-sn mark) (.truncate c-si mark) (.truncate c-sf mark))
+
+(defn scope-find [name str] -> i64
+  (var i (- (.len c-sn) 1))
+  (while (>= i 0)
+    (when (= (at c-sn i) name) (return i))
+    (dec! i))
+  -1)
+
+;; closures copy outer locals in; returns the local id inside fi
+(defn capture [fi i64, owner i64, id i64] -> i64
+  (when (= fi owner) (return id))
+  (def f (at g-fns fi))
+  (def outer (capture (.parent f) owner id))
+  (for [i 0 (.len (.capo f))] (when (= (at (.capo f) i) outer) (return (at (.capi f) i))))
+  (def ol (at (.locals (at g-fns (.parent f))) outer))
+  (.push (.locals f) (new-local (.name ol) (.ty ol) false true 0))
+  (.push (.capo f) outer)
+  (.push (.capi f) (- (.len (.locals f)) 1))
+  (- (.len (.locals f)) 1))
+
+(defn local-node [si i64, e Sexp] -> Node
+  (def id (capture c-fn (at c-sf si) (at c-si si)))
+  (def n (node N-LOCAL (.ty (at (.locals (at g-fns c-fn)) id)) e))
+  (set! (.x n) id)
+  n)
+
+(defn mk-local [id i64, e Sexp] -> Node
+  (def n (node N-LOCAL (.ty (at (.locals (at g-fns c-fn)) id)) e))
+  (set! (.x n) id)
+  n)
+
+(defn mk-let [id i64, init Node, e Sexp] -> Node
+  (def n (node1 N-LET TY-VOID e init))
+  (set! (.x n) id)
+  n)

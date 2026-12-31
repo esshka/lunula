@@ -1,0 +1,15 @@
+;; net.lun host port — fetch / over plain HTTP and print the status line
+(defn get [host str, port i64] -> str :with [net/Connect]
+  (def fd (net/connect host port))
+  (when (< fd 0) (return "no connection"))
+  (net/send fd (str "GET / HTTP/1.0\r\nHost: " host "\r\n\r\n"))
+  (def all (new Bytes))
+  (while true
+    (def b (net/recv fd 4096))
+    (when (= (.len b) 0) (break))
+    (.append all b))
+  (net/close fd)
+  (.to-str all))
+(defn main []
+  (def r (get (sys/arg 1) (str/to-i64 (sys/arg 2))))
+  (println (str/trim (at (str/split r 10) 0)) " (" (.len r) " bytes)"))

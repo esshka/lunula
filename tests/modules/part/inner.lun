@@ -1,0 +1,1 @@
+(defn inner [] -> i64 6)

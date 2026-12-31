@@ -1,0 +1,22 @@
+;; A tiny machine. Each instruction ends with `become`, a guaranteed tail call:
+;; 50 million of them run in the stack of one.
+(def ADD 0)                                                ; sum += n
+(def DEC 1)                                                ; n -= 1
+(def JNZ 2)                                                ; jump to the operand if n is not 0
+(def HALT 3)
+
+(defn run [code (Vec i64), pc i64, n i64, sum i64] -> i64
+  (def op (at code pc))
+  (def arg (at code (+ pc 1)))
+  (def next (+ pc 2))
+  (cond ((= op ADD) (become (run code next n (+ sum n))))
+        ((= op DEC) (become (run code next (- n arg) sum)))
+        ((= op JNZ) (become (run code (if (= n 0) next arg) n sum)))
+        (else sum)))
+
+(defn main []
+  (def code [ADD 0, DEC 1, JNZ 0, HALT 0])
+  (def n 16666666)
+  (def sum (run code 0 n 0))
+  (assert= sum (/ (* n (+ n 1)) 2))
+  (println (+ (* 3 n) 1) " instructions, sum " sum))

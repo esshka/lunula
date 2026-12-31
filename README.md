@@ -1,0 +1,214 @@
+<h1 align="center">Lunula</h1>
+
+<p align="center">
+  <b>A compiled, statically typed Lisp.</b><br>
+  No garbage collector. Contracts proved at compile time. Native and WebAssembly output.<br>
+  The compiler is written in Lunula.
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick start</a> ·
+  <a href="docs/TUTORIAL.md">Tutorial</a> ·
+  <a href="docs/LANGUAGE.md">Language</a> ·
+  <a href="examples">Examples</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture</a> ·
+  <a href="docs/ROADMAP.md">Roadmap</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+---
+
+```lisp
+(defn safe-div [a i64, b i64] -> i64
+  :requires (> b 0)                    ; every caller must prove this
+  (/ a b))                             ; so the binary has no zero check
+
+(defn main []
+  (def n (str/to-i64 (sys/arg 1)))
+  (println (safe-div 100 n)))
+```
+
+`n` comes from outside and can be zero, so this does not compile:
+
+```
+bad.lun:7:12: error[octagon_contract_violation]: cannot prove `(> b 0)` required by `safe-div`
+  |   (println (safe-div 100 n)))
+  |            ^
+  = known:   nothing about n
+  = missing: (> n 0)
+```
+
+Test it once, and the proof goes through:
+
+```lisp
+  (when (> n 0) (println (safe-div 100 n)))
+```
+
+## Why Lunula
+
+- **Checks that cost nothing.** A prover removes the bounds checks and zero checks that it can justify.
+  The others stay and stop the program with a location. With `--strict`, an unproved check is a compile error.
+- **Memory without a collector.** The compiler finds the owners of each value and releases it, with everything in it,
+  when the last one goes away. A value with one owner needs no count.
+- **Real macros.** A macro is a function from code to code. `lunula expand` shows the result.
+- **Capabilities.** `:with [pure]` or `:with [fs/Read]` limits what a function can reach, also through
+  everything that it calls.
+- **Effects.** A function asks, and its caller answers, continues it later, or stops it. Generators, tasks and
+  early exit are [library code](examples/effects.lun), not keywords.
+- **No other tools.** On ARM64, Lunula writes the program file itself: no `clang`, no assembler, no linker.
+  LLVM is one more code generator, for x86-64. A standalone `.wasm` file needs no linker either.
+- **Fast programs.** On Apple silicon, the [benchmarks](bench) take less time than their Rust twins. See [Speed](#speed).
+- **Hot reload.** `lunula watch` puts new code into the running program on each save. State survives.
+- **Small and readable.** The compiler is about 13,000 lines of Lunula, with the code generators. It builds from source in some
+  seconds, with no binary to trust.
+
+## Quick start
+
+You need a C compiler, `python3`, and `make`. Native builds on x86-64 need `clang` 15 or later.
+The tests also need `clang`, and `node` 20 or later.
+Lunula is tested on macOS (Apple silicon) and Linux (x86-64 and arm64).
+
+```sh
+make                                 # builds bin/lunula, bin/lisp and bin/lunula-hot
+bin/lunula run examples/hello.lun
+bin/lunula repl
+```
+
+To use `lunula` from any folder, link it into a folder of your `PATH`:
+
+```sh
+sudo ln -s "$PWD/bin/lunula" /usr/local/bin/lunula
+```
+
+## Learn it in your browser
+
+```sh
+make web
+python3 -m http.server -d build/web 8000      # then open http://localhost:8000
+```
+
+This is the [tutorial](docs/TUTORIAL.md) with an editor and a console. The compiler runs in the page, as 390 KB of WebAssembly that it made
+itself, so there is no server behind it.
+
+## Commands
+
+| Command | Result |
+|---|---|
+| `lunula run f.lun [args]` | compile and run |
+| `lunula watch f.lun [args]` | run, and swap in new code on save without a restart |
+| `lunula build f.lun [-o out]` | native binary; `--strict`, `--paranoid`, `--dev`, `--arch native`, `--emit-ir`, `--emit-mir` |
+| `lunula build --target wasm32 f.lun` | standalone `.wasm` |
+| `lunula test f.lun folder` | run the `(deftest ...)` blocks of files and folders |
+| `lunula fmt f.lun folder` | format the source; `--check` only names the files that differ |
+| `lunula check f.lun` | errors only |
+| `lunula verify f.lun` | errors and proof counts |
+| `lunula audit f.lun` | declared and real capabilities of each function |
+| `lunula expand f.lun` | the code after macros |
+| `lunula repl` | interactive session, compiles each line |
+| `lisp`, `lisp --watch f.scm` | REPL and hot reload for the embedded [dynamic Lisp](docs/LISP.md) |
+
+## Learn by example
+
+| Example | Shows |
+|---|---|
+| [`hello`](examples/hello.lun) | a first tour: macros, maps, closures |
+| [`inventory`](examples/inventory.lun) | enums, `match`, generics, `Option`, `Result`, JSON |
+| [`contracts`](examples/contracts.lun), [`strict`](examples/strict.lun) | `:requires`, `:ensures`, and a program with no runtime checks |
+| [`macros`](examples/macros.lun) | hygiene, and tables built at compile time |
+| [`structs`](examples/structs.lun) | methods, destructors, inline tests |
+| [`effects`](examples/effects.lun) | a generator, early exit, a false clock, tasks that take turns |
+| [`vm`](examples/vm.lun) | a tiny machine: 50 million guaranteed tail calls in constant stack |
+| [`hot`](examples/hot.lun) | hot reload |
+| [`embed_lisp`](examples/embed_lisp.lun) | a compiled program with a dynamic Lisp inside it |
+| [`counter`](examples/counter.lun), [`calendar`](examples/calendar.lun) | a browser app, and functions for JavaScript |
+
+## How it works
+
+```mermaid
+flowchart LR
+  src[".lun source"] --> read["read and<br>expand macros"]
+  read --> check["check types,<br>make generic copies"]
+  check --> own["find owners,<br>add frees"]
+  own --> caps["check<br>capabilities"]
+  caps --> prove["prove contracts,<br>remove checks"]
+  prove --> mir["MIR, the<br>middle form"]
+  mir --> gen["our ARM64 code,<br>Mach-O or ELF"] --> bin["native binary"]
+  mir --> llvm["LLVM IR"] --> clang["clang"] --> bin
+  prove --> wasm[".wasm"]
+```
+
+A Python script of about 300 lines translates the compiler to C one time. That first compiler compiles
+the real compiler, and the result compiles itself again. The build fails if the two outputs differ by one byte.
+
+| Folder | Contents |
+|---|---|
+| `compiler/` | reader, macros, type checker, ownership, verifier, MIR, and the code generators |
+| `std/` | the library, all in Lunula; `core.lun` is always loaded, the rest on first use |
+| `boot/` | the build from source |
+| `tools/` | `bin/lisp`, `bin/lunula-hot`, the runner behind `lunula watch`, and the compiler for the browser |
+| `examples/`, `tests/`, `bench/`, `web/` | programs, test groups, benchmarks, the tutorial for the browser |
+
+## Speed
+
+`make bench-rust` compares each program in `bench/` with a Rust program that does the same work and prints the same text.
+CPU time on an Apple M1 Max, one core, `rustc 1.101 -Copt-level=3`:
+
+| Program | Work | Lunula | Rust | Lunula / Rust |
+|---|---|---|---|---|
+| `closures` | `map`, `filter` and `fold` with closures | 72 ms | 77 ms | 0.94 |
+| `fib` | recursive calls | 240 ms | 326 ms | 0.74 |
+| `hashmap` | count 5M numbers in a map | 133 ms | 173 ms | 0.77 |
+| `mandelbrot` | `f64` in a loop that ends early | 18 ms | 64 ms | 0.28 |
+| `matmul` | multiply two matrices of 400 x 400 | 11 ms | 13 ms | 0.84 |
+| `nbody` | structs of `f64` | 137 ms | 141 ms | 0.97 |
+| `quicksort` | sort 5M numbers with hand-written code | 279 ms | 374 ms | 0.74 |
+| `sieve` | primes up to 50M | 126 ms | 184 ms | 0.68 |
+| `strings` | make and free 3M short strings | 85 ms | 256 ms | 0.33 |
+| `tailcall` | 50M steps with `become` | 4 ms | 9 ms | 0.39 |
+| `trees` | build, count and release binary trees | 68 ms | 95 ms | 0.71 |
+| `words` | cut a text into 1M words and count them | 45 ms | 56 ms | 0.82 |
+
+Lunula wins most with loops that do several trips at once, searches without wrong guesses of the processor, and its own allocator for small
+blocks. `closures` and `nbody` are almost equal. The default map of Rust also protects against keys that an attacker selects; ours does not.
+These programs are small, and a large program can give a different result.
+
+## Status
+
+Lunula is at version 0.5. The language can still change. Know these limits before you use it:
+
+- Values that own each other in a circle are never released, as with `Rc` in Rust. Use a `weak` reference for the way back.
+- Programs are single-threaded.
+- `std/net` has plain TCP and no TLS.
+- There is no debugger information, no editor server, and no package manager.
+- Native builds on x86-64 need `clang` on the machine that compiles.
+
+The [roadmap](docs/ROADMAP.md) shows what comes next.
+
+## Development
+
+```sh
+make test                            # every test group, in parallel
+tests/all.sh soundness wasm          # only these groups
+make fuzz N=10000                    # look for wrong proofs with random programs
+make bench                           # time the benchmarks
+make bench-rust                      # compare them with Rust (needs rustc)
+```
+
+| Document | Contents |
+|---|---|
+| [Language](docs/LANGUAGE.md) | the full language |
+| [Error codes](docs/ERRORS.md) | what each error means, and how to fix it |
+| [Dynamic Lisp](docs/LISP.md) | `std/lisp`, for scripts and live code |
+| [Architecture](docs/ARCHITECTURE.md) | how the compiler works, and how to extend it |
+| [Releasing](docs/RELEASING.md) | versions, and the steps of a release |
+| [AGENTS.md](AGENTS.md) | rules for changes, for people and AI agents |
+
+## Name and origin
+
+*Lunula* is Latin for "little moon". Erasmus of Rotterdam used it for the round bracket, and a Lisp has many of them. Until version 0.4.1 the
+language had the name Lichor.
+
+## License
+
+The code is under the [MIT license](LICENSE). The pictures in `web/home` and the Lunula logo are not: all rights reserved.
+The two fonts there have the [SIL Open Font License](web/home/OFL.txt).

@@ -1,0 +1,40 @@
+;; sys — arguments, environment, processes.
+(extern getenv [Ptr] -> Ptr)
+(extern system [Ptr] -> i32)
+(extern strlen [Ptr] -> i64)
+(extern getpid [] -> i32)
+(extern usleep [i32] -> i32)
+(extern getrusage [i32 Ptr] -> i32)
+
+(defn from-c [p Ptr] -> str (if (= p (raw/null)) (core/str-alloc 0) (core/str-from p (strlen p))))
+(defn argc [] -> i64 :performs [sys/Args] (raw/argc))
+(defn arg [i i64] -> str :performs [sys/Args]
+  (if (and (>= i 0) (< i (raw/argc))) (from-c (raw/load Ptr (raw/argv) (* i 8))) (core/str-alloc 0)))
+(defn env [name str] -> str :performs [sys/Args] (from-c (getenv (core/cstr name))))
+(defn pid [] -> i64 :performs [sys/Args] (getpid))
+(defn exec [cmd str] -> i64 :performs [sys/Exec]           ; exit status, or 128 + signal
+  (core/flush-out)
+  (def r (system (core/cstr cmd)))
+  (if (= (bit-and r 127) 0) (bit-and (>> r 8) 255) (+ 128 (bit-and r 127))))
+(defn exit [code i64] :performs [sys/Exec] (core/flush-out) (core/exit code))
+(extern uname [Ptr] -> i32)
+(defn host [] -> str :performs [sys/Args]                  ; "darwin-arm64", "linux-aarch64" or "linux-x86_64"
+  (def b (Bytes/zeroed 4096))
+  (uname (.data b))
+  (def mac (= (at b 0) 68))                                ; the fields have 256 bytes on macOS and 65 on Linux
+  (str (if mac "darwin-" "linux-") (from-c (raw/add (.data b) (if mac 1024 260)))))
+(defn sleep-ms [ms i64] :performs [sys/Exec] (usleep (* ms 1000)) (do))
+;; peak memory of finished child processes, in KiB on Linux and bytes on macOS
+(defn child-max-rss [] -> i64 :performs [sys/Exec]
+  (def b (Bytes/zeroed 256))
+  (getrusage -1 (.data b))
+  (raw/load i64 (.data b) 32))
+(defn read-line [] -> str :performs [fs/Read]              ; keeps the newline; "" at end of input
+  (core/flush-out)
+  (def b (new Bytes 80))
+  (def c (Bytes/zeroed 1))
+  (while (> (std-read 0 (.data c) 1) 0)
+    (.push b (at c 0))
+    (when (= (at c 0) 10) (break)))
+  (.to-str b))
+(defn std-read [fd i64, p Ptr, n i64] -> i64 (fs/read fd p n))

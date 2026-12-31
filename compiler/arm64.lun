@@ -1,0 +1,169 @@
+;; arm64.lun — ARM64 instructions as 32-bit words. tests/arm64.py compares each of them with clang.
+;; Registers 0-30, and 31 for zero or sp. A float register is 32 + its number everywhere outside this file.
+
+(var ac (new (Vec i64)))                                   ; the code of the whole program, one word per instruction
+(var ar-at (new (Vec i64)))                                ; words that need the address of a symbol
+(var ar-kind (new (Vec i64)))
+(var ar-sym (new (Vec i64)))
+(def R-CALL 1) (def R-PAGE 2) (def R-LOW 3) (def R-LOW8 4) ; b and bl; adrp; the low 12 bits in an add, and in a load of 8 bytes
+
+(def ZR 31) (def SP 31) (def FP 29) (def LR 30)
+
+(defn w [x i64] (.push ac x))
+(defn a3 [op i64, d i64, a i64, b i64] (w (bit-or op (bit-or (<< b 16) (bit-or (<< a 5) d))))) ; d = a op b
+(defn a2 [op i64, d i64, a i64] (w (bit-or op (bit-or (<< a 5) d))))
+(defn reloc [kind i64, s i64] (.push ar-at (.len ac)) (.push ar-kind kind) (.push ar-sym s))
+
+(def ADD 0x8B000000) (def SUB 0xCB000000) (def AND 0x8A000000) (def ORR 0xAA000000) (def EOR 0xCA000000)
+(def SDIV 0x9AC00C00) (def MUL 0x9B007C00) (def SMULH 0x9B407C00) (def LSLV 0x9AC02000) (def LSRV 0x9AC02400) (def ASRV 0x9AC02800)
+(def ORN 0xAA200000) (def SUBS 0xEB000000)
+(def FADD 0x1E602800) (def FSUB 0x1E603800) (def FMUL 0x1E600800) (def FDIV 0x1E601800)
+(def FNEG 0x1E614000) (def FABS 0x1E60C000) (def FSQRT 0x1E61C000) (def FLOOR 0x1E654000) (def FCEIL 0x1E64C000)
+(def FTRUNC 0x1E65C000) (def FMOVD 0x1E604000) (def FMOVXD 0x9E660000) (def FMOVDX 0x9E670000)
+(def SCVTF 0x9E620000) (def FCVTZS 0x9E780000) (def SXTW 0x93407C00) (def RBIT 0xDAC00000) (def CLZ 0xDAC01000)
+(def FCMP 0x1E602000)
+
+(defn a-mov [d i64, a i64] (when (!= d a) (a3 ORR d ZR a)))
+(defn a-madd [d i64, a i64, b i64, c i64] (a3 (bit-or 0x9B000000 (<< c 10)) d a b)) ; d = c + a * b
+(defn a-msub [d i64, a i64, b i64, c i64] (a3 (bit-or 0x9B008000 (<< c 10)) d a b)) ; d = c - a * b
+(defn a-shift [op i64, k i64] -> i64                       ; op with its second operand shifted: see M-BIN in mir.lun
+  (bit-or op (bit-or (<< (>> k 6) 22) (<< (bit-and k 63) 10))))
+(def CSEL 0x9A800000) (def CSINC 0x9A800400) (def FCSEL 0x1E600C00)
+(defn a-csel [op i64, d i64, a i64, b i64, c i64] (a3 (bit-or op (<< c 12)) d a b)) ; d = c ? a : b
+(defn a-addi [d i64, a i64, n i64]                         ; d = a + n, |n| < 2^24; d and a can be sp
+  (def m (if (< n 0) (- n) n))
+  (def op (if (< n 0) 0xD1000000 0x91000000))
+  (def hi (>> m 12)) (def lo (bit-and m 4095))
+  (when (> hi 0) (a2 (bit-or op (bit-or 0x400000 (<< hi 10))) d a))
+  (when (or (> lo 0) (= hi 0)) (a2 (bit-or op (<< lo 10)) d (if (> hi 0) d a))))
+(defn is-addi [n i64] -> bool (and (> n -16777216) (< n 16777216)))
+(defn a-lsl [d i64, a i64, s i64] (a2 (bit-or 0xD3400000 (bit-or (<< (bit-and (- 64 s) 63) 16) (<< (- 63 s) 10))) d a))
+(defn a-lsr [d i64, a i64, s i64] (a2 (bit-or 0xD340FC00 (<< s 16)) d a))
+(defn a-asr [d i64, a i64, s i64] (a2 (bit-or 0x9340FC00 (<< s 16)) d a))
+
+;; Bit masks that `and`, `orr` and `eor` can hold: a run of ones, rotated and repeated. Returns the field, or -1.
+(defn bit-mask [v i64] -> i64
+  (when (or (= v 0) (= v -1)) (return -1))
+  (var size 64)
+  (while (and (> size 2) (= (bit-and v (- (<< 1 (/ size 2)) 1)) (bit-and (ushr v (/ size 2)) (- (<< 1 (/ size 2)) 1))))
+    (set! size (/ size 2)))
+  (def mask (if (= size 64) -1 (- (<< 1 size) 1)))
+  (def e (bit-and v mask))
+  (var ones 0)
+  (for [i 0 size] (when (= (bit-and (ushr e i) 1) 1) (inc! ones)))
+  (def run (- (<< 1 ones) 1))
+  (for [r 0 size]
+    (when (= e (bit-and mask (bit-or (ushr run r) (if (= r 0) 0 (<< run (- size r))))))
+      (return (bit-or (if (= size 64) 0x1000 0) (bit-or (<< r 6) (bit-or (bit-and (- (* size 2)) 63) (- ones 1)))))))
+  -1)
+(defn ushr [v i64, n i64] -> i64 (if (= n 0) v (bit-and (>> v n) (- (<< 1 (- 64 n)) 1))))
+(defn a-logic [op i64, d i64, a i64, field i64]            ; op: AND, ORR or EOR; field from bit-mask
+  (a2 (bit-or (cond ((= op AND) 0x92000000) ((= op ORR) 0xB2000000) (else 0xD2000000)) (<< field 10)) d a))
+
+(defn a-int [d i64, n i64]                                 ; d = any number, in 1 to 4 instructions
+  (var zeros 0) (var ones 0)
+  (for [k 0 4]
+    (def h (bit-and (>> n (* k 16)) 65535))
+    (cond ((= h 0) (inc! zeros)) ((= h 65535) (inc! ones))))
+  (def neg (> ones zeros))
+  (def most (if neg ones zeros))
+  (def field (if (< most 3) (bit-mask n) -1))
+  (when (>= field 0) (a-logic ORR d ZR field) (return))
+  (when (= n 0) (w (bit-or 0xD2800000 d)) (return))
+  (def skip (if neg 65535 0))
+  (var first true)
+  (for [k 0 4]
+    (def h (bit-and (>> n (* k 16)) 65535))
+    (when (or (!= h skip) (and first (= k 3)))
+      (w (bit-or (cond ((not first) 0xF2800000) (neg 0x92800000) (else 0xD2800000))
+                 (bit-or (<< k 21) (bit-or (<< (if (and first neg) (bit-xor h 65535) h) 5) d))))
+      (set! first false))))
+
+(defn a-addr [d i64, s i64]                                ; d = address of a symbol
+  (reloc R-PAGE s) (w (bit-or 0x90000000 d))
+  (reloc R-LOW s) (a2 0x91000000 d d))
+
+;; loads and stores of 1, 4, 8 or 16 bytes; r >= 32 is a float or vector register
+(defn mem-op [load bool, r i64, size i64] -> i64           ; the scaled form with an immediate
+  (bit-or (cond ((= size 16) 0x3D800000) ((>= r 32) 0xFD000000) ((= size 8) 0xF9000000) ((= size 4) 0xB9000000) (else 0x39000000)) (if load 0x400000 0)))
+(defn a-mem [load bool, r i64, base i64, off i64, size i64, tmp i64]
+  (def op (mem-op load r size))
+  (def t (bit-and r 31))
+  (cond ((and (>= off 0) (= (% off size) 0) (< (/ off size) 4096)) (a2 (bit-or op (<< (/ off size) 10)) t base))
+        ((and (>= off -256) (< off 256)) (a2 (bit-or (- op 0x1000000) (<< (bit-and off 511) 12)) t base))
+        ((is-addi off) (a-addi tmp base off) (a2 op t tmp))
+        (else (a-int tmp off) (a3 (bit-or (- op 0x1000000) 0x206800) t base tmp))))
+(defn a-memx [load bool, r i64, base i64, x i64, scaled bool, size i64] ; [base + x], or [base + x * size]
+  (a3 (bit-or (- (mem-op load r size) 0x1000000) (if scaled 0x207800 0x206800)) (bit-and r 31) base x))
+(defn a-pair [op i64, r1 i64, r2 i64, base i64, off i64]   ; op: see below; off is a multiple of 8
+  (w (bit-or op (bit-or (<< (bit-and (/ off 8) 127) 15) (bit-or (<< (bit-and r2 31) 10) (bit-or (<< base 5) (bit-and r1 31)))))))
+(def STP 0xA9000000) (def LDP 0xA9400000) (def STPD 0x6D000000) (def LDPD 0x6D400000)
+(def STP-PRE 0xA9800000) (def LDP-POST 0xA8C00000)
+
+(def EQ 0) (def NE 1) (def HS 2) (def LO 3) (def MI 4) (def LS 9) (def GE 10) (def LT 11) (def GT 12) (def LE 13)
+(defn cond-of [op i64] -> i64
+  (cond ((= op O-EQ) EQ) ((= op O-NE) NE) ((= op O-LT) LT) ((= op O-LE) LE) ((= op O-GT) GT) ((= op O-GE) GE) ((= op O-ULT) LO) (else HS)))
+(defn fcond-of [op i64] -> i64                             ; false for NaN, except NE
+  (cond ((= op O-EQ) EQ) ((= op O-NE) NE) ((= op O-LT) MI) ((= op O-LE) LS) ((= op O-GT) GT) (else GE)))
+(defn a-cset [d i64, c i64] (w (bit-or 0x9A9F07E0 (bit-or (<< (bit-xor c 1) 12) d))))
+(defn is-cmpi [n i64] -> bool (or (and (> n -4096) (< n 4096)) (and (= (bit-and n 4095) 0) (is-addi n))))
+(defn a-cmpi [a i64, n i64]                                ; n: see is-cmpi
+  (def m (if (< n 0) (- n) n))
+  (a2 (bit-or (if (< n 0) 0xB1000000 0xF1000000) (if (< m 4096) (<< m 10) (bit-or 0x400000 (<< (>> m 12) 10)))) ZR a))
+
+(defn a-call [s i64] (reloc R-CALL s) (w 0x94000000))
+(defn a-jump [s i64] (reloc R-CALL s) (w 0x14000000))
+(defn a-callr [r i64] (w (bit-or 0xD63F0000 (<< r 5))))
+(defn a-jumpr [r i64] (w (bit-or 0xD61F0000 (<< r 5))))
+(defn a-ret [] (w 0xD65F03C0))
+(defn a-brk [] (w 0xD4200020))
+
+;; branches inside a function: written with distance 0 and patched when the target is known
+(defn a-near [op i64, at-word i64, target i64] -> i64
+  (def d (- target at-word))
+  (if (= (bit-and op 0x7C000000) 0x14000000)
+      (bit-or op (bit-and d 0x3FFFFFF))
+      (bit-or op (<< (bit-and d 0x7FFFF) 5))))
+
+(defn a-link [at-word i64, kind i64, here i64, to i64]     ; here, to: addresses
+  (def x (at ac at-word))
+  (set! (at ac at-word)
+        (cond ((= kind R-CALL) (bit-or x (bit-and (/ (- to here) 4) 0x3FFFFFF)))
+              ((= kind R-PAGE)
+               (def p (- (>> to 12) (>> here 12)))
+               (bit-or x (bit-or (<< (bit-and p 3) 29) (<< (bit-and (>> p 2) 0x7FFFF) 5))))
+              ((= kind R-LOW8) (bit-or x (<< (/ (bit-and to 4095) 8) 10)))
+              (else (bit-or x (<< (bit-and to 4095) 10))))))
+
+;; --- vectors: the operations of vops.lun ------------------------------------------------------------
+
+(defn a-size [w i64] -> i64 (<< (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 2) (else 3)) 22)) ; the field for the width of a lane
+(def V-MOVE 0x4EA01C00)
+(defn a-vmov [d i64, a i64] (when (!= d a) (a3 V-MOVE d a a)))
+
+(defn vec-op [n i64] -> i64                                ; the instruction word without registers and lane width, or 0
+  (cond ((= n V-ADD) 0x4E208400) ((= n V-SUB) 0x6E208400) ((= n V-MUL) 0x4E209C00) ((= n V-AND) 0x4E201C00) ((= n V-BIC) 0x4E601C00) ((= n V-OR) 0x4EA01C00)
+        ((= n V-XOR) 0x6E201C00) ((= n V-EQ) 0x6E208C00) ((= n V-GTU) 0x6E203400) ((= n V-GEU) 0x6E203C00) ((= n V-GT) 0x4E203400)
+        ((= n V-GE) 0x4E203C00) ((= n V-NOT) 0x6E205800) ((= n V-FADD) 0x4E60D400) ((= n V-FSUB) 0x4EE0D400) ((= n V-FMUL) 0x6E60DC00)
+        ((= n V-FDIV) 0x6E60FC00) ((= n V-FSQRT) 0x6EE1F800) ((= n V-FNEG) 0x6EE0F800) ((= n V-FABS) 0x4EE0F800) ((= n V-FLOOR) 0x4E619800)
+        ((= n V-FCEIL) 0x4EE18800) ((= n V-FTRUNC) 0x4EE19800) ((= n V-FEQ) 0x4E60E400) ((= n V-FGT) 0x6EE0E400) ((= n V-FGE) 0x6E60E400)
+        ((= n V-I2F) 0x4E61D800) ((= n V-WIDE) 0x6E202800) ((= n V-ZIP) 0x4EC03800) ((= n V-ZIP2) 0x4EC07800) ((= n V-FADDP) 0x6E60D400) (else 0)))
+(defn has-width [n i64] -> bool (or (= n V-ADD) (= n V-SUB) (= n V-MUL) (= n V-WIDE) (and (>= n V-EQ) (<= n V-GE))))
+
+(defn a-vec [n i64, w i64, k i64, d i64, a i64, b i64]     ; d = n (a, b); without V-SEL and V-WADD
+  (def bits (* 8 w))
+  (cond
+    ((= n V-DUP) (a2 (bit-or 0x4E000C00 (<< w 16)) d a))
+    ((= n V-DUPF) (a2 0x4E080400 d a))
+    ((= n V-SHL) (a2 (bit-or 0x4F005400 (<< (+ bits k) 16)) d a))
+    ((= n V-USHR) (a2 (bit-or 0x6F000400 (<< (- (* 2 bits) k) 16)) d a))
+    ((= n V-SSHR) (a2 (bit-or 0x4F000400 (<< (- (* 2 bits) k) 16)) d a))
+    ((= n V-SUM) (a2 0x5EF1B800 31 a) (a2 FMOVXD d 31))
+    ((= n V-LOW) (a2 FMOVXD d a))
+    ((= n V-ANY) (a3 0x6EA0A400 31 a a) (a2 FMOVXD d 31))
+    ((= n V-EXT) (a3 0x6E004000 d a b))
+    ((= n V-HADD) (a2 0x7E70D800 d a))
+    ((= n V-DUPL) (a2 (if (= k 0) 0x4E080400 0x4E180400) d a))
+    ((= n V-FMULL) (a3 (if (= k 0) 0x4FC09000 0x4FC09800) d a b))
+    ((= n V-LANE) (if (= k 0) (when (!= d a) (a2 FMOVD d a)) (a2 0x5E180400 d a)))
+    (else (a3 (bit-or (vec-op n) (if (has-width n) (a-size w) 0)) d a (if (< b 0) 0 b)))))

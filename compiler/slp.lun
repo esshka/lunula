@@ -1,0 +1,447 @@
+;; slp.lun — straight code on f64: two equal calculations become one instruction on a pair (vx and vy, or two square
+;; roots). Needs SSA form. A block is written again from its pairs, and only if that costs less.
+
+(def PK-BIN 1) (def PK-UN 2) (def PK-LD 3) (def PK-PHI 4)  ; a pair of equal instructions
+(def PK-ADDP 5)                                            ; (a0 + a1, b0 + b1) for the pairs x and y
+(def PK-ZIP 6) (def PK-SAME 7)                             ; two values without a common calculation, or one value two times
+(var pk-kind (new (Vec i64))) (var pk-op (new (Vec i64)))
+(var pk-a (new (Vec i64))) (var pk-b (new (Vec i64)))      ; the two values
+(var pk-x (new (Vec i64))) (var pk-y (new (Vec i64)))      ; the pairs with their operands, or -1
+(var pk-r (new (Vec i64)))                                 ; the register with the pair, once it is written
+(var ln-pk (new (Vec i64)))                                ; value -> the pair that calculates it, or -1
+(var sl-pos (new (Vec i64)))                               ; value -> its place in the block, or -1
+(var sl-code (new (Vec Ins)))                              ; the block
+(var sl-f mf) (var sl-num 0)                               ; the function, and the number of the block
+(var sl-out (new (Vec bool)))                              ; value -> do other blocks read it?
+(var sl-sum (new (Vec i64)))                               ; sums a + b of a pair (a, b): the value, or -1
+(var sl-sum-p (new (Vec i64)))                             ; and the pair
+
+(defn index-of [v (Vec i64), x i64] -> i64 (for [k 0 (.len v)] (when (= (at v k) x) (return k))) -1)
+(defn here [v i64] -> bool (>= (at sl-pos v) 0))
+(defn sins [v i64] -> Ins (at sl-code (at sl-pos v)))
+(defn find-pair [a i64, b i64] -> i64
+  (def p (at ln-pk a))
+  (when (and (>= p 0) (= (at pk-a p) a) (= (at pk-b p) b)) (return p))
+  (for [k 0 (.len pk-a)] (when (and (= (at pk-a k) a) (= (at pk-b k) b)) (return k)))
+  -1)
+(defn add-pair [kind i64, op i64, a i64, b i64, x i64, y i64] -> i64
+  (.push pk-kind kind) (.push pk-op op) (.push pk-a a) (.push pk-b b) (.push pk-x x) (.push pk-y y) (.push pk-r -1)
+  (def p (- (.len pk-a) 1))
+  (when (< kind PK-ZIP) (set! (at ln-pk a) p) (set! (at ln-pk b) p))
+  p)
+(defn drop-pairs [n i64]                                   ; back to n pairs
+  (while (> (.len pk-a) n)
+    (def p (- (.len pk-a) 1))
+    (when (< (at pk-kind p) PK-ZIP) (set! (at ln-pk (at pk-a p)) -1) (set! (at ln-pk (at pk-b p)) -1))
+    (.pop pk-kind) (.pop pk-op) (.pop pk-a) (.pop pk-b) (.pop pk-x) (.pop pk-y) (.pop pk-r)))
+
+(defn like [a i64, b i64] -> i64                           ; how good is (a, b) as a pair?
+  (cond ((= a b) 3)
+        ((not (and (here a) (here b))) (if (or (here a) (here b)) 0 1))
+        ((and (>= (at ln-pk a) 0) (= (at ln-pk a) (at ln-pk b)) (= (at pk-a (at ln-pk a)) a)) 4)
+        ((or (>= (at ln-pk a) 0) (>= (at ln-pk b) 0)) 0)
+        ((and (= (.op (sins a)) M-LD) (= (.op (sins b)) M-LD))
+         (if (and (= (.a (sins a)) (.a (sins b))) (= (+ (.n (sins a)) 8) (.n (sins b)))) 3 0))
+        ((and (= (.op (sins a)) (.op (sins b))) (= (.n (sins a)) (.n (sins b)))) 2)
+        (else 0)))
+(defn crosses [i i64, j i64, x Ins] -> bool                ; does code between places i and j change what x reads or writes?
+  (for [k i j]
+    (def s (at sl-code k))
+    (when (or (and (is-store s) (may-touch s x)) (is-barrier s) (= (.op s) M-COPY) (= (.op s) M-FILL)
+              (and (is-store x) (is-load s) (may-touch x s))) (return true)))
+  false)
+
+(defn halves [r i64] -> bool                               ; is r = a + b, where a and b are products of the halves of pairs?
+  (when (or (not (here r)) (>= (at ln-pk r) 0)) (return false))
+  (def i (sins r))
+  (when (or (!= (.op i) M-FBIN) (!= (.n i) O-ADD) (= (.a i) (.b i)) (not (here (.a i))) (not (here (.b i)))) (return false))
+  (when (or (>= (at ln-pk (.a i)) 0) (>= (at ln-pk (.b i)) 0)) (return false))
+  (def a (sins (.a i))) (def b (sins (.b i)))
+  (and (= (.op a) M-FBIN) (= (.op b) M-FBIN) (= (.n a) O-MUL) (= (.n b) O-MUL)
+       (or (and (= (like (.a a) (.a b)) 4) (= (like (.b a) (.b b)) 4)) (and (= (like (.a b) (.a a)) 4) (= (like (.b b) (.b a)) 4)))))
+(defn pair-halves [r i64] -> i64                           ; the pair of the products in r
+  (def i (sins r))
+  (def turned (!= (like (.a (sins (.a i))) (.a (sins (.b i)))) 4))
+  (if turned (pair (.b i) (.a i) 3) (pair (.a i) (.b i) 3)))
+
+(defn leaf [a i64, b i64] -> i64
+  (def p (find-pair a b))
+  (when (>= p 0) (return p))
+  (if (= a b) (add-pair PK-SAME 0 a b -1 -1) (add-pair PK-ZIP 0 a b -1 -1)))
+(defn pair [a i64, b i64, deep i64] -> i64
+  (def p (find-pair a b))
+  (when (>= p 0) (return p))
+  (when (or (= a b) (= deep 0) (not (here a)) (not (here b)) (>= (at ln-pk a) 0) (>= (at ln-pk b) 0)) (return (leaf a b)))
+  (def i (sins a)) (def j (sins b))
+  (def op (.op i))
+  (when (!= op (.op j)) (return (leaf a b)))
+  (cond
+    ((and (= op M-FBIN) (= (.n i) (.n j)))
+     (when (and (= (.n i) O-ADD) (halves a) (halves b))
+       (def x (pair-halves a))
+       (when (halves b) (def y (pair-halves b)) (return (add-pair PK-ADDP 0 a b x y))))
+     (def swaps (or (= (.n i) O-ADD) (= (.n i) O-MUL)))
+     (def cross (and swaps (> (+ (like (.a i) (.b j)) (like (.b i) (.a j))) (+ (like (.a i) (.a j)) (like (.b i) (.b j))))))
+     (def x (pair (.a i) (if cross (.b j) (.a j)) (- deep 1)))
+     (def y (pair (.b i) (if cross (.a j) (.b j)) (- deep 1)))
+     (when (or (>= (at ln-pk a) 0) (>= (at ln-pk b) 0)) (return (leaf a b))) ; an operand took it
+     (add-pair PK-BIN (.n i) a b x y))
+    ((and (= op M-UN) (= (.n i) (.n j)) (<= (.n i) U-FTRUNC))
+     (def x (pair (.a i) (.a j) (- deep 1)))
+     (if (or (>= (at ln-pk a) 0) (>= (at ln-pk b) 0)) (leaf a b) (add-pair PK-UN (.n i) a b x -1)))
+    ((and (= op M-LD) (= (like a b) 3) (not (crosses (omin (at sl-pos a) (at sl-pos b)) (omax (at sl-pos a) (at sl-pos b)) i))
+          (not (crosses (omin (at sl-pos a) (at sl-pos b)) (omax (at sl-pos a) (at sl-pos b)) j)))
+     (add-pair PK-LD 0 a b -1 -1))
+    ((= op M-PHI) (add-pair PK-PHI 0 a b -1 -1))
+    (else (leaf a b))))
+
+;; --- cost ---------------------------------------------------------------------------------------------------
+
+(defn price [i Ins] -> i64
+  (cond ((and (= (.op i) M-FBIN) (= (.n i) O-DIV)) 8) ((and (= (.op i) M-UN) (= (.n i) U-SQRT)) 8) ((= (.op i) M-PHI) 0) (else 2)))
+(defn total [] -> i64                                      ; for the block with the current pairs
+  (var sum 0)
+  (def single (falses (.len ln-pk)))                       ; values that somebody reads alone
+  (def in-sum (falses (.len ln-pk)))                       ; products that only a sum of a pair reads
+  (for [k 0 (.len sl-sum)] (set! (at in-sum (at sl-sum k)) true))
+  (for [k 0 (.len sl-code)]
+    (def i (at sl-code k))
+    (def d (.d i))
+    (def paired (and (>= d 0) (>= (at ln-pk d) 0)))
+    (def in-store (and (= (.op i) M-ST) (has-i st-first k)))
+    (def in-later (and (= (.op i) M-ST) (has-i st-second k)))
+    (cond ((or paired in-later) (do))
+          ((and (>= d 0) (at in-sum d)) (+= sum 2))        ; the sum of both halves is one instruction
+          (else
+           (+= sum (price i))
+           (unless in-store
+             (reads i)
+             (for [j 0 (.len ra-read)] (set! (at single (at ra-read j)) true))))))
+  (for [p 0 (.len pk-a)]
+    (def kind (at pk-kind p))
+    (def a (at pk-a p)) (def b (at pk-b p))
+    (cond ((= kind PK-ZIP) (when (or (here a) (here b)) (+= sum 2) (set! (at single a) true) (set! (at single b) true)))
+          ((= kind PK-SAME) (when (and (here a) (< (at ln-pk a) 0)) (set! (at single a) true)))
+          (else
+           (when (= kind PK-PHI)                           ; its next values are a pair too, or they become one
+             (for [j 0 (/ (.len (.args (sins a))) 2)]
+               (def from (at (.args (sins a)) (* j 2)))
+               (def va (phi-from (sins a) from)) (def vb (phi-from (sins b) from))
+               (when (and (= (num-of from) sl-num) (< (find-pair va vb) 0)) (+= sum 2) (set! (at single va) true) (set! (at single vb) true))))
+           (+= sum (price (sins a))))))
+  (for [k 0 (.len sl-code)]
+    (def d (.d (at sl-code k)))
+    (when (and (>= d 0) (>= (at ln-pk d) 0) (or (at single d) (at sl-out d))) (+= sum (if (= (at pk-a (at ln-pk d)) d) 1 2))))
+  sum)
+(var st-first (new (Vec i64))) (var st-second (new (Vec i64))) (var st-pair (new (Vec i64))) ; pairs of stores: places, and their value
+
+;; --- writing the block ------------------------------------------------------------------------------------------
+
+(var sw-out (new (Vec Ins)))                               ; the new code
+(var sw-done (new (Vec i64)))                              ; value -> 1: being written, 2: written
+(var sw-ok true)
+(var sw-now 0)                                             ; the place in the old code
+(defn swop [op i64, c i64, a i64, b i64, k i64] -> i64
+  (def d (vn-reg c))
+  (.push sw-done 2) (.push ln-pk -1) (.push sl-pos -1) (.push sl-out false)
+  (def i (new-ins M-V d a op)) (set! (.b i) b) (set! (.k i) k) (set! (.w i) 8)
+  (.push sw-out i)
+  d)
+(defn write-value [v i64]                                  ; make sure that the register v has its value
+  (when (or (not (here v)) (= (at sw-done v) 2) (not sw-ok)) (return))
+  (when (= (at sw-done v) 1) (set! sw-ok false) (return))  ; two pairs need each other
+  (set! (at sw-done v) 1)
+  (def p (at ln-pk v))
+  (def s (index-of sl-sum v))
+  (def i (sins v))
+  (cond
+    ((>= p 0)
+     (def r (write-pair p))
+     (def x (new-ins M-V v r V-LANE)) (set! (.k x) (if (= (at pk-a p) v) 0 1)) (set! (.w x) 8)
+     (.push sw-out x))
+    ((>= s 0)
+     (def r (write-pair (at sl-sum-p s)))
+     (def x (new-ins M-V v r V-HADD)) (set! (.w x) 8)
+     (.push sw-out x))
+    ((not (or (is-pure i) (is-load i) (= (.op i) M-PHI))) (set! sw-ok false)) ; a call stays where it is
+    (else
+     (when (is-load i) (early-load i))
+     (reads i)
+     (def rs (copy-i ra-read))
+     (unless (= (.op i) M-PHI) (for [k 0 (.len rs)] (write-value (at rs k))))
+     (.push sw-out i)))
+  (set! (at sw-done v) 2))
+(defn early-load [i Ins]                                   ; is it right to read now, before the code up to its old place?
+  (def at-old (at sl-pos (.d i)))
+  (when (and (> at-old sw-now) (crosses sw-now at-old i)) (set! sw-ok false)))
+(defn class-of-both [i Ins, j Ins] -> i64                  ; the alias class of two places next to each other
+  (cond ((= (.k i) (.k j)) (.k i)) ((or (= (.k i) A-CNT) (= (.k j) A-CNT)) A-ANY) ((and (!= (.k i) A-EL) (!= (.k j) A-EL) (!= (.k i) A-ANY) (!= (.k j) A-ANY)) A-HDR) (else A-ANY)))
+(defn write-pair [p i64] -> i64
+  (when (>= (at pk-r p) 0) (return (at pk-r p)))
+  (when (or (= (at pk-r p) -2) (not sw-ok)) (set! sw-ok false) (return 0))
+  (set! (at pk-r p) -2)
+  (def kind (at pk-kind p)) (def a (at pk-a p)) (def b (at pk-b p))
+  (def x (at pk-x p)) (def y (at pk-y p))
+  (var r 0)
+  (cond
+    ((= kind PK-ZIP) (write-value a) (write-value b) (set! r (swop V-ZIP T-V a b 0)))
+    ((= kind PK-SAME)
+     (def q (if (here a) (at ln-pk a) -1))
+     (if (>= q 0)
+         (do (def w (write-pair q)) (set! r (swop V-DUPL T-V w -1 (if (= (at pk-a q) a) 0 1))))
+         (do (write-value a) (set! r (swop V-DUPF T-V a -1 0)))))
+    ((= kind PK-LD)
+     (def i (sins a))
+     (early-load i) (early-load (sins b))
+     (write-value (.a i))
+     (def d (vn-reg T-V)) (.push sw-done 2) (.push ln-pk -1) (.push sl-pos -1) (.push sl-out false)
+     (def l (new-ins M-VLD d (.a i) (.n i))) (set! (.w l) 16) (set! (.k l) (class-of-both i (sins b)))
+     (.push sw-out l)
+     (set! r d))
+    ((= kind PK-PHI) (set! sw-ok false))                   ; written before everything else
+    ((= kind PK-ADDP) (def u (write-pair x)) (def w (write-pair y)) (set! r (swop V-FADDP T-V u w 0)))
+    ((= kind PK-UN)
+     (def u (write-pair x))
+     (def n (at pk-op p))
+     (set! r (swop (cond ((= n U-FNEG) V-FNEG) ((= n U-SQRT) V-FSQRT) ((= n U-FLOOR) V-FLOOR) ((= n U-CEIL) V-FCEIL) ((= n U-FABS) V-FABS) (else V-FTRUNC)) T-V u -1 0)))
+    (else
+     (def n (at pk-op p))
+     (def sx (and (= n O-MUL) (= (at pk-kind x) PK-SAME))) ; a product with one number needs no copy of the number
+     (def sy (and (= n O-MUL) (= (at pk-kind y) PK-SAME)))
+     (if (or sx sy)
+         (do (def u (write-pair (if sy x y)))
+             (def v (at pk-a (if sy y x)))
+             (def q (if (here v) (at ln-pk v) -1))
+             (if (>= q 0)
+                 (do (def w (write-pair q)) (set! r (swop V-FMULL T-V u w (if (= (at pk-a q) v) 0 1))))
+                 (do (write-value v) (set! r (swop V-FMULL T-V u v 0)))))
+         (do (def u (write-pair x)) (def w (write-pair y))
+             (set! r (swop (cond ((= n O-ADD) V-FADD) ((= n O-SUB) V-FSUB) ((= n O-MUL) V-FMUL) (else V-FDIV)) T-V u w 0))))))
+  (set! (at pk-r p) r)
+  r)
+
+(defn write-block [f MFn, b i64] -> bool                   ; the block again, from its pairs; false: that is not possible
+  (def nv (.len (.cls f)))
+  (set! sw-out (new (Vec Ins))) (fill sw-done nv 0)
+  (set! sw-ok true)
+  (for [k 0 (.len pk-r)] (set! (at pk-r k) -1))
+  (var np 0)
+  (while (= (.op (at sl-code np)) M-PHI) (inc! np))
+  (def vphis (new (Vec Ins)))
+  (for [p 0 (.len pk-a)]                                   ; pairs of phis come first
+    (when (= (at pk-kind p) PK-PHI)
+      (def d (vn-reg T-V)) (.push sw-done 2) (.push ln-pk -1) (.push sl-pos -1) (.push sl-out false)
+      (def i (new-ins M-PHI d -1 0))
+      (set! (.k i) p)
+      (.push vphis i) (.push sw-out i)
+      (set! (at pk-r p) d)))
+  (for [k 0 np] (def d (.d (at sl-code k))) (when (< (at ln-pk d) 0) (.push sw-out (at sl-code k)) (set! (at sw-done d) 2)))
+  (def n (.len sl-code))
+  (set! sl-skip (falses (.len (.cls f))))                  ; products that are only in a sum of a pair
+  (for [q 0 (.len sl-sum)] (def i (sins (at sl-sum q))) (set! (at sl-skip (.a i)) true) (set! (at sl-skip (.b i)) true))
+  (for [k np n]
+    (def i (at sl-code k))
+    (set! sw-now k)
+    (when (and sw-ok (or (is-store i) (is-barrier i) (= (.op i) M-COPY) (= (.op i) M-FILL)))
+      (for [q np k]                                        ; reads that must happen before this write
+        (def l (at sl-code q))
+        (when (and (is-load l) (!= (at sw-done (.d l)) 2)
+                   (or (not (is-store i)) (may-touch i l)))
+          (if (>= (at ln-pk (.d l)) 0) (do (write-pair (at ln-pk (.d l))) (do)) (write-value (.d l))))))
+    (when (= k (- n 1))
+      (for [q 0 (- n 1)] (def d (.d (at sl-code q))) (when (and (>= d 0) (at sl-out d)) (write-value d)))
+      (for [q 0 np]                                        ; the next values of phis that stay alone
+        (def h (at sl-code q))
+        (when (< (at ln-pk (.d h)) 0) (for [j 0 (/ (.len (.args h)) 2)] (when (= (at (.args h) (* j 2)) b) (write-value (at (.args h) (+ (* j 2) 1)))))))
+      (for [q 0 (.len vphis)]                              ; the pairs for the next trip, if this block goes back to itself
+        (def v (at vphis q))
+        (def p (.k v))
+        (def pa (sins (at pk-a p))) (def pb (sins (at pk-b p)))
+        (set! (.args v) (new (Vec i64)))
+        (for [j 0 (/ (.len (.args pa)) 2)]
+          (def from (at (.args pa) (* j 2)))
+          (def va (phi-from pa from)) (def vb (phi-from pb from))
+          (.push (.args v) from)
+          (if (= from b)
+              (.push (.args v) (write-pair (leaf-now va vb)))
+              (do (def z (new-ins M-V (vn-reg T-V) va V-ZIP)) (set! (.b z) vb) (set! (.w z) 8)
+                  (.push sw-done 2) (.push ln-pk -1) (.push sl-pos -1) (.push sl-out false)
+                  (.push sl-edge z) (.push sl-from from)
+                  (.push (.args v) (.d z)))))))
+    (cond ((and (= (.op i) M-ST) (has-i st-first k)) (do))
+          ((and (= (.op i) M-ST) (has-i st-second k))
+           (def j (index-of st-second k))
+           (def one (at sl-code (at st-first j)))
+           (def r (write-pair (at st-pair j)))
+           (write-value (.a i))
+           (def low (if (< (.n one) (.n i)) one i))
+           (def s (new-ins M-VST -1 (.a i) (.n low))) (set! (.b s) r) (set! (.w s) 16) (set! (.k s) (class-of-both one i))
+           (.push sw-out s))
+          ((and (>= (.d i) 0) (or (is-pure i) (is-load i)))  ; the old order keeps few values alive
+           (def p (at ln-pk (.d i)))
+           (if (>= p 0)
+               (when (= k (omax (at sl-pos (at pk-a p)) (at sl-pos (at pk-b p)))) (write-pair p) (do))
+               (unless (at sl-skip (.d i)) (write-value (.d i)))))
+          (else
+           (reads i)
+           (def rs (copy-i ra-read))
+           (for [j 0 (.len rs)] (write-value (at rs j)))
+           (.push sw-out i)
+           (when (>= (.d i) 0) (set! (at sw-done (.d i)) 2)))))
+  (for [q 0 (.len vphis)] (set! (.k (at vphis q)) 0))
+  sw-ok)
+(var sl-skip (new (Vec bool)))
+(var sl-edge (new (Vec Ins))) (var sl-from (new (Vec i64))) ; pairs to make at the end of the blocks before
+(defn leaf-now [a i64, b i64] -> i64 (def p (find-pair a b)) (if (>= p 0) p (leaf a b)))
+
+;; --- finding pairs ------------------------------------------------------------------------------------------------
+
+(var cy-v (new (Vec i64))) (var cy-p (new (Vec i64)))      ; 1: on the way, 2: seen
+(defn cycle-from [v i64] -> bool                           ; does the value v need itself?
+  (when (or (not (here v)) (= (at cy-v v) 2)) (return false))
+  (when (= (at cy-v v) 1) (return true))
+  (set! (at cy-v v) 1)
+  (def p (at ln-pk v))
+  (def s (index-of sl-sum v))
+  (cond ((>= p 0) (when (cycle-in p) (return true)))
+        ((>= s 0) (when (cycle-in (at sl-sum-p s)) (return true)))
+        ((= (.op (sins v)) M-PHI) (do))
+        (else
+         (reads (sins v))
+         (def rs (copy-i ra-read))
+         (for [k 0 (.len rs)] (when (cycle-from (at rs k)) (return true)))))
+  (set! (at cy-v v) 2)
+  false)
+(defn cycle-in [p i64] -> bool
+  (when (< p 0) (return false))
+  (when (= (at cy-p p) 2) (return false))
+  (when (= (at cy-p p) 1) (return true))
+  (set! (at cy-p p) 1)
+  (def kind (at pk-kind p))
+  (def bad
+    (cond ((= kind PK-ZIP) (or (cycle-from (at pk-a p)) (cycle-from (at pk-b p))))
+          ((= kind PK-SAME) (cycle-from (at pk-a p)))
+          ((or (= kind PK-LD) (= kind PK-PHI)) false)
+          (else (or (cycle-in (at pk-x p)) (cycle-in (at pk-y p))))))
+  (set! (at cy-p p) 2)
+  bad)
+(defn has-cycle [] -> bool
+  (fill cy-v (.len ln-pk) 0) (fill cy-p (.len pk-a) 0)
+  (for [p 0 (.len pk-a)] (when (cycle-in p) (return true)))
+  false)
+
+(var sl-best 0)                                            ; the cost so far
+(defn keep-or-drop [np i64, ns i64, nt i64] -> bool        ; numbers of pairs, sums and stores before the last idea
+  (def c (total))
+  (when (and (< c sl-best) (not (has-cycle))) (set! sl-best c) (return true))
+  (.truncate sl-sum ns) (.truncate sl-sum-p ns)
+  (.truncate st-first nt) (.truncate st-second nt) (.truncate st-pair nt)
+  (drop-pairs np)
+  false)
+(defn try-pair [a i64, b i64] -> bool
+  (when (or (= a b) (>= (at ln-pk a) 0) (>= (at ln-pk b) 0)) (return false))
+  (def np (.len pk-a)) (def ns (.len sl-sum))
+  (pair a b 14) (do)
+  (keep-or-drop np ns (.len st-first)))
+
+(defn try-stores []
+  (def ks (new (Vec i64)))
+  (for [k 0 (.len sl-code)]
+    (def i (at sl-code k))
+    (when (and (= (.op i) M-ST) (= (.w i) 8) (= (at (.cls sl-f) (.b i)) T-F)) (.push ks k)))
+  (for [x 0 (.len ks)]
+    (def k (at ks x))
+    (for [y (+ x 1) (omin (.len ks) (+ x 40))]
+      (def q (at ks y))
+      (def i (at sl-code k)) (def j (at sl-code q))
+      (when (and (= (.a i) (.a j)) (or (= (.n j) (+ (.n i) 8)) (= (.n i) (+ (.n j) 8)))
+                 (not (has-i st-first k)) (not (has-i st-second k)) (not (has-i st-first q)) (not (has-i st-second q))
+                 (not (crosses (+ k 1) q i)))
+        (def np (.len pk-a)) (def ns (.len sl-sum)) (def nt (.len st-first))
+        (def up (< (.n i) (.n j)))
+        (def p (pair (if up (.b i) (.b j)) (if up (.b j) (.b i)) 40))
+        (.push st-first k) (.push st-second q) (.push st-pair p)
+        (keep-or-drop np ns nt)
+        (do)))))
+
+(defn try-same-ops [op i64, n i64]                         ; divisions or square roots, two at a time in their order
+  (var last -1)
+  (for [k 0 (.len sl-code)]
+    (def i (at sl-code k))
+    (when (and (= (.op i) op) (= (.n i) n) (< (at ln-pk (.d i)) 0))
+      (if (< last 0) (set! last (.d i)) (do (try-pair last (.d i)) (set! last (if (>= (at ln-pk last) 0) -1 (.d i))))))))
+(defn try-sums []
+  (for [k 0 (.len sl-code)]
+    (def d (.d (at sl-code k)))
+    (when (and (>= d 0) (halves d) (not (has-i sl-sum d)))
+      (def np (.len pk-a)) (def ns (.len sl-sum))
+      (def p (pair-halves d))
+      (.push sl-sum d) (.push sl-sum-p p)
+      (keep-or-drop np ns (.len st-first))
+      (do))))
+(defn try-readers [] -> bool                               ; the same calculation on both halves of a pair
+  (var any false)
+  (var p 0)
+  (while (< p (.len pk-a))
+    (when (< (at pk-kind p) PK-ZIP)
+      (def a (at pk-a p)) (def b (at pk-b p))
+      (for [k 0 (.len sl-code)]
+        (def i (at sl-code k))
+        (when (and (= (.op i) M-FBIN) (< (at ln-pk (.d i)) 0) (or (= (.a i) a) (= (.b i) a)) (not (has-i sl-sum (.d i))))
+          (for [q 0 (.len sl-code)]
+            (def j (at sl-code q))
+            (when (and (!= q k) (= (.op j) M-FBIN) (= (.n i) (.n j)) (< (at ln-pk (.d i)) 0) (< (at ln-pk (.d j)) 0)
+                       (or (and (= (.a i) a) (= (.a j) b)) (and (= (.b i) a) (= (.b j) b))) (not (has-i sl-sum (.d j))))
+              (when (try-pair (.d i) (.d j)) (set! any true)))))))
+    (inc! p))
+  any)
+
+(defn slp-block [f MFn, b i64] -> bool
+  (def x (bk f b))
+  (var n 0)
+  (for [k 0 (.len (.code x))]
+    (def i (at (.code x) k))
+    (when (or (= (.op i) M-FBIN) (and (= (.op i) M-UN) (= (.n i) U-SQRT))) (inc! n)))
+  (when (or (.cold x) (< n 8) (> (.len (.code x)) 3000)) (return false))
+  (set! sl-code (.code x))
+  (drop-pairs 0)
+  (fill sl-pos (.len (.cls f)) -1) (fill ln-pk (.len (.cls f)) -1)
+  (for [k 0 (.len sl-code)] (when (>= (.d (at sl-code k)) 0) (set! (at sl-pos (.d (at sl-code k))) k)))
+  (.clear sl-sum) (.clear sl-sum-p) (.clear st-first) (.clear st-second) (.clear st-pair) (.clear sl-from)
+  (set! sl-edge (new (Vec Ins)))
+  (set! sl-num (num-of b))
+  (set! sl-best (total))
+  (def before sl-best)
+  (try-stores)
+  (try-sums)
+  (try-same-ops M-FBIN O-DIV)
+  (try-same-ops M-UN U-SQRT)
+  (var round 0)
+  (while (and (< round 4) (try-readers)) (inc! round))
+  (try-sums)
+  (try-stores)
+  (when (or (= (.len pk-a) 0) (>= sl-best before)) (return false))
+  (def cls-n (.len (.cls f)))
+  (unless (write-block f b) (return false))                ; registers without a definition do no harm
+  (set! (.code x) sw-out)
+  (for [k 0 (.len sl-edge)] (before-end (bk f (at sl-from k)) (at sl-edge k)))
+  true)
+
+(defn slp [f MFn] -> bool                                  ; right after `clean`
+  (find-dominators f) (find-defs f) (vn-cover f)
+  (set! sl-f f)
+  (set! sl-out (falses (.len (.cls f))))
+  (for [i 0 (.len lo-seq)]
+    (def b (at lo-seq i))
+    (def code (.code (bk f b)))
+    (for [k 0 (.len code)]
+      (def x (at code k))
+      (if (= (.op x) M-PHI)
+          (for [j 0 (/ (.len (.args x)) 2)]
+            (def from (at (.args x) (* j 2))) (def v (at (.args x) (+ (* j 2) 1)))
+            (when (or (!= from b) (!= (at df-num v) i)) (set! (at sl-out v) true)))
+          (do (reads x)
+              (for [j 0 (.len ra-read)] (when (!= (at df-num (at ra-read j)) i) (set! (at sl-out (at ra-read j)) true)))))))
+  (var any false)
+  (for [i 0 (.len lo-seq)] (when (slp-block f (at lo-seq i)) (set! any true)))
+  any)

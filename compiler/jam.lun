@@ -1,0 +1,229 @@
+;; jam.lun — nested loops that add to the same row again and again: `for k { for j { c[j] += x[k] * b[k][j] } }`.
+;; JAM trips of the outer loop become one: c[j] is read one time, JAM products are added in the old order, and it is
+;; written one time. New code in front of a trip of the outer loop tests that these trips are left, that no index is
+;; out of bounds, and that c overlaps nothing that the loops read. If not, the old loops run.
+
+(def JAM 4)
+(var jm-done (new (Vec i64)))                              ; first blocks of outer loops that need no second look
+(var jm-head -1)                                           ; first block of the outer loop that changes, or -1
+(var jm-test (new (Vec Ins))) (var jm-pre (new (Vec Ins))) (var jm-body (new (Vec Ins))) (var jm-post (new (Vec Ins)))
+(var jm-ok -1)
+(var jm-k -1) (var jm-knext -1) (var jm-kend -1) (var jm-kop 0) ; the outer counter
+(var jm-j -1) (var jm-jend -1)                             ; the counter of the new inner loop
+(var jo -1)                                                ; the outer loop
+(var jm-safe false)                                        ; can the code read elements? Only after the test
+
+(var jv-v (new (Vec i64))) (var jv-t (new (Vec i64))) (var jv-r (new (Vec i64))) ; value, trip -> register
+(defn jm-find [v i64, t i64] -> i64 (for [k 0 (.len jv-v)] (when (and (= (at jv-v k) v) (= (at jv-t k) t)) (return (at jv-r k)))) -1)
+(defn jm-note [v i64, t i64, r i64] (.push jv-v v) (.push jv-t t) (.push jv-r r))
+
+(defn outer-at [v i64, t i64] -> i64                       ; the value v of the outer loop, t trips from now, or -1
+  (when (or (< v 0) (stays jo v)) (return v))
+  (def old (jm-find v t))
+  (when (>= old 0) (return old))
+  (def i (at vn-def v))
+  (var r -1)
+  (cond ((= v jm-k) (set! r (vplus v t)))
+        ((= v jm-knext) (set! r (vplus jm-k (+ t 1))))
+        ((and (not (in-loop vc-l (at lo-seq (at df-num v)))) (or (is-pure i) (and (is-load i) (or jm-safe (>= (.k i) A-FLD)))) (= (.len (.args i)) 0))
+         (def a (outer-at (.a i) t)) (def b (outer-at (.b i) t)) (def c (outer-at (.c i) t))
+         (when (or (and (>= (.a i) 0) (< a 0)) (and (>= (.b i) 0) (< b 0)) (and (>= (.c i) 0) (< c 0))) (return -1))
+         (def n (Ins :op (.op i) :d (vn-reg (at (.cls vn-f) v)) :a a :b b :c c :n (.n i) :w (.w i) :k (.k i) :args g-noints))
+         (set! r (vc-put n)))
+        (else (return -1)))
+  (jm-note v t r)
+  r)
+
+(defn inner-at [v i64, t i64] -> i64                       ; the value v of the inner loop, for trip t of the outer loop
+  (when (or (< v 0) (stays jo v)) (return v))
+  (def old (jm-find v t))
+  (when (>= old 0) (return old))
+  (def i (at vn-def v))
+  (var r -1)
+  (cond ((= v iv-i) (set! r jm-j))
+        ((= v iv-next) (return -1))
+        ((not (in-loop vc-l (at lo-seq (at df-num v)))) (def to vc-to) (set! vc-to jm-pre) (set! r (outer-at v t)) (set! vc-to to) (return r))
+        ((and (or (is-pure i) (is-load i)) (= (.len (.args i)) 0))
+         (def a (inner-at (.a i) t)) (def b (inner-at (.b i) t)) (def c (inner-at (.c i) t))
+         (when (or (and (>= (.a i) 0) (< a 0)) (and (>= (.b i) 0) (< b 0)) (and (>= (.c i) 0) (< c 0))) (return -1))
+         (set! r (vc-put (Ins :op (.op i) :d (vn-reg (at (.cls vn-f) v)) :a a :b b :c c :n (.n i) :w (.w i) :k (.k i) :args g-noints))))
+        (else (return -1)))
+  (jm-note v t r)
+  r)
+
+(defn outer-chain [f MFn, l i64, p i64, out (Vec i64)] -> bool ; the way from the start of the outer loop to the inner one, and its tests
+  (var b (at lo-seq (at lp-head jo)))
+  (while (!= b p)
+    (when (or (not (in-loop jo b)) (in-loop l b) (> (.len out) 12)) (return false))
+    (.push out b)
+    (def e (block-end (bk f b)))
+    (cond ((= (.op e) M-JMP) (set! b (.n e)))
+          ((= (.op e) M-BRC)
+           (def x (at (.args e) 0)) (def y (at (.args e) 1))
+           (set! b (if (dominates (num-of x) (num-of p)) x y))
+           (unless (dominates (num-of b) (num-of p)) (return false)))
+          (else (return false))))
+  (.push out p)
+  true)
+
+(defn try-jam [f MFn, l i64] -> bool
+  (set! jo (at lp-up l))
+  (set! vc-l l)
+  (def p (pre-of l))
+  (when (or (< jo 0) (< p 0) (not (find-counter f jo)) (!= iv-step 1) (and (!= iv-op O-LT) (!= iv-op O-NE))) (return false))
+  (set! jm-k iv-i) (set! jm-knext iv-next) (set! jm-kend iv-end) (set! jm-kop iv-op)
+  (def olatch iv-latch)
+  (def h (at lo-seq (at lp-head jo)))
+  (when (= (.op (at (.code (bk f h)) 1)) M-PHI) (return false)) ; only the counter goes from trip to trip
+  (def way (new (Vec i64)))
+  (unless (outer-chain f l p way) (return false))
+  (def chain (new (Vec i64)))
+  (when (or (not (find-counter f l)) (!= iv-step 1) (and (!= iv-op O-LT) (!= iv-op O-NE)) (not (chain-of f l chain)) (not (find-phis f l)) (> (.len ct-reg) 1) (> (.len su-reg) 0)) (return false))
+  (def from iv-from) (def end iv-end)
+  (when (or (not (stays jo from)) (not (stays jo end))) (return false))
+  (var ops 0)                                              ; nothing else in the outer loop
+  (def body (at lp-body jo))
+  (for [bi 0 (.len body)]
+    (def b (at body bi))
+    (unless (in-loop l b)
+      (def code (.code (bk f b)))
+      (unless (or (has-i way b) (= b olatch) (= (.len code) 1)) (return false))
+      (for [k 0 (- (.len code) 1)]
+        (def i (at code k))
+        (unless (or (= (.op i) M-PHI) (is-pure i) (is-load i)) (return false)))))
+  (for [i 0 (.len lo-seq)]                                 ; nobody needs a value of the last trip, except the counter
+    (def b (at lo-seq i))
+    (unless (or (in-loop jo b) (.cold (bk f b)))
+      (def code (.code (bk f b)))
+      (for [k 0 (.len code)]
+        (reads (at code k))
+        (for [j 0 (.len ra-read)] (unless (or (stays jo (at ra-read j)) (= (at ra-read j) jm-knext)) (return false))))))
+  ;; one store, and its place does not depend on the outer loop
+  (set! vc-w 8)
+  (.clear ma-base) (.clear ma-i) (.clear ma-s) (.clear ma-k) (.clear ma-ins)
+  (var st -1)
+  (for [bi 0 (.len chain)]
+    (def code (.code (bk f (at chain bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (inc! ops)
+      (cond ((or (is-load i) (is-store i))
+             (unless (note-access i) (return false))
+             (when (is-store i) (when (>= st 0) (return false)) (set! st (- (.len ma-ins) 1))))
+            ((or (is-pure i) (= (.op i) M-PHI) (>= (.op i) M-JMP)) (do))
+            (else (return false)))))
+  (when (or (< st 0) (> ops 24)) (return false))
+  (def s (at ma-ins st))
+  (def sum-base (at ma-base st)) (def sum-s (at ma-s st)) (def sum-k (at ma-k st))
+  (when (or (not (stays jo sum-base)) (and (>= sum-s 0) (not (stays jo sum-s)))) (return false))
+  (var rd -1)                                              ; the read of the same place
+  (for [m 0 (.len ma-ins)]
+    (when (and (is-load (at ma-ins m)) (= (at ma-base m) sum-base) (= (at ma-s m) sum-s) (= (at ma-k m) sum-k)) (set! rd (.d (at ma-ins m)))))
+  (when (< rd 0) (return false))
+  ;; the tests
+  (set! jm-test (new (Vec Ins))) (set! jm-pre (new (Vec Ins))) (set! jm-body (new (Vec Ins))) (set! jm-post (new (Vec Ins)))
+  (.clear jv-v) (.clear jv-t) (.clear jv-r)
+  (set! jm-safe false)
+  (set! vc-to jm-test) (set! vp-all -1)
+  (also (vcmp O-LT jm-k (vplus jm-kend (- 1 JAM))))
+  (also (vcmp O-LT (vplus jm-kend (- 1 JAM)) jm-kend))
+  (also (vcmp O-LT from end))
+  (def delta (vbin O-SUB (vplus end -1) from))
+  (def index (new (Vec i64)))                              ; first and last index of each access, for each trip
+  (for [t 0 JAM]
+    (for [q 0 (- (.len way) 1)]                            ; tests of the outer loop
+      (def e (block-end (bk f (at way q))))
+      (when (= (.op e) M-BRC)
+        (def a (outer-at (.a e) t)) (def b (outer-at (.b e) t))
+        (when (or (< a 0) (< b 0)) (return false))
+        (def next (at way (+ q 1)))
+        (also (if (= (.n e) O-UGE)
+                  (if (= (at (.args e) 0) next) (vcmp O-UGE a b) (vcmp O-ULT a b))
+                  (vcmp (if (= (at (.args e) 0) next) (.n e) (not-op (.n e))) a b)))))
+    (for [bi 0 (- (.len chain) 1)]                         ; tests of the inner loop, for its first and last trip
+      (def e (block-end (bk f (at chain bi))))
+      (when (= (.op e) M-BRC)
+        (unless (and (or (and (= (.w e) 1) (= (.n e) O-UGE)) (and (= (.w e) 2) (= (.n e) O-ULT))) (affine (.a e)) (= af-i 0)) (return false))
+        (def k af-k)
+        (def sy (if (>= af-s 0) (outer-at af-s t) -1)) (def len (outer-at (.b e) t))
+        (when (or (< len 0) (and (>= af-s 0) (< sy 0))) (return false))
+        (def lo (vplus (if (>= sy 0) (vbin O-ADD from sy) from) k))
+        (def hi (vbin O-ADD lo delta))
+        (also (vcmp O-GE lo (vk 0))) (also (vcmp O-LE lo hi)) (also (vcmp O-LT hi len))))
+    (for [m 0 (.len ma-ins)]
+      (def base (outer-at (at ma-base m) t))
+      (def sy (if (>= (at ma-s m) 0) (outer-at (at ma-s m) t) -1))
+      (when (or (< base 0) (and (>= (at ma-s m) 0) (< sy 0))) (return false))
+      (def lo (vplus (if (>= sy 0) (vbin O-ADD from sy) from) (at ma-k m)))
+      (.push index (vaddr base lo 8)) (.push index (vaddr base (vplus (vbin O-ADD lo delta) 1) 8))))
+  (def n (.len ma-ins))
+  (def s0 (at index (* 2 st))) (def s1 (at index (+ (* 2 st) 1)))
+  (for [t 0 JAM]
+    (for [m 0 n]
+      (def o (at ma-ins m))
+      (when (and (!= m st) (!= (.d o) rd) (same-class (.k s) (.k o)) (not (other-object sum-base (.a o))))
+        (def q (* 2 (+ (* t n) m)))
+        (also (vbin O-OR (vcmp O-GE (at index q) s1) (vcmp O-GE s0 (at index (+ q 1))))))))
+  ;; the new inner loop
+  (set! jm-safe true)
+  (set! jm-j (vn-reg T-I)) (set! jm-jend end)
+  (.push jm-pre (new-ins M-MOV jm-j from 0))
+  (set! vc-to jm-body)
+  (def rn (at vn-def rd))
+  (def x (inner-at (.b rn) 0))
+  (when (< x 0) (return false))
+  (var acc (vc-put (Ins :op M-LDX :d (vn-reg (at (.cls f) rd)) :a (.a rn) :b x :c -1 :n (.n rn) :w (.w rn) :k (.k rn) :args g-noints)))
+  (for [t 0 JAM]
+    (jm-note rd t acc)
+    (def v (inner-at (.c s) t))
+    (when (or (< v 0) (= v acc)) (return false))
+    (set! acc v))
+  (vc-put (Ins :op M-STX :d -1 :a (.a s) :b x :c acc :n (.n s) :w (.w s) :k (.k s) :args g-noints)) (do)
+  (def step (new-ins M-BIN jm-j jm-j O-ADD)) (set! (.b step) (vk 1))
+  (.push jm-body step)
+  ;; what the outer loop reads before the inner one must not be in the row
+  (for [q 0 (.len jm-pre)]
+    (def i (at jm-pre q))
+    (when (and (is-load i) (same-class (.k s) (.k i)) (not (other-object sum-base (.a i))))
+      (when (!= (.op i) M-LDX) (return false))
+      (set! vc-to jm-test)
+      (def e0 (vaddr (.a i) (.b i) (.n i)))
+      (also (vbin O-OR (vcmp O-GE e0 s1) (vcmp O-GE s0 (vaddr e0 (vk 8) 1))))))
+  (set! vc-to jm-post)
+  (def go (new-ins M-BIN jm-k jm-k O-ADD)) (set! (.b go) (vk JAM))
+  (.push jm-post go)
+  (.push jm-post (new-ins M-MOV jm-knext jm-k 0))
+  (set! jm-ok vp-all)
+  (set! jm-head h)
+  (set! (.k (block-end (bk f olatch))) MARK)
+  true)
+
+(defn plan-jam [f MFn]                                     ; SSA form, with the tables of gvn
+  (set! jm-head -1)
+  (find-dominators f) (find-loops f) (find-defs f) (vn-cover f)
+  (for [l 0 (.len lp-head)]
+    (when (and (< jm-head 0) (>= (at lp-up l) 0) (not (has-i lp-up l)))
+      (def h (at lo-seq (at lp-head (at lp-up l))))
+      (unless (or (has-i jm-done h) (.cold (bk f h)))
+        (.push jm-done h)
+        (when (try-jam f l) (do))))))
+
+(defn add-jam [f MFn]                                      ; plain code
+  (when (< jm-head 0) (return))
+  (find-dominators f) (find-loops f)
+  (def h jm-head)
+  (def l (loop-of-head h))
+  (def latch (if (>= l 0) (find-mark f l) -1))
+  (when (< latch 0) (return))
+  (def e (block-end (bk f latch)))
+  (def x (if (in-loop l (at (.args e) 0)) (at (.args e) 1) (at (.args e) 0)))
+  (def like (bk f h))
+  (def b0 (add-block f jm-test like)) (def b1 (add-block f jm-pre like)) (def b2 (add-block f jm-body like)) (def b3 (add-block f jm-post like))
+  (.push jm-done b0)
+  (def ps (at lo-pre h))                                   ; each trip starts with the test
+  (for [k 0 (.len ps)] (redirect (block-end (bk f (at ps k))) h b0))
+  (def e0 (new-ins M-BR -1 jm-ok 0)) (set! (.args e0) (two b1 h)) (.push jm-test e0)
+  (.push jm-pre (new-ins M-JMP -1 -1 b2))
+  (def e2 (new-ins M-BRC -1 jm-j O-LT)) (set! (.b e2) jm-jend) (set! (.args e2) (two b2 b3)) (.push jm-body e2)
+  (def e3 (new-ins M-BRC -1 jm-k O-LT)) (set! (.b e3) jm-kend) (set! (.args e3) (two b0 x)) (.push jm-post e3)
+  (set! (.order f) (put-before (put-before (put-before (put-before (.order f) h b0) h b1) h b2) h b3)))

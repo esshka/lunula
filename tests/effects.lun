@@ -1,0 +1,118 @@
+;; effects.lun — std/effect: every use of a handler prints or checks an exact result.
+(use std/effect [defeffect handle resume Cont])
+
+(var log (new StringBuilder))
+(defn note [s str] (.push log s) (.push log " "))
+(defn noted [] -> str (def s (str/trim (.finish log))) (set! log (new StringBuilder)) s)
+
+(defeffect Gen (yield [x i64]))
+(defeffect Fail (fail [msg str] -> never))
+(defeffect State (get [] -> i64) (put [x i64]))
+(defeffect Ask (ask [q str, n i64] -> str))
+(defeffect Mix (mix [a f64, b str, c bool, d i64, e f64, f i64, g i64, h i64, i i64, j i64, k f64] -> f64))
+(defeffect Async (pause []) (spawn [f (fn [] void)]))
+
+(defn count-to [n i64] (for [i 0 n] (yield i)))
+
+(deftest "a handler can stop the rest"
+  (handle (do (count-to 1000) (note "never"))
+    (yield [x] k (note (str x)) (when (< x 3) (resume k))))
+  (assert= (noted) "0 1 2 3"))
+
+(deftest "the answer comes back, also as text and f64"
+  (def r (handle (str (ask "a" 1) "-" (ask "b" 2))
+           (ask [q n] k (resume k (str q n)))))
+  (assert= r "a1-b2")
+  (def f (handle (+ (mix 1.5 "xy" true 4 0.25 1 2 3 4 5 100.0) 1.0)
+           (mix [a b c d e f g h i j k2] k
+             (resume k (+ a e k2 (as f64 (+ (.len b) (if c 10 0) d f g h i j)))))))
+  (assert (= f (+ 1.5 0.25 100.0 2.0 10.0 4.0 15.0 1.0))))
+
+(defn safe-div [a i64, b i64] -> i64 (if (= b 0) (fail "zero") (/ a b)))
+(defn try-div [a i64, b i64] -> str
+  (handle (safe-div a b)
+    (return [v] (str "ok " v))
+    (fail [msg] _ (str "error " msg))))
+(deftest "early exit with a value of another type"
+  (assert= (try-div 12 4) "ok 3")
+  (assert= (try-div 1 0) "error zero"))
+
+(defn with-state [start i64, body (fn [] i64)] -> i64       ; the handler is in a function; the body comes from outside
+  (def cell [start])
+  (handle (body)
+    (get [] k (resume k (at cell 0)))
+    (put [x] k (set! (at cell 0) x) (resume k))))
+(deftest "state, with the body given as a closure"
+  (assert= (with-state 5 (fn [] (put (* (get) 10)) (put (+ (get) 1)) (get))) 51))
+
+(deftest "handlers in handlers: each operation finds its own"
+  (def r (handle
+           (handle (do (yield 1) (def a (get)) (yield a) (put 7) (yield (get)) (+ a 100))
+             (yield [x] k (note (str "y" x)) (put (+ (get) x)) (resume k)))
+           (get [] k (note "get") (resume k 40))
+           (put [x] k (note (str "put" x)) (resume k))))
+  (assert= r 140)
+  (assert= (noted) "y1 get put41 get y40 get put80 put7 get y40 get put80"))
+
+(deftest "the inner handler wins, and its clause sees the outer one"
+  (handle
+    (handle (do (yield 1) (yield 2))
+      (yield [x] k (yield (* x 10)) (resume k)))
+    (yield [x] k (note (str x)) (resume k)))
+  (assert= (noted) "10 20"))
+
+(deftest "code after resume runs in reverse order"
+  (def n (handle (do (count-to 4) 0)
+           (yield [x] k (def r (resume k)) (note (str x)) (+ r x))))
+  (assert= n 6)
+  (assert= (noted) "3 2 1 0"))
+
+(deftest "ten million operations do not grow the stack"
+  (def sum [0])
+  (handle (count-to 10000000)
+    (yield [x] k (set! (at sum 0) (+ (at sum 0) x)) (resume k)))
+  (assert= (at sum 0) 49999995000000))
+
+(deftest "a hundred thousand handlers, most of them left early"
+  (var sum 0)
+  (for [i 0 100000]
+    (+= sum (handle (the i64 (do (yield i) (fail "never")))
+              (yield [x] k (if (= (% x 10) 0) (resume k) x))
+              (fail [m] _ -1))))
+  (assert= sum (- (- (/ (* 100000 99999) 2) 499950000) 10000)))
+
+;; a scheduler: tasks stop in the middle, wait in a queue, and continue later
+(def ready (new (Vec (fn [] void))))
+(defn run-task [f (fn [] void)]
+  (handle (f)
+    (pause [] k (.push ready (fn [] (resume k))))
+    (spawn [g] k (.push ready (fn [] (run-task g))) (resume k))))
+(defn worker [name str, n i64] (for [i 0 n] (note (str name i)) (pause)))
+(deftest "tasks take turns"
+  (run-task (fn [] (spawn (fn [] (worker "a" 3))) (spawn (fn [] (worker "b" 2))) (note "main") (pause) (note "end")))
+  (var next 0)
+  (while (< next (.len ready)) ((at ready next)) (inc! next))
+  (assert= (noted) "main a0 b0 end a1 b1 a2"))
+
+(defn walk [d i64] -> i64                                  ; a deep stack that stops at the bottom
+  (if (= d 0) (do (yield 0) 0) (+ 1 (walk (- d 1)))))
+(deftest "recursion below a handler, stopped and continued"
+  (assert= (handle (walk 20000) (yield [x] k (resume k))) 20000))
+
+(deftest "operations through map, fold and struct fields"
+  (def r (handle (.fold (.map [1 2 3] (fn [x] (yield x) (* x 2))) 0 (fn [a b] (yield a) (+ a b)))
+           (yield [x] k (note (str x)) (resume k))))
+  (assert= r 12)
+  (assert= (noted) "1 2 3 0 2 6"))
+
+(defn next-of [n i64] -> i64 :with [Gen] (yield n) (+ n 1))
+(deftest "declared effects, floats and many values across a stop"
+  (var a 1.5) (var b 2.5) (var c 3) (var d 4) (var e 5)
+  (def out [0.0])
+  (handle (do (var x 1.5) (var y 2.5) (var i 3) (var j 4)
+              (for [n 0 5] (def m (next-of n)) (set! x (+ x y)) (set! i (+ i j m)) (yield i) (set! y (+ y 0.5)))
+              (set! (at out 0) (+ x y (as f64 (+ i j)))))
+    (yield [x] k (resume k)))
+  (assert= (+ c d e) 12)
+  (assert (= (+ a b) 4.0))
+  (assert (= (at out 0) (+ 1.5 2.5 3.0 3.5 4.0 4.5 5.0 42.0))))

@@ -1,0 +1,66 @@
+;; ui — declarative DOM for wasm32. Building a view writes a compact binary
+;; command stream in linear memory; web/host.js applies it on (ui/flush).
+;; No HTML strings are ever produced.
+;;
+;;   (ui/html ui/ROOT
+;;     [div :class "card"
+;;       [h1 "Counter"]
+;;       [button :on-click INC "+1"]
+;;       [p :ref count-node (str "count: " n)]])
+;;
+;; Keywords are attributes, except :on-EVENT handler-id (calls your exported
+;; on-event), :style-PROP value, and :ref variable (stores the node's id).
+;; Vectors are child elements; any other expression is text.
+
+(extern lunula_dom [Ptr i64])
+(def ROOT 0)
+
+(var cmds (new Bytes 4096))
+(var next-id 1)
+
+(defn- u32 [v i64] (for [i 0 4] (.push cmds (bit-and (>> v (* i 8)) 255))))
+(defn- text [s str] (u32 (.len s)) (.append-str cmds s))
+
+(defn create [tag str] -> i64
+  (def id next-id)
+  (inc! next-id)
+  (.push cmds (if (svg? tag) 2 1)) (u32 id) (text tag)
+  id)
+(defn- svg? [t str] -> bool
+  (or (= t "svg") (= t "path") (= t "circle") (= t "rect") (= t "line") (= t "polyline") (= t "polygon") (= t "g") (= t "ellipse")))
+(defn append [parent i64, child i64] (.push cmds 3) (u32 parent) (u32 child))
+(defn set-text [id i64, s str] (.push cmds 4) (u32 id) (text s))
+(defn attr [id i64, k str, v str] (.push cmds 5) (u32 id) (text k) (text v))
+(defn style [id i64, k str, v str] (.push cmds 6) (u32 id) (text k) (text v))
+(defn rule [selector str, decls str] (.push cmds 7) (text selector) (text decls))
+(defn on [id i64, event str, handler i64] (.push cmds 8) (u32 id) (text event) (u32 handler))
+(defn clear [id i64] (.push cmds 9) (u32 id))
+(defn blit [canvas i64, w i64, h i64, rgba Bytes]          ; draw w*h RGBA pixels
+  (assert (= (.len rgba) (* w h 4)))
+  (.push cmds 10) (u32 canvas) (u32 w) (u32 h) (u32 (as i64 (.data rgba))))
+(defn flush []
+  (if-target wasm32 (lunula_dom (.data cmds) (.len cmds)) (panic "ui works only with --target wasm32"))
+  (.clear cmds))
+
+(comptime
+  (defn ui-node [parent form]
+    (if (vector? form)
+        (let [id (gensym "el")]
+          `(let [~id (ui/create ~(str (first form)))]
+             ~@(ui-parts id (rest form))
+             (ui/append ~parent ~id)
+             ~id))
+        `(let [t# (ui/create "span")] (ui/set-text t# ~form) (ui/append ~parent t#) t#)))
+  (defn ui-parts [id parts]
+    (cond ((empty? parts) (list))
+          ((keyword? (first parts))
+           (cons (ui-attr id (name (first parts)) (second parts)) (ui-parts id (drop 2 parts))))
+          ((vector? (first parts)) (cons (ui-node id (first parts)) (ui-parts id (rest parts))))
+          ((= (count parts) 1) (list `(ui/set-text ~id ~(first parts))))
+          (else (cons (ui-node id (first parts)) (ui-parts id (rest parts))))))
+  (defn ui-attr [id k v]
+    (cond ((= k "ref") `(set! ~v ~id))
+          ((starts-with? k "on-") `(ui/on ~id ~(substr k 3) ~v))
+          ((starts-with? k "style-") `(ui/style ~id ~(substr k 6) ~v))
+          (else `(ui/attr ~id ~k ~v)))))
+(defmacro html [parent form] (ui-node parent form))

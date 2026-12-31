@@ -1,0 +1,8 @@
+;; time — monotonic clock.
+(extern clock_gettime [i32 Ptr] -> i32)
+(defn now-ns [] -> i64
+  (def b (Bytes/zeroed 16))
+  (when (!= (clock_gettime 1 (.data b)) 0)                 ; CLOCK_MONOTONIC on Linux
+    (clock_gettime 6 (.data b)))                           ; and on macOS
+  (+ (* (raw/load i64 (.data b) 0) 1000000000) (raw/load i64 (.data b) 8)))
+(defn ms-since [t0 i64] -> f64 (/ (as f64 (- (now-ns) t0)) 1000000.0))

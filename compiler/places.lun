@@ -1,0 +1,276 @@
+;; places.lun — what the prover can follow in a function: its locals, and the fields that it reaches from them,
+;; such as p.n and (.len p.items). Also which fields each function can change.
+;;
+;; Two names can reach the same value. So an assignment to a field changes it in every value of that type,
+;; and only a name that was assigned directly keeps the new fact.
+
+;; --- which fields a function can change ---------------------------------------------------
+
+(var fk-base (new (Vec i64)))                              ; type -> the number of its first field
+(var wr-keys (new (Vec (Vec i64))))                        ; function -> the fields that a call of it can change
+(var wr-any (new (Vec bool)))                              ; ... or every field: it runs code that nobody knows
+(var wr-calls (new (Vec (Vec i64))))
+(var g-raw-ty (new (Vec i64)))                             ; structs that the program also reaches through an address
+
+(defn field-key [t i64, i i64] -> i64 (+ (at fk-base t) i))
+
+(defn raw-scan [n Node]
+  (when (and (= (.k n) N-CAST) (= (.x n) 0))
+    (def from (.ty (nk n 0)))
+    (when (and (= (.ty n) TY-PTR) (= (ty-kind from) K-STRUCT)) (bit-add g-raw-ty from) (do))
+    (when (and (= from TY-PTR) (= (ty-kind (.ty n)) K-STRUCT)) (bit-add g-raw-ty (.ty n)) (do)))
+  (for [i 0 (.len (.kids n))] (raw-scan (nk n i))))
+
+(defn wr-type [t i64, keys (Vec i64), calls (Vec i64)]     ; a release of such a value runs its `drop` methods
+  (when (is-ref t)
+    (def hs (at hd-hooks t))
+    (for [i 0 (.len hs)] (bit-add calls (at hs i)) (do))))
+(defn wr-scan [fi i64, n Node, calls (Vec i64)]
+  (def k (.k n))
+  (cond ((= k N-FSET) (bit-add (at wr-keys fi) (field-key (.ty (nk n 0)) (.x n))) (do))
+        ((= k N-CALL) (bit-add calls (.x n)) (do))
+        ((runs-unknown n) (set! (at wr-any fi) true)))
+  (wr-type (.ty n) (at wr-keys fi) calls)
+  (for [i 0 (.len (.kids n))] (wr-scan fi (nk n i) calls)))
+
+(defn find-writes []
+  (var next 0)
+  (for [t 0 (.len g-tys)]
+    (.push fk-base next)
+    (when (= (ty-kind t) K-STRUCT) (+= next (.len (.fields (at g-tys t))))
+      (when (= (.name (at g-defs (.decl (at g-tys t)))) "core/Weak") (bit-add g-raw-ty t) (do)))) ; a release changes it
+  (for [i 0 (.len g-fns)]
+    (def f (at g-fns i))
+    (.push wr-keys (new (Vec i64))) (.push wr-any false)
+    (raw-scan (.body f))
+    (def calls (new (Vec i64)))
+    (for [j 0 (.len (.locals f))] (wr-type (.ty (at (.locals f) j)) (at wr-keys i) calls))
+    (wr-scan i (.body f) calls)
+    (def list (new (Vec i64)))
+    (for [g 0 (.len g-fns)] (when (bit-has calls g) (.push list g)))
+    (.push wr-calls list))
+  (var again true)
+  (while again
+    (set! again false)
+    (for [i 0 (.len g-fns)]
+      (def list (at wr-calls i))
+      (for [j 0 (.len list)]
+        (def g (at list j))
+        (when (bits-add (at wr-keys i) (at wr-keys g)) (set! again true))
+        (when (and (at wr-any g) (not (at wr-any i))) (set! (at wr-any i) true) (set! again true))))))
+
+(defn writes-of [fi i64] -> str                            ; for hot reload: names, because the numbers change with the program
+  (when (at wr-any fi) (return "all"))
+  (def sb (new StringBuilder))
+  (for [t 0 (.len g-tys)]
+    (when (= (ty-kind t) K-STRUCT)
+      (for [i 0 (.len (.fnames (at g-tys t)))]
+        (when (bit-has (at wr-keys fi) (field-key t i)) (.push sb (str (ty-name t) "." (at (.fnames (at g-tys t)) i) " "))))))
+  (.finish sb))
+
+;; --- places --------------------------------------------------------------------------------------
+
+;; An entity is a local (its number), or a field of an entity (the number of locals + its index in `pl`).
+(defstruct Place [base i64, fi i64, key i64, ty i64, oct i64])
+(def PLACES 200)                                           ; more would only cost time
+(var pl (new (Vec Place)))                                 ; a place comes after its base
+(var pl-n 0)                                               ; the number of locals
+(var pl-drops (new (Vec i64)))                             ; fields that a release in this function can change: it has no node
+(var pl-off false)
+(var pl-first 0)                                           ; octagon variables from here on are places
+
+(defn ofn-local [e i64] -> Local (at (.locals (at g-fns ofn)) e))
+(defn ent-ty [e i64] -> i64 (if (< e pl-n) (.ty (ofn-local e)) (.ty (at pl (- e pl-n)))))
+(defn ent-oct [e i64] -> i64
+  (cond ((< e 0) -1) ((< e pl-n) (.oct (ofn-local e))) (else (.oct (at pl (- e pl-n))))))
+(defn ent-set-oct [e i64, x i64]
+  (if (< e pl-n) (set! (.oct (ofn-local e)) x) (set! (.oct (at pl (- e pl-n))) x)))
+(defn ent-name [e i64] -> str
+  (when (< e pl-n) (return (.name (ofn-local e))))
+  (def p (at pl (- e pl-n)))
+  (str (ent-name (.base p)) "." (at (.fnames (at g-tys (ent-ty (.base p)))) (.fi p))))
+(defn ent-count [] -> i64 (+ pl-n (.len pl)))
+(defn is-var-ty [t i64] -> bool (or (= t TY-I64) (has-len t)))
+(defn can-resize [t i64] -> bool (or (is-vec t) (is-bytes t)))
+
+(defn field-place [b i64, fi i64] -> i64
+  (for [i 0 (.len pl)]
+    (when (and (= (.base (at pl i)) b) (= (.fi (at pl i)) fi)) (return (+ pl-n i))))
+  -1)
+(defn ent-of [n Node] -> i64
+  (cond ((= (.k n) N-LOCAL) (.x n))
+        ((= (.k n) N-FIELD) (def b (ent-of (nk n 0))) (if (< b 0) -1 (field-place b (.x n))))
+        (else -1)))
+(defn oct-of [n Node] -> i64 (ent-oct (ent-of n)))
+
+(defn ent-depth [e i64] -> i64 (if (< e pl-n) 0 (+ 1 (ent-depth (.base (at pl (- e pl-n)))))))
+(defn need-place [b i64, fi i64] -> i64                    ; makes the place if it can be followed
+  (when (or (< b 0) pl-off) (return -1))
+  (def t (ent-ty b))
+  (when (or (!= (ty-kind t) K-STRUCT) (has-len t) (bit-has g-raw-ty t)) (return -1))
+  (def p (field-place b fi))
+  (when (>= p 0) (return p))
+  (def key (field-key t fi))
+  (when (or (bit-has pl-drops key) (>= (.len pl) PLACES) (> (ent-depth b) 3)) (return -1)) ; p.next.next... has no end
+  (.push pl (Place :base b :fi fi :key key :ty (at (.fields (at g-tys t)) fi) :oct -1))
+  (- (ent-count) 1))
+
+;; the entity that a contract of g means, with parameters replaced by the entities of the arguments
+(defn sub-ent [g Fn, n Node, args (Vec i64), res i64, make bool] -> i64
+  (def k (.k n))
+  (cond ((= k N-LOCAL)
+         (cond ((= (.x n) (.resl g)) res)
+               ((< (.x n) (.len args)) (at args (.x n)))
+               (else -1)))
+        ((= k N-FIELD)
+         (def b (sub-ent g (nk n 0) args res make))
+         (cond ((< b 0) -1) (make (need-place b (.x n))) (else (field-place b (.x n)))))
+        (else -1)))
+
+;; --- places of a function ---------------------------------------------------------------------------
+
+(defn is-len [n Node] -> bool                              ; (.len x) of a container
+  (or (= (.k n) N-STRLEN)
+      (and (= (.k n) N-FIELD) (has-len (.ty (nk n 0))) (= (at (.fnames (at g-tys (.ty (nk n 0)))) (.x n)) "len"))))
+
+(defn value-leaves [n Node, out (Vec Node)]                      ; the expressions that can give the value of n
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond ((= (.ty n) TY-NEVER) (do))
+        ((= k N-IF) (for [i 1 nn] (value-leaves (nk n i) out)))
+        ((= k N-DO) (when (> nn 0) (value-leaves (nk n (- nn 1)) out)))
+        ((= k N-MATCH) (for [i 1 nn] (value-leaves (nk (nk n i) 0) out)))
+        (else (.push out n))))
+(defn leaves-of [n Node] -> (Vec Node) (def out (new (Vec Node))) (value-leaves n out) out)
+
+(defn need-ent [n Node] -> i64
+  (cond ((= (.k n) N-LOCAL) (.x n))
+        ((= (.k n) N-FIELD) (need-place (need-ent (nk n 0)) (.x n)))
+        ((= (.k n) N-TAKE) (.x n))
+        (else -1)))
+(defn arg-ents [n Node] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (for [i 0 (.len (.kids n))] (.push out (need-ent (nk n i))))
+  out)
+(defn need-clause [g Fn, c Node, args (Vec i64), res i64]
+  (when (and (= (.k c) N-FIELD) (not (has-len (.ty (nk c 0))))) (sub-ent g c args res true) (do))
+  (for [i 0 (.len (.kids c))] (need-clause g (nk c i) args res)))
+(defn need-call [n Node, res i64]
+  (def g (at g-fns (.x n)))
+  (when (= (+ (.len (.reqs g)) (.len (.enss g))) 0) (return))
+  (def args (arg-ents n))
+  (for [i 0 (.len (.reqs g))] (need-clause g (at (.reqs g) i) args res))
+  (for [i 0 (.len (.enss g))] (need-clause g (at (.enss g) i) args res)))
+
+(defn need-copy [d i64, s i64]                             ; d := s, so a fact about d.f comes from s.f
+  (when (or (< s 0) (= d s)) (return))
+  (for [i 0 (.len pl)]
+    (when (= (.base (at pl i)) d) (need-copy (+ pl-n i) (need-place s (.fi (at pl i)))))))
+(defn need-from [d i64, v Node]
+  (def ls (leaves-of v))
+  (for [j 0 (.len ls)]
+    (def l (at ls j))
+    (cond ((= (.k l) N-CALL) (need-call l d))
+          ((and (= (.k l) N-NEW) (not (has-len (.ty l))))
+           (for [i 0 (.len pl)]
+             (when (= (.base (at pl i)) d) (need-from (+ pl-n i) (nk l (.fi (at pl i)))))))
+          (else (need-copy d (need-ent l))))))
+
+(defn target-of [n Node] -> i64                            ; what LET, SET and FSET assign to
+  (if (= (.k n) N-FSET) (field-place (ent-of (nk n 0)) (.x n)) (.x n)))
+(defn is-assign [n Node] -> bool (or (= (.k n) N-LET) (= (.k n) N-SET) (= (.k n) N-FSET)))
+(defn assigned [n Node] -> Node (nk n (if (= (.k n) N-FSET) 1 0)))
+
+(defn need-uses [n Node]
+  (when (and (= (.k n) N-FIELD) (is-var-ty (.ty n)) (not (has-len (.ty (nk n 0))))) (need-ent n) (do))
+  (when (= (.k n) N-CALL) (need-call n -1))
+  (for [i 0 (.len (.kids n))] (need-uses (nk n i))))
+(defn need-sources [n Node]
+  (when (is-assign n)
+    (def t (target-of n))
+    (when (>= t 0) (need-from t (assigned n))))
+  (for [i 0 (.len (.kids n))] (need-sources (nk n i))))
+
+(defn drop-writes [n Node, calls (Vec i64)]
+  (wr-type (.ty n) pl-drops calls)
+  (for [i 0 (.len (.kids n))] (drop-writes (nk n i) calls)))
+(defn find-places [f Fn]                                   ; f is g-fns[ofn]
+  (.clear pl) (.clear pl-drops)
+  (set! pl-n (.len (.locals f)))
+  (set! pl-off false)
+  (def calls (new (Vec i64)))
+  (for [i 0 pl-n] (wr-type (.ty (at (.locals f) i)) pl-drops calls))
+  (drop-writes (.body f) calls)
+  (when (> (.len calls) 0)
+    (for [g 0 (.len g-fns)]
+      (when (bit-has calls g)
+        (when (at wr-any g) (set! pl-off true))
+        (bits-add pl-drops (at wr-keys g)) (do))))
+  (need-uses (.body f))
+  (def own (new (Vec i64)))
+  (for [i 0 (.nparam f)] (.push own i))
+  (for [i 0 (.len (.reqs f))] (need-clause f (at (.reqs f) i) own (.resl f)))
+  (for [i 0 (.len (.enss f))] (need-clause f (at (.enss f) i) own (.resl f)))
+  (when (> (.len pl) 0)
+    (for [i 0 2]                                           ; the source of a source
+      (need-sources (.body f))
+      (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0)) (need-returns f (.body f)) (need-from (.resl f) (.body f))))))
+(defn need-returns [f Fn, n Node]
+  (when (and (or (= (.k n) N-RET) (= (.k n) N-BECOME)) (> (.len (.kids n)) 0)) (need-from (.resl f) (nk n 0)))
+  (for [i 0 (.len (.kids n))] (need-returns f (nk n i))))
+
+;; --- changes ---------------------------------------------------------------------------------------------
+
+(defn forget-len [x i64] (oforget x) (oadd (* x 2) (+ (* x 2) 1) 0))
+(defn forget-ent [e i64]
+  (def x (ent-oct e))
+  (when (>= x 0) (if (= (ent-ty e) TY-I64) (oforget x) (forget-len x))))
+(defn forget-under [e i64]                                 ; e is a different value now
+  (for [i 0 (.len pl)]
+    (when (= (.base (at pl i)) e) (forget-ent (+ pl-n i)) (forget-under (+ pl-n i)))))
+(defn forget-fields [keys (Vec i64), any bool, but i64]    ; these fields can have changed, in all values
+  (for [i 0 (.len pl)]
+    (when (and (or any (bit-has keys (.key (at pl i)))) (!= (+ pl-n i) but))
+      (forget-ent (+ pl-n i)) (forget-under (+ pl-n i)))))
+(defn change-len [x i64, how i64]                          ; perhaps this container changed, perhaps another one: 1 grows by one, -1 shrinks by one, 2 unknown
+  (cond ((= how 2) (forget-len x))
+        (else (oloosen x how) (oadd (* x 2) (+ (* x 2) 1) 0))))
+(defn forget-aliased [but i64, how i64]                    ; some container with more names changed its length; `but` is handled by the caller
+  (def ls (.locals (at g-fns ofn)))
+  (for [i 0 (.len ls)]
+    (def l (at ls i))
+    (when (and (>= (.oct l) 0) (!= (.oct l) but) (.alias l) (can-resize (.ty l))) (change-len (.oct l) how)))
+  (for [i 0 (.len pl)]
+    (def p (at pl i))
+    (when (and (>= (.oct p) 0) (!= (.oct p) but) (can-resize (.ty p))) (change-len (.oct p) how))))
+
+;; could evaluating `n` change a tracked local or a container length?
+(defn sets-local [n Node] -> bool
+  (def k (.k n))
+  (when (or (= k N-SET) (= k N-FSET) (runs-unknown n)) (return true))
+  (when (= k N-CALL)
+    (def g (at g-fns (.x n)))
+    (when (.muto g) (return true))
+    (for [i 0 (.len (.mutp g))] (when (at (.mutp g) i) (return true))))
+  (for [i 0 (.len (.kids n))] (when (sets-local (nk n i)) (return true)))
+  false)
+(defn call-writes [fi i64] -> bool (or (at wr-any fi) (> (.len (at wr-keys fi)) 0)))
+(defn sets-field [n Node] -> bool
+  (when (or (= (.k n) N-FSET) (runs-unknown n) (and (= (.k n) N-CALL) (call-writes (.x n)))) (return true))
+  (for [i 0 (.len (.kids n))] (when (sets-field (nk n i)) (return true)))
+  false)
+(defn disturbs [n Node] -> bool (or (sets-local n) (and (> (.len pl) 0) (sets-field n))))
+(defn sets-id [n Node, id i64] -> bool
+  (when (and (= (.k n) N-SET) (= (.x n) id)) (return true))
+  (for [i 0 (.len (.kids n))] (when (sets-id (nk n i) id) (return true)))
+  false)
+;; c was evaluated before n. Could its name mean a different value after n?
+(defn rebinds [n Node, c Node] -> bool
+  (def e (ent-of c))
+  (cond ((< e 0) false) ((< e pl-n) (sets-id n e)) (else (disturbs n))))
+(defn mentions [n Node, e i64] -> bool
+  (def root (if (< e pl-n) e (.base (at pl (- e pl-n)))))
+  (when (>= root pl-n) (return (mentions n root)))
+  (when (and (or (= (.k n) N-LOCAL) (= (.k n) N-TAKE)) (= (.x n) root)) (return true))
+  (for [i 0 (.len (.kids n))] (when (mentions (nk n i) e) (return true)))
+  false)

@@ -1,0 +1,135 @@
+;; opt.lun — which passes run, and in which order. Used by our own code generators; LLVM does the same by itself.
+
+(defn vn-cover [f MFn]                                     ; tables of gvn for registers that came after it
+  (while (< (.len vn-def) (.len (.cls f))) (.push vn-rep (.len vn-def)) (.push vn-def g-noins)))
+
+(var op-check false)                                       ; LUNULA_CHECK=1: look for errors after each pass
+(defn after [f MFn, pass str]
+  (when op-check
+    (set! m-pass (str " after " pass))
+    (mir-check f)
+    (check-calls f)))
+(defn check-calls [f MFn]                                  ; do arguments and results have the classes of the called function?
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)]
+      (def i (at code k))
+      (def g (if (and (or (= (.op i) M-CALL) (= (.op i) M-TAIL)) (< (.n i) (.len in-fn))) (at in-fn (.n i)) -1))
+      (when (>= g 0)
+        (def h (at m-fns g))
+        (when (!= (.len (.args i)) (.len (.params h))) (m-bad f i "the wrong number of arguments"))
+        (for [j 0 (.len (.args i))] (m-want f i (at (.args i) j) (at (.cls h) (at (.params h) j))))
+        (when (>= (.d i) 0) (m-want f i (.d i) (.ret h))))
+      (when (and (= (.op i) M-EXT) (>= (.d i) 0)) (m-want f i (.d i) (cls-of (.ret (at g-exts (.n i)))))))))
+
+(defn into-ssa [f MFn]
+  (tidy f)
+  (after f "tidy")
+  (shape-loops f)
+  (after f "shape-loops")
+  (to-ssa f)
+  (after f "to-ssa")
+  (skip-empty f)
+  (after f "skip-empty"))
+(var op-settled false)                                     ; did the last run of gvn leave all blocks? Then its tables are good
+(defn clean [f MFn]                                        ; in SSA form
+  (var n 0)
+  (set! op-settled false)
+  (while (and (< n 8) (not op-settled)) (inc! n) (set! op-settled (not (gvn f))))
+  (after f "gvn")
+  (when (and op-settled (share-trips f)) (after f "share-trips") (set! op-settled (not (gvn f))) (after f "gvn after share-trips"))
+  (no-dead f)
+  (after f "no-dead"))
+(defn out-of-ssa [f MFn]
+  (from-ssa f)
+  (after f "from-ssa")
+  (tidy f))
+
+(defn inline-direct [f MFn]                                ; a function that got another one as an argument knows it now
+  (var n 0)
+  (while (and vn-direct (< n 4))
+    (inc! n)
+    (set! vn-direct false)
+    (out-of-ssa f)
+    (inline-calls f) (do)
+    (into-ssa f)
+    (clean f)))
+(defn first-steps [f MFn]                                  ; before f is copied into other functions
+  (tails-to-loop f)
+  (tidy f)
+  (rotate f)
+  (var n 0)
+  (while (and (< n 3) (inline-calls f)) (inc! n) (tidy f)) ; a copied function brings calls of its own
+  (set! vn-direct false)
+  (into-ssa f)
+  (clean f)
+  (inline-direct f)
+  (fx-note f)
+  (pick-all f) (do)
+  (out-of-ssa f)
+  (when (calls-itself f)
+    (calls-to-loop f)
+    (into-ssa f) (clean f) (out-of-ssa f)
+    (def one (clone-fn f))
+    (set! n 0)
+    (while (and (< n 3) (< (code-size f) 60) (copy-self f one))
+      (inc! n)
+      (into-ssa f) (clean f) (out-of-ssa f))))
+
+(defn code-size [f MFn] -> i64
+  (var n 0)
+  (for [bi 0 (.len (.order f))] (def b (bk f (at (.order f) bi))) (+= n (.len (.code b))))
+  n)
+(defn calls-itself [f MFn] -> bool
+  (for [bi 0 (.len (.order f))]
+    (def code (.code (bk f (at (.order f) bi))))
+    (for [k 0 (.len code)] (when (and (= (.op (at code k)) M-CALL) (= (.n (at code k)) (.sym f))) (return true))))
+  false)
+
+(defn improve [f MFn]
+  (into-ssa f)
+  (clean f)
+  (when (and op-settled (> (.len lp-head) 0) (drop-checks f)) (clean f))
+  (when (pick-all f) (after f "pick-all") (clean f))
+  (when (hoist f) (after f "hoist") (clean f)))
+(defn last-steps [f MFn]
+  (set! vn-direct false)
+  (improve f)
+  (when vn-direct (inline-direct f) (from-ssa f) (improve f))
+  (.clear pr-done)
+  (when (and (> (.len lp-head) 0) (plan-promote f)) (from-ssa f) (promote f) (improve f))
+  (.clear vc-done) (.clear sp-done) (.clear sc-done) (.clear jm-done) (.clear lk-done)
+  (var n 0) (var going (> (.len lp-head) 0))
+  (while (and going (< n 12))                              ; one change of a loop at a time, simple shapes first
+    (inc! n)
+    (.clear sp-heads) (set! vp-head -1) (set! jm-head -1) (set! lk-head -1)
+    (plan-unroll f)
+    (when (= (.len un-heads) 0) (plan-split f))
+    (when (= (+ (.len un-heads) (.len sp-heads)) 0) (plan-jam f) (when (< jm-head 0) (plan-lockstep f)) (when (and (< jm-head 0) (< lk-head 0)) (plan-vector f)))
+    (set! going (or (> (+ (.len un-heads) (.len sp-heads)) 0) (>= vp-head 0) (>= jm-head 0) (>= lk-head 0)))
+    (when going
+      (from-ssa f)
+      (cond ((> (.len un-heads) 0) (unroll f)) ((> (.len sp-heads) 0) (split-loops f)) ((>= jm-head 0) (add-jam f)) ((>= lk-head 0) (add-lockstep f)) (else (add-vector f)))
+      (improve f)))
+  (var more 0)
+  (while (and (> (.len lp-head) 0) (< more 6) (plan-scan f)) (inc! more) (from-ssa f) (add-scan f) (improve f))
+  (when (> n 0) (from-ssa f) (improve f))                  ; what became straight code is one block now
+  (when (slp f) (clean f) (when (hoist f) (clean f)))
+  (when (has-heap-calls f)                                 ; after this, nobody knows that new objects are new
+    (from-ssa f)
+    (use-small f)
+    (set! in-only true) (inline-calls f) (set! in-only false)
+    (into-ssa f)
+    (clean f))
+  (combine f)
+  (no-dead f)
+  (out-of-ssa f))
+
+(defn optimize []
+  (set! op-check (!= (sys/env "LUNULA_CHECK") ""))
+  (def order (call-order))
+  (count-refs)
+  (fx-init)
+  (for [i 0 (.len order)] (first-steps (at m-fns (at order i))))
+  (drop-unused)
+  (for [i 0 (.len m-fns)] (last-steps (at m-fns i))))

@@ -1,0 +1,473 @@
+;; verify.lun — the static verifier. Runs each function over the octagon domain (oct.lun),
+;; tracking i64 locals, the lengths of containers, and fields (places.lun). It proves bounds checks and
+;; divisors safe, and checks :requires / :ensures contracts (contracts.lun).
+
+;; --- expressions -------------------------------------------------------------------------------
+
+(defn container-len [n Node] -> Form                       ; length of a container expression
+  (def x (oct-of n))
+  (cond ((>= x 0) (f-var x))
+        ((= (.k n) N-STR) (f-const (str/len (.s n))))
+        (else (f-range 0 OINF))))
+
+(defn ev [n Node] -> Form
+  (def k (.k n))
+  (def nn (.len (.kids n)))
+  (cond
+    ((= k N-INT) (f-const (.x n)))
+    ((= k N-LOCAL) (if (and (= (.ty n) TY-I64) (>= (oct-of n) 0)) (f-var (oct-of n)) (f-top)))
+    ((is-len n) (ev (nk n 0)) (container-len (nk n 0)))
+    ((and (= k N-FIELD) (= (.ty n) TY-I64) (>= (oct-of n) 0)) (ev (nk n 0)) (f-var (oct-of n)))
+    ((and (= k N-BIN) (< (.x n) O-EQ)) (ev-arith n))
+    ((or (= k N-BIN) (= k N-AND) (= k N-OR) (= k N-NOT) (= k N-BOOL))
+     (def f (ev-cond n))
+     (join-into om f) (os-free f)
+     (f-top))
+    ((= k N-NEG)
+     (def a (ev (nk n 0)))
+     (if (and (= (.ty n) TY-I64) (finite a)) (f-sub (f-const 0) a) (f-top)))
+    ((= k N-CAST)
+     (def a (ev (nk n 0)))
+     (cond ((= (.y n) 1) (f-range 0 255))
+           ((= (.y n) 2) (f-range -2147483648 2147483647))
+           ((= (.y n) 3) (f-range 0 4294967295))
+           ((= (.ty (nk n 0)) TY-BOOL) (f-range 0 1))
+           (else (f-top))))
+    ((= k N-LOAD)
+     (for [i 0 nn] (ev (nk n i)))
+     (cond ((= (.y n) 1) (f-range 0 255)) ((= (.y n) 4) (f-range 0 4294967295)) (else (f-top))))
+    ((= k N-AT)
+     (ev (nk n 0))
+     (def i (ev (nk n 1)))
+     (check-bounds n i (rebinds (nk n 1) (nk n 0)))
+     (if (or (= (.ty (nk n 0)) TY-STR) (is-bytes (.ty (nk n 0)))) (f-range 0 255) (f-top)))
+    ((= k N-ATSET)
+     (ev (nk n 0))
+     (def i (ev (nk n 1)))
+     (ev (nk n 2))
+     (check-bounds n (still i (nk n 2)) (or (rebinds (nk n 1) (nk n 0)) (rebinds (nk n 2) (nk n 0))))
+     (f-top))
+    ((= k N-IF)
+     (def f (ev-cond (nk n 0)))
+     (def a (f-weak (ev (nk n 1))))
+     (def adead (is-bot om))
+     (def t om)
+     (set! om f)
+     (def b (if (= nn 3) (f-weak (ev (nk n 2))) (f-top)))
+     (def bdead (is-bot om))
+     (join-into om t) (os-free t)
+     (cond (adead b) (bdead a) (else (f-range (omin (.lo a) (.lo b)) (omax (.hi a) (.hi b))))))
+    ((= k N-DO)
+     (for [i 0 (- nn 1)] (ev (nk n i)))
+     (if (> nn 0) (ev (nk n (- nn 1))) (f-top)))
+    ((or (= k N-LET) (= k N-SET)) (assign-ent (.x n) (nk n 0) (= k N-LET)) (f-top))
+    ((= k N-WHILE) (ev-while n) (f-top))
+    ((= k N-BREAK) (join-into (at ob-brk (- (.len ob-brk) 1)) om) (go-dead) (f-top))
+    ((= k N-CONT) (join-into (at ob-cont (- (.len ob-cont) 1)) om) (go-dead) (f-top))
+    ((= k N-RET) (if (= nn 1) (ev-ret (nk n 0)) (check-promises n)) (go-dead) (f-top))
+    ((= k N-BECOME) (when (and orec oc-first) (inc! g-tail-calls)) (ev-ret (nk n 0)) (go-dead) (f-top))
+    ((= k N-CALL) (ev-call n (Args :forms (new (Vec Form)) :ents (new (Vec i64)))))
+    ((runs-unknown n)
+     (for [i 0 nn] (ev (nk n i)))
+     (forget-aliased -1 2)
+     (forget-fields g-noints true -1)
+     (for [i 1 nn]                                         ; the callee may resize what it is given
+       (def x (oct-of (nk n i)))
+       (when (and (>= x 0) (or (is-vec (.ty (nk n i))) (is-bytes (.ty (nk n i))))) (forget-len x)))
+     (f-top))
+    ((= k N-FSET) (ev-field-set n) (f-top))
+    ((= k N-ASSERT)
+     (def f (ev-cond (nk n 0)))
+     (os-free f)
+     (f-top))
+    ((= k N-MATCH)
+     (ev (nk n 0))
+     (def start om)
+     (def acc (os-bot))
+     (var lo OINF) (var hi (- OINF))
+     (for [i 1 nn]
+       (set! om (os-copy start))
+       (enter-arm (nk n i))
+       (def r (ev (nk (nk n i) 0)))
+       (unless (is-bot om) (set! lo (omin lo (f-lo r))) (set! hi (omax hi (f-hi r))))
+       (join-into acc om) (os-free om))
+     (os-free start)
+     (set! om acc)
+     (if (<= lo hi) (f-range lo hi) (f-top)))
+    ((or (= k N-ERR) (= k N-TRAP)) (go-dead) (f-top))
+    (else
+     (for [i 0 nn] (ev (nk n i)))
+     (when (= (.ty n) TY-NEVER) (go-dead))
+     (f-top))))
+
+(defn enter-arm [arm Node]
+  (for [j 0 (.len (.ids arm))]
+    (def id (at (.ids arm) j))
+    (when (>= id 0) (forget-ent id) (forget-under id))))
+
+(defn still [f Form, n Node] -> Form                       ; f was read before n was evaluated: is it still the same?
+  (if (or (sets-local n) (and (>= (.v f) pl-first) (sets-field n))) (f-top) f))
+
+(defn check-bounds [n Node, i Form, other bool]            ; other: the name of the container can mean a different one now
+  (when orec
+    (when oc-first (inc! g-bounds-total))
+    (def len (if other (f-range 0 OINF) (container-len (nk n 0))))
+    (def low (>= (f-lo i) 0))
+    (if (and low (proves O-LT i len))
+        (unless (has-flag n F-PROVED) (inc! g-bounds-proved) (add-flag n F-PROVED))
+        (when (reports)
+          (def name (show-expr (nk n 1)))
+          (def size (str "(.len " (show-expr (nk n 0)) ")"))
+          (unproved n F-PROVED "unproved_check"
+                    (str "cannot prove this index is " (if low "below the length" "0 or more") "; test it first or add :requires")
+                    (if low (tell-pair name i size len) (tell name i))
+                    (if low (str "(< " name " " size ")") (str "(>= " name " 0)")))))))
+
+(defn reports [] -> bool (and oc-first g-strict (not (.std (at g-fns ofn)))))
+
+(defn ev-arith [n Node] -> Form
+  (def op (.x n))
+  (def a0 (ev (nk n 0)))
+  (def b (ev (nk n 1)))
+  (when (!= (.ty n) TY-I64) (return (f-top)))
+  (def a (still a0 (nk n 1)))
+  (def al (f-lo a)) (def ah (f-hi a)) (def bl (f-lo b)) (def bh (f-hi b))
+  (cond
+    ((= op O-ADD)
+     (cond ((is-const b) (f-add-const a (.lo b)))
+           ((is-const a) (f-add-const b (.lo a)))
+           (else (range-add al ah bl bh))))
+    ((= op O-SUB) (f-sub a b))
+    ((= op O-MUL) (f-mul a b))
+    ((or (= op O-DIV) (= op O-REM))
+     (def safe (or (>= bl 1) (<= bh -2) (is-bot om)))
+     (when orec
+       (when oc-first (inc! g-div-total))
+       (if safe
+           (unless (has-flag n F-PROVED) (inc! g-div-proved) (add-flag n F-PROVED))
+           (when (reports)
+             (def name (show-expr (nk n 1)))
+             (unproved n F-PROVED "unproved_check" "cannot prove the divisor is positive (or below -1); test it first or add :requires"
+                       (tell name b) (str "(> " name " 0)")))))
+     (cond
+       ((< bl 1) (f-top))
+       ((= op O-REM)
+        (def m (if (>= bh OINF) OINF (- bh 1)))
+        (if (>= al 0) (f-range 0 (omin m ah)) (f-range (- m) m)))
+       ((is-const b)
+        (f-range (if (<= al (- OINF)) al (/ al bl)) (if (>= ah OINF) ah (/ ah bl))))
+       ((>= al 0) (f-range 0 ah))
+       (else (f-top))))
+    ((= op O-AND)
+     (cond ((and (>= al 0) (>= bl 0)) (f-range 0 (omin ah bh)))
+           ((>= al 0) (f-range 0 ah))
+           ((>= bl 0) (f-range 0 bh))
+           (else (f-top))))
+    ((or (= op O-OR) (= op O-XOR)) (f-bits a b))
+    ((and (= op O-SHR) (is-const b) (>= bl 0) (< bl 64))
+     (f-range (if (<= al (- OINF)) al (>> al bl)) (if (>= ah OINF) ah (>> ah bl))))
+    ((and (= op O-SHL) (is-const b) (>= bl 0) (< bl 50) (>= al 0) (< ah OINF) (<= ah (>> OMAX bl)))
+     (f-range (<< al bl) (<< ah bl)))
+    ((and (= op O-USHR) (is-const b) (>= bl 1) (< bl 64))
+     (f-range 0 (if (and (>= al 0) (< ah OINF)) (>> ah bl) OINF)))
+    (else (f-top))))
+(defn f-weak-copy [f Form] -> Form (f-add-const f 0))
+
+;; evaluate a condition: leaves the true state in `om`, returns the false state
+(defn ev-cond [n Node] -> (Vec i64)
+  (def k (.k n))
+  (cond
+    ((= k N-BOOL)
+     (def dead (os-bot))
+     (if (= (.x n) 1) dead (do (def t om) (set! om dead) t)))
+    ((= k N-NOT)
+     (def f (ev-cond (nk n 0)))
+     (def t om)
+     (set! om f)
+     t)
+    ((= k N-AND)
+     (def f1 (ev-cond (nk n 0)))
+     (def f2 (ev-cond (nk n 1)))
+     (join-into f1 f2) (os-free f2)
+     f1)
+    ((= k N-OR)
+     (def f1 (ev-cond (nk n 0)))
+     (def t1 om)
+     (set! om f1)
+     (def f2 (ev-cond (nk n 1)))
+     (join-into om t1) (os-free t1)
+     f2)
+    ((and (= k N-BIN) (>= (.x n) O-EQ) (= (.ty (nk n 0)) TY-I64))
+     (def a0 (ev (nk n 0)))
+     (def b (ev (nk n 1)))
+     (def a (still a0 (nk n 1)))
+     (def f (os-copy om))
+     (def t om)
+     (set! om f)
+     (assume-op (neg-op (.x n)) a b)
+     (def ff om)
+     (set! om t)
+     (assume-op (.x n) a b)
+     ff)
+    (else
+     (if (= k N-BIN)
+         (for [i 0 (.len (.kids n))] (ev (nk n i)))
+         (do (ev n) (do)))
+     (os-copy om))))
+
+;; --- assignment --------------------------------------------------------------------------------
+
+(defn assign-form [x i64, f Form]
+  (cond
+    ((and (= (.v f) x) (> (.s f) 0)) (oshift x (.c f)))
+    ((= (.v f) x)
+     (def w (f-weak f))
+     (assign-form x w))
+    ((>= (.v f) 0)
+     (oforget x)
+     (assume-le (f-var x) f 0) (assume-le f (f-var x) 0))
+    (else
+     (oforget x)
+     (when (< (.hi f) OINF) (oadd (+ (* x 2) 1) (* x 2) (* 2 (.hi f))))
+     (when (> (.lo f) (- OINF)) (oadd (* x 2) (+ (* x 2) 1) (* -2 (.lo f)))))))
+
+(defn assign-ent [e i64, v Node, fresh bool]               ; fresh: v cannot read the old value of e
+  (cond ((>= (ent-oct e) 0) (assign-var e v fresh))
+        ((and (> (.len pl) 0) (has-places e)) (assign-var e v fresh))
+        (else (ev v) (do))))
+(defn has-places [e i64] -> bool
+  (for [i 0 (.len pl)] (when (= (.base (at pl i)) e) (return true)))
+  false)
+
+(defn copy-ent [d i64, s i64]                              ; d and s are two names of one value now
+  (when (< s 0) (return))
+  (when (and (>= (ent-oct d) 0) (>= (ent-oct s) 0)) (assign-form (ent-oct d) (f-var (ent-oct s))))
+  (for [i 0 (.len pl)]
+    (when (= (.base (at pl i)) d) (copy-ent (+ pl-n i) (field-place s (.fi (at pl i)))))))
+(defn is-under [e i64, d i64] -> bool
+  (cond ((= e d) true) ((< e pl-n) false) (else (is-under (.base (at pl (- e pl-n))) d))))
+
+(defn assign-struct [e i64, v Node, fresh bool]            ; v has no branches
+  (def k (.k v))
+  (def s (if (= k N-TAKE) (.x v) (ent-of v)))
+  (cond
+    ((and (= k N-NEW) (or fresh (not (mentions v e))))
+     (forget-under e)
+     (for [i 0 (.len (.ids v))]                            ; in the order of the source
+       (def fi (at (.ids v) i))
+       (def p (field-place e fi))
+       (if (< p 0) (do (ev (nk v fi)) (do)) (assign-ent p (nk v fi) true))))
+    ((and (>= s 0) (not (is-under s e)))
+     (ev v)
+     (forget-under e)
+     (copy-ent e s))
+    (else (ev v) (forget-under e)))
+  (when (= (.ty v) TY-NEVER) (go-dead)))
+
+(defn ev-field-set [n Node]
+  (def e (target-of n))
+  (def v (nk n 1))
+  (def keys (new (Vec i64)))
+  (bit-add keys (field-key (.ty (nk n 0)) (.x n)))
+  (ev (nk n 0))
+  (def direct (and (>= e 0) (not (disturbs v))))            ; else v can give another meaning to the name on the left
+  (if direct (assign-ent e v false) (do (ev v) (do)))
+  (forget-fields keys false (if direct e -1))
+  (when (can-resize (.ty (nk n 0)))                        ; the library sets the length of a container
+    (when (>= (oct-of (nk n 0)) 0) (forget-len (oct-of (nk n 0))))
+    (forget-aliased -1 2)))
+
+;; t := e, following branches so each path keeps its own facts
+(defn assign-var [t i64, e Node, fresh bool]
+  (def x (ent-oct t))
+  (def num (= (ent-ty t) TY-I64))
+  (def k (.k e))
+  (def nn (.len (.kids e)))
+  (cond
+    ((and (= k N-IF) (= nn 3))
+     (def f (ev-cond (nk e 0)))
+     (assign-var t (nk e 1) fresh)
+     (def s om)
+     (set! om f)
+     (assign-var t (nk e 2) fresh)
+     (join-into om s) (os-free s))
+    ((and (= k N-DO) (> nn 0))
+     (for [i 0 (- nn 1)] (ev (nk e i)))
+     (assign-var t (nk e (- nn 1)) fresh))
+    ((= k N-MATCH)
+     (ev (nk e 0))
+     (def start om)
+     (def acc (os-bot))
+     (for [i 1 nn]
+       (set! om (os-copy start))
+       (enter-arm (nk e i))
+       (assign-var t (nk (nk e i) 0) fresh)
+       (join-into acc om) (os-free om))
+     (os-free start)
+     (set! om acc))
+    ((= k N-CALL)
+     (def a (Args :forms (new (Vec Form)) :ents (new (Vec i64))))
+     (ev-call e a)
+     (for [i 0 (.len (.forms a))]                          ; the old value of t is gone
+       (def v (.v (at (.forms a) i)))
+       (when (and (>= v 0) (or (= v x) (and (< x 0) (>= v pl-first)))) (set! (at (.forms a) i) (f-top)))
+       (when (and (>= (at (.ents a) i) 0) (is-under (at (.ents a) i) t)) (set! (at (.ents a) i) -1)))
+     (forget-ent t) (forget-under t)
+     (assume-promises (at g-fns (.x e)) a t)
+     (when (= (.ty e) TY-NEVER) (go-dead)))
+    ((< x 0) (assign-struct t e fresh))
+    ((not num)
+     (ev e)
+     (def y (if (= k N-TAKE) (ent-oct (.x e)) (oct-of e)))
+     (cond ((= y x) (do))
+           ((>= y 0) (assign-form x (f-var y)))
+           ((= k N-STR) (assign-form x (f-const (str/len (.s e)))))
+           ((and (= k N-NEW) (not (disturbs e)) (= (at (.fnames (at g-tys (.ty e))) 1) "len"))
+            (assign-form x (ev-quiet (nk e 1))))           ; (Vec :data d :len n :cap c)
+           (else (forget-len x)))
+     (when (= (.ty e) TY-NEVER) (go-dead)))
+    (else
+     (def f (ev e))
+     (when (is-bot om) (return))
+     (def relate (and (= k N-BIN) (< (.x e) O-EQ) (not (disturbs e))))
+     (if (and relate (assign-midpoint x e))
+         (do)
+         (do
+           ;; facts linking the result to an operand that is not x itself
+           (def a (if relate (ev-quiet (nk e 0)) (f-top)))
+           (def b (if relate (ev-quiet (nk e 1)) (f-top)))
+           (def op (if relate (.x e) 0))
+           (def le-a (and (or (= op O-DIV) (= op O-SHR) (= op O-AND) (= op O-REM))
+                          (>= (f-lo a) 0) (>= (f-lo b) (if (= op O-DIV) 1 0)) (!= (.v a) x)))
+           (def le-b (and (= op O-AND) (>= (f-lo b) 0) (!= (.v b) x)))
+           (def lt-b (and (= op O-REM) (>= (f-lo b) 1) (!= (.v b) x)))
+           (assign-form x f)
+           (when le-a (assume-le (f-var x) a 0))
+           (when le-b (assume-le (f-var x) b 0))
+           (when lt-b (assume-le (f-var x) b -1)))))))
+
+(defn ev-quiet [n Node] -> Form                            ; re-read a value without recording checks again
+  (def r orec)
+  (set! orec false)
+  (def s (os-copy om))
+  (def f (ev n))
+  (use-state s)
+  (set! orec r)
+  f)
+
+;; x := lo + (hi - lo) / 2 gives lo <= x <= hi, and x < hi when lo < hi
+(defn assign-midpoint [x i64, e Node] -> bool
+  (when (!= (.x e) O-ADD) (return false))
+  (def l (nk e 0)) (def q (nk e 1))
+  (when (or (!= (.k q) N-BIN) (!= (.k l) N-LOCAL) (!= (.k (nk q 1)) N-INT)) (return false))
+  (unless (or (and (= (.x q) O-DIV) (>= (.x (nk q 1)) 2)) (and (= (.x q) O-SHR) (>= (.x (nk q 1)) 1) (< (.x (nk q 1)) 64)))
+    (return false))
+  (def d (nk q 0))
+  (when (or (!= (.k d) N-BIN) (!= (.x d) O-SUB) (!= (.k (nk d 1)) N-LOCAL) (!= (.x (nk d 1)) (.x l))) (return false))
+  (def lo (ev-quiet l)) (def hi (ev-quiet (nk d 0)))
+  (unless (and (>= (f-lo lo) 0) (proves O-LE lo hi) (!= (.v lo) x) (!= (.v hi) x)) (return false))
+  (def strict (proves O-LT lo hi))
+  (oforget x)
+  (assume-le lo (f-var x) 0)
+  (assume-le (f-var x) hi (if strict -1 0))
+  true)
+
+;; --- loops --------------------------------------------------------------------------------------------
+
+(defn loop-trip [n Node, inv (Vec i64)] -> (Vec i64)       ; one iteration from inv; om = state at the back edge
+  (set! om (os-copy inv))
+  (def f (ev-cond (nk n 0)))
+  (.push ob-brk (os-bot)) (.push ob-cont (os-bot))
+  (ev (nk n 1))
+  (def c (.pop ob-cont))
+  (join-into om c) (os-free c)
+  (when (= (.len (.kids n)) 3) (ev (nk n 2)))
+  (def b (.pop ob-brk))
+  (join-into f b) (os-free b)
+  f)
+
+(defn ev-while [n Node]
+  (when (is-bot om) (return))
+  (def rec orec)
+  (def pre om)
+  (set! orec false)
+  (var inv (os-copy pre))
+  (var iter 0) (var stable false)
+  (while (not stable)
+    (os-free (loop-trip n inv))
+    (if (covers inv om)
+        (set! stable true)
+        (cond
+          ((< iter 2)
+           (join-into inv om))
+          ((< iter 6)                                      ; widen: drop bounds that keep moving
+           (def m om)
+           (if (is-bot inv)
+               (join-into inv om)
+               (for [i 0 (* od od)] (when (> (at m i) (at inv i)) (set! (at inv i) OINF)))))
+          (else (os-free inv) (set! inv (os-top)))))
+    (os-free om)
+    (inc! iter))
+  (os-free (loop-trip n inv))                              ; one narrowing step recovers precision
+  (def nar om)
+  (join-into nar pre)
+  (when (covers inv nar)
+    (os-free inv)
+    (set! inv (os-copy nar)))
+  (os-free nar)
+  (os-free pre)
+  (set! orec rec)
+  (def exit (loop-trip n inv))
+  (os-free om)
+  (os-free inv)
+  (set! om exit))
+
+;; --- per function ------------------------------------------------------------------------------------------
+
+(defn oct-interesting [n Node] -> bool
+  (def k (.k n))
+  (when (or (= k N-AT) (= k N-ATSET) (= k N-BECOME)
+            (and (= k N-BIN) (or (= (.x n) O-DIV) (= (.x n) O-REM)))
+            (and (= k N-CALL) (> (.len (.reqs (at g-fns (.x n)))) 0)))
+    (return true))
+  (for [i 0 (.len (.kids n))] (when (oct-interesting (nk n i)) (return true)))
+  false)
+
+(defn check-clause [c Node]
+  (unless (and (= (.k c) N-BIN) (>= (.x c) O-EQ) (= (.ty (nk c 0)) TY-I64))
+    (diag (.file c) (.line c) (.col c) "unsupported_contract" "contracts compare integers and lengths")))
+
+(defn analyse [f Fn]                                       ; one run, with the variables that have a number now
+  (set! om (os-top))
+  (set! orec true)
+  (for [e 0 (ent-count)] (when (and (>= (ent-oct e) 0) (has-len (ent-ty e))) (forget-len (ent-oct e))))
+  (def a (own-args f))
+  (for [i 0 (.len (.reqs f))]
+    (def c (at (.reqs f) i))
+    (unless (and (has-flag c F-STRICT) (.std f))           ; library callers are not held to it
+      (assume-clause f c a -1)))
+  (if (= (.ret f) TY-VOID)
+      (do (ev (.body f)) (check-promises (.body f)))
+      (ev-ret (.body f)))
+  (os-free om))
+
+(defn oct-fn [fi i64]
+  (def f (at g-fns fi))
+  (unless (or (> (.len (.enss f)) 0) (> (.len (.reqs f)) 0) (oct-interesting (.body f))) (return))
+  (set! ofn fi)
+  (.clear fails)
+  (for [i 0 (.len (.reqs f))]
+    (def c (at (.reqs f) i))
+    (unless (and (has-flag c F-STRICT) (.std f)) (check-clause c)))
+  (for [i 0 (.len (.enss f))] (check-clause (at (.enss f) i)))
+  (find-places f)
+  (analyse-packs f)
+  (report-fails))
+
+;; user code first, so the counters reported by `verify` describe the user's program
+(defn analyze-octagon [fast bool]
+  (find-writes)
+  (for [i 0 (.len g-fns)] (unless (.std (at g-fns i)) (oct-fn i)))
+  (def a g-bounds-total) (def b g-bounds-proved) (def c g-div-total) (def d g-div-proved) (def t g-tail-calls)
+  (unless fast (for [i 0 (.len g-fns)] (when (.std (at g-fns i)) (oct-fn i))))
+  (set! g-bounds-total a) (set! g-bounds-proved b) (set! g-div-total c) (set! g-div-proved d) (set! g-tail-calls t))

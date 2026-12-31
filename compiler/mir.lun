@@ -1,0 +1,290 @@
+;; mir.lun — the middle form (MIR): functions made of basic blocks of simple typed instructions.
+;; It is the only thing a code generator reads, so the front end knows no target and no LLVM.
+
+;; register classes; -1 stands for "no value"
+(def T-I 0) (def T-P 1) (def T-F 2) (def T-V 3)           ; 64-bit integer, address, f64, 16 bytes in parallel
+
+(def M-INT 1)     ; d = n
+(def M-FLT 2)     ; d = f64 with the bits n
+(def M-ADR 3)     ; d = address of symbol n
+(def M-MOV 4)     ; d = a
+(def M-BIN 5)     ; d = a (O-n) b     integers; w = 1: the divisor is known to be neither 0 nor -1
+                  ;                   k: b is shifted first, by k % 64 bits: left, right, or right with the sign
+(def M-CMP 6)     ; d = a (O-n) b     0 or 1
+(def M-FBIN 7)    ; d = a (O-n) b     f64
+(def M-FCMP 8)    ; d = a (O-n) b     f64 to 0 or 1; every comparison with NaN is 0, except O-NE
+(def M-UN 9)      ; d = (U-n) a
+(def M-PADD 10)   ; d = address a + b bytes               k: b is shifted first, as in M-BIN
+(def M-LD 11)     ; d = w bytes at a + n, zero-extended; k = alias class, here and below
+(def M-ST 12)     ; w bytes at a + n = b
+(def M-LDX 13)    ; d = w bytes at a + b * n; n is 1 or w
+(def M-STX 14)    ; w bytes at a + b * n = c; n is 1 or w
+(def M-CALL 15)   ; d = symbol n (args)
+(def M-ICALL 16)  ; d = code at address a (args)
+(def M-EXT 17)    ; d = C function with the signature g-exts[n] (args)
+(def M-COPY 18)   ; copy c bytes from b to a; they may overlap
+(def M-FILL 19)   ; set c bytes at a to the byte b
+(def M-SWITCH 20) ; save this stack pointer at address a and continue on the stack b (see std/effect.lun)
+(def M-TRAP 21)
+;; made by the optimizer only, so LLVM and wasm never see them
+(def M-PHI 22)    ; d = args[2k + 1] if control came from block args[2k]
+(def M-PICK 23)   ; d = a (O-n) b ? args[0] : args[1]     w = 1: a and b are f64
+(def M-MADD 24)   ; d = c + a * b                         n = 1: c - a * b
+(def M-V 25)      ; d = operation n on a, b, c, for each part of a vector (see vector.lun)
+(def M-VLD 26)    ; d = 16 bytes at a + n
+(def M-VST 27)    ; 16 bytes at a + n = b
+;; the last instruction of a block, and only the last, is one of these
+(def M-JMP 30)    ; go to block n
+(def M-BR 31)     ; a != 0 ? args[0] : args[1]            w = 1: args[0] is rare, 2: args[1] is rare
+(def M-BRC 32)    ; a (O-n) b ? args[0] : args[1]         integers
+(def M-BRF 33)    ; a (O-n) b ? args[0] : args[1]         f64
+(def M-SEL 34)    ; args = value, block, value, block ..., block for all other values of a
+(def M-RET 35)    ; return a, or nothing if a = -1
+(def M-TAIL 36)   ; return symbol n (args), with no stack growth
+(def M-TAILI 37)  ; return code at a (args), with no stack growth
+(def M-DEAD 38)   ; never reached
+
+;; unsigned comparisons, next to O-EQ ... O-GE
+(def O-ULT 26) (def O-UGE 27)
+(def O-MULH 28)                                           ; the high 64 bits of the signed product of 128 bits
+
+(def U-FNEG 1) (def U-SQRT 2) (def U-FLOOR 3) (def U-CEIL 4) (def U-FABS 5) (def U-FTRUNC 6)
+(def U-FBITS 7) (def U-BITSF 8) (def U-I2F 9) (def U-F2I 10) (def U-SX32 11) (def U-P2I 12) (def U-I2P 13)
+(def U-CTZ 15)    ; number of zero bits below the lowest 1; 64 for 0
+(def U-FENCE 14)  ; same address, but memory must not be reordered across it
+
+;; Alias classes: accesses with different classes never touch the same memory, except that
+;; A-ANY touches all and A-HDR touches every field. A new object is filled with A-HDR.
+(def A-FIX -1)                                            ; closures and enums: never changed after they are made
+(def A-CNT -2)                                            ; the number of owners: see release.lun
+(def A-ANY 0) (def A-HDR 1) (def A-EL 2) (def A-FLD 3)    ; the fields: see fld in lower.lun
+
+(defstruct Ins [op i64, d i64, a i64, b i64, c i64, n i64, w i64, k i64, args (Vec i64)])
+(defstruct Blk [code (Vec Ins), depth i64, cold bool, live bool])
+
+(def MK-FN 0) (def MK-COLD 1) (def MK-MAIN 2)             ; MK-MAIN: called by C as main(argc, argv)
+(defstruct MFn [sym i64, kind i64, params (Vec i64), ret i64, cls (Vec i64), blks (Vec Blk), order (Vec i64)])
+
+;; symbols: code, data and C functions
+(def Y-FN 1) (def Y-RO 2) (def Y-REL 3) (def Y-RW 4) (def Y-IMP 5) ; Y-REL: read-only data that holds addresses
+(defstruct MSym [name str, kind i64, data Bytes, roff (Vec i64), rsym (Vec i64), pub bool])
+
+(var m-fns (new (Vec MFn)))
+(var m-syms (new (Vec MSym)))
+(var m-symkey (new (Map str i64)))
+
+(defn sym-find [key str] -> i64 (.get-or m-symkey key -1))
+(defn sym-add [key str, name str, kind i64] -> i64
+  (.push m-syms (MSym :name name :kind kind :data (new Bytes) :roff (new (Vec i64)) :rsym (new (Vec i64)) :pub false))
+  (.put m-symkey key (- (.len m-syms) 1))
+  (- (.len m-syms) 1))
+(defn put-n [b Bytes, v i64, n i64] (for [k 0 n] (.push b (bit-and (>> v (* k 8)) 255))))
+(defn put-word [s i64, v i64] (put-n (.data (at m-syms s)) v 8))
+(defn put-addr [s i64, t i64]                              ; a word that holds the address of symbol t
+  (def y (at m-syms s))
+  (.push (.roff y) (.len (.data y))) (.push (.rsym y) t)
+  (put-word s 0))
+
+;; --- building a function ---------------------------------------------------------------
+
+(var mf (MFn :sym -1 :kind 0 :params g-noints :ret -1 :cls g-noints :blks (new (Vec Blk)) :order g-noints))
+(var g-noins (Ins :op 0 :d -1 :a -1 :b -1 :c -1 :n 0 :w 0 :k 0 :args g-noints))
+(var mb (new (Vec Ins)))                                   ; the block being filled
+(var m-depth 0)                                            ; loops around it
+(var m-named (new (Vec bool)))                             ; registers that hold a local, so their value has other readers
+
+(defn m-start [sym i64, kind i64, ret i64]
+  (set! mf (MFn :sym sym :kind kind :params (new (Vec i64)) :ret ret :cls (new (Vec i64)) :blks (new (Vec Blk)) :order (new (Vec i64))))
+  (set! m-named (new (Vec bool)))
+  (set! m-depth 0)
+  (.push m-fns mf)
+  (at-blk (blk)))
+
+(defn vreg [c i64] -> i64 (.push (.cls mf) c) (.push m-named false) (- (.len (.cls mf)) 1))
+(defn param [c i64] -> i64 (def v (vreg c)) (.push (.params mf) v) (set! (at m-named v) true) v)
+(defn blk [] -> i64
+  (.push (.blks mf) (Blk :code (new (Vec Ins)) :depth m-depth :cold false :live false))
+  (- (.len (.blks mf)) 1))
+(defn at-blk [b i64] (.push (.order mf) b) (def x (at (.blks mf) b)) (set! (.depth x) m-depth) (set! mb (.code x)))
+
+(defn ins [op i64, d i64, a i64, b i64, c i64, n i64, w i64] -> Ins
+  (def i (Ins :op op :d d :a a :b b :c c :n n :w w :k 0 :args g-noints))
+  (.push mb i)
+  i)
+(defn jmp [b i64] (ins M-JMP -1 -1 -1 -1 b 0) (do))
+(defn two [a i64, b i64] -> (Vec i64) (def v (new (Vec i64))) (.push v a) (.push v b) v)
+(defn dead-end [] (ins M-DEAD -1 -1 -1 -1 0 0) (at-blk (blk))) ; what follows is unreachable
+(defn seal [] (at-blk (blk)))                              ; after a return or a jump: the same
+
+(defn int-v [n i64] -> i64 (def d (vreg T-I)) (ins M-INT d -1 -1 -1 n 0) d)
+(defn null-v [] -> i64 (def d (vreg T-P)) (ins M-INT d -1 -1 -1 0 0) d)
+(defn adr-v [s i64] -> i64 (def d (vreg T-P)) (ins M-ADR d -1 -1 -1 s 0) d)
+(defn bin-v [op i64, a i64, b i64] -> i64 (def d (vreg T-I)) (ins M-BIN d a b -1 op 0) d)
+(defn un-v [u i64, c i64, a i64] -> i64 (def d (vreg c)) (ins M-UN d a -1 -1 u 0) d)
+(defn ld-v [c i64, a i64, off i64, w i64, k i64] -> i64 (def d (vreg c)) (def i (ins M-LD d a -1 -1 off w)) (set! (.k i) k) d)
+(defn st [a i64, off i64, v i64, w i64, k i64] (def i (ins M-ST -1 a v -1 off w)) (set! (.k i) k))
+(defn ldx-v [c i64, a i64, x i64, scale i64, w i64, k i64] -> i64
+  (def d (vreg c)) (def i (ins M-LDX d a x -1 scale w)) (set! (.k i) k) d)
+(defn stx [a i64, x i64, scale i64, v i64, w i64, k i64] (def i (ins M-STX -1 a x v scale w)) (set! (.k i) k))
+(defn brc [op i64, a i64, b i64, t i64, f i64, rare i64]
+  (def i (ins M-BRC -1 a b -1 op rare)) (set! (.args i) (two t f)))
+(defn call-v [s i64, c i64, args (Vec i64)] -> i64
+  (def d (if (< c 0) -1 (vreg c)))
+  (def i (ins M-CALL d -1 -1 -1 s 0)) (set! (.args i) args)
+  d)
+
+;; d = v. The instruction that made v writes to d directly if nobody else reads v.
+(defn move-to [d i64, v i64]
+  (def n (.len mb))
+  (if (and (> n 0) (= (.d (at mb (- n 1))) v) (not (at m-named v)))
+      (set! (.d (at mb (- n 1))) d)
+      (do (ins M-MOV d v -1 -1 0 0) (do))))
+
+(defn block-end [b Blk] -> Ins (at (.code b) (- (.len (.code b)) 1)))
+(defn next-blocks [i Ins, out (Vec i64)]                   ; where the last instruction of a block can go
+  (def op (.op i))
+  (.clear out)
+  (cond ((= op M-JMP) (.push out (.n i)))
+        ((and (>= op M-BR) (<= op M-BRF)) (.push out (at (.args i) 0)) (.push out (at (.args i) 1)))
+        ((= op M-SEL)
+         (for [k 0 (.len (.args i))]
+           (when (or (= (% k 2) 1) (= k (- (.len (.args i)) 1))) (.push out (at (.args i) k)))))
+        (else (do))))
+
+(defn m-finish []                                          ; drop unreachable blocks; blocks reached only by a rare branch are cold
+  (def work (new (Vec i64))) (def next (new (Vec i64)))
+  (.push work (at (.order mf) 0))
+  (set! (.live (at (.blks mf) (at (.order mf) 0))) true)
+  (while (> (.len work) 0)
+    (def b (at (.blks mf) (.pop work)))
+    (when (or (= (.len (.code b)) 0) (< (.op (block-end b)) M-JMP)) ; the end of a function that never returns
+      (.push (.code b) (Ins :op M-DEAD :d -1 :a -1 :b -1 :c -1 :n 0 :w 0 :k 0 :args g-noints)))
+    (def e (block-end b))
+    (when (and (>= (.op e) M-BR) (<= (.op e) M-BRF) (= (.w e) 1)) (set! (.cold (at (.blks mf) (at (.args e) 0))) true))
+    (next-blocks e next)
+    (for [i 0 (.len next)]
+      (def t (at (.blks mf) (at next i)))
+      (unless (.live t) (set! (.live t) true) (.push work (at next i)))))
+  (def keep (new (Vec i64)))
+  (for [i 0 (.len (.order mf))]
+    (when (.live (at (.blks mf) (at (.order mf) i))) (.push keep (at (.order mf) i))))
+  (set! (.order mf) keep))
+
+(defn is-call [op i64] -> bool (and (>= op M-CALL) (<= op M-SWITCH)))
+
+;; --- checking --------------------------------------------------------------------------------
+;; Classes and operands only. The register allocator reports a register that is read before it is set.
+
+(var m-pass "")                                            ; which pass was the last one, if somebody asks for that
+(defn m-bad [f MFn, i Ins, msg str]
+  (eprintln "internal error: bad MIR in " (.name (at m-syms (.sym f))) m-pass ": " (show-ins f i) ": " msg)
+  (sys/exit 1))
+(defn m-want [f MFn, i Ins, v i64, c i64]                  ; c: a class, or -2 for an integer or an address
+  (when (or (< v 0) (>= v (.len (.cls f)))) (m-bad f i "a value is missing"))
+  (def k (at (.cls f) v))
+  (unless (or (= k c) (and (= c -2) (!= k T-F))) (m-bad f i (str "%" v " has the wrong class"))))
+
+(defn mir-check [f MFn]
+  (def next (new (Vec i64)))
+  (for [bi 0 (.len (.order f))]
+    (def b (at (.blks f) (at (.order f) bi)))
+    (def n (.len (.code b)))
+    (for [k 0 n]
+      (def i (at (.code b) k))
+      (def op (.op i))
+      (when (!= (>= op M-JMP) (= k (- n 1))) (m-bad f i "a jump in the middle of a block"))
+      (cond
+        ((or (= op M-INT) (= op M-ADR)) (m-want f i (.d i) -2))
+        ((= op M-FLT) (m-want f i (.d i) T-F))
+        ((= op M-MOV) (m-want f i (.d i) (if (= (at (.cls f) (.a i)) T-P) -2 (at (.cls f) (.a i)))))
+        ((= op M-BIN) (m-want f i (.d i) T-I) (m-want f i (.a i) T-I) (m-want f i (.b i) T-I))
+        ((or (= op M-CMP) (= op M-BRC))
+         (when (= op M-CMP) (m-want f i (.d i) T-I))
+         (m-want f i (.a i) -2) (m-want f i (.b i) (at (.cls f) (.a i))))
+        ((= op M-FBIN) (m-want f i (.d i) T-F) (m-want f i (.a i) T-F) (m-want f i (.b i) T-F))
+        ((or (= op M-FCMP) (= op M-BRF)) (m-want f i (.a i) T-F) (m-want f i (.b i) T-F))
+        ((= op M-PADD) (m-want f i (.d i) T-P) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I))
+        ((= op M-LD) (m-want f i (.d i) (at (.cls f) (.d i))) (m-want f i (.a i) T-P))
+        ((= op M-ST) (m-want f i (.a i) T-P) (m-want f i (.b i) (at (.cls f) (.b i))))
+        ((= op M-LDX) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I))
+        ((= op M-STX) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I) (m-want f i (.c i) (at (.cls f) (.c i))))
+        ((or (= op M-ICALL) (= op M-TAILI)) (m-want f i (.a i) T-P))
+        ((= op M-COPY) (m-want f i (.a i) T-P) (m-want f i (.b i) T-P) (m-want f i (.c i) T-I))
+        ((= op M-FILL) (m-want f i (.a i) T-P) (m-want f i (.b i) T-I) (m-want f i (.c i) T-I))
+        ((= op M-SWITCH) (m-want f i (.a i) T-P) (m-want f i (.b i) T-P))
+        ((or (= op M-BR) (= op M-SEL)) (m-want f i (.a i) T-I))
+        ((= op M-PICK) (def c (at (.cls f) (.d i))) (m-want f i (at (.args i) 0) c) (m-want f i (at (.args i) 1) c))
+        ((= op M-MADD) (m-want f i (.a i) T-I) (m-want f i (.b i) T-I) (m-want f i (.c i) T-I))
+        ((or (= op M-VLD) (= op M-VST)) (m-want f i (.a i) T-P) (m-want f i (if (= op M-VLD) (.d i) (.b i)) T-V))
+        ((= op M-RET)
+         (if (< (.ret f) 0)
+             (when (>= (.a i) 0) (m-bad f i "this function returns nothing"))
+             (m-want f i (.a i) (.ret f))))
+        (else (do)))
+      (when (or (and (>= op M-CALL) (<= op M-EXT)) (= op M-TAIL) (= op M-TAILI))
+        (for [j 0 (.len (.args i))] (m-want f i (at (.args i) j) (at (.cls f) (at (.args i) j))))))
+    (next-blocks (block-end b) next)
+    (for [k 0 (.len next)]
+      (unless (.live (at (.blks f) (at next k))) (m-bad f (block-end b) "a jump to a block that does not exist")))))
+
+;; --- printing (lunula build --emit-mir) --------------------------------------------------------
+
+(defn op-sign [op i64] -> str
+  (cond ((= op O-ADD) "+") ((= op O-SUB) "-") ((= op O-MUL) "*") ((= op O-DIV) "/") ((= op O-REM) "%") ((= op O-AND) "&")
+        ((= op O-OR) "|") ((= op O-XOR) "^") ((= op O-SHL) "<<") ((= op O-SHR) ">>") ((= op O-USHR) ">>>") ((= op O-EQ) "=")
+        ((= op O-NE) "!=") ((= op O-LT) "<") ((= op O-LE) "<=") ((= op O-GT) ">") ((= op O-GE) ">=") ((= op O-ULT) "<u") ((= op O-MULH) "*high") (else ">=u")))
+(defn un-name [u i64] -> str
+  (cond ((= u U-FNEG) "fneg") ((= u U-SQRT) "sqrt") ((= u U-FLOOR) "floor") ((= u U-CEIL) "ceil") ((= u U-FABS) "fabs")
+        ((= u U-FTRUNC) "ftrunc") ((= u U-FBITS) "f64-bits") ((= u U-BITSF) "bits-f64") ((= u U-I2F) "i64->f64") ((= u U-F2I) "f64->i64")
+        ((= u U-SX32) "sext32") ((= u U-P2I) "ptr->i64") ((= u U-I2P) "i64->ptr") ((= u U-CTZ) "ctz") (else "fence")))
+(defn args-str [i Ins] -> str
+  (def sb (new StringBuilder))
+  (.push sb "(")
+  (for [k 0 (.len (.args i))] (when (> k 0) (.push sb ", ")) (.push sb (str "%" (at (.args i) k))))
+  (.push sb ")")
+  (.finish sb))
+(defn show-ins [f MFn, i Ins] -> str
+  (def op (.op i))
+  (def pair (str "%" (.a i) " " (op-sign (.n i)) " %" (.b i)))
+  (def to (if (or (and (>= op M-BR) (<= op M-BRF))) (str " ? b" (at (.args i) 0) " : b" (at (.args i) 1) (if (= (.w i) 1) " (rare)" (if (= (.w i) 2) " (likely)" ""))) ""))
+  (def r (cond
+           ((= op M-INT) (str (.n i))) ((= op M-FLT) (str "f64 0x" (hex16 (.n i)))) ((= op M-ADR) (str "&" (.name (at m-syms (.n i)))))
+           ((= op M-MOV) (str "%" (.a i)))
+           ((or (= op M-BIN) (= op M-CMP)) (str pair (if (= (.w i) 1) " (safe)" "") (if (!= (.k i) 0) (str " shift " (.k i)) "")))
+           ((or (= op M-FBIN) (= op M-FCMP)) (str "f64 " pair))
+           ((= op M-UN) (str (un-name (.n i)) " %" (.a i)))
+           ((= op M-PADD) (str "%" (.a i) " + %" (.b i) (if (!= (.k i) 0) (str " shift " (.k i)) "")))
+           ((= op M-LD) (str "load" (* 8 (.w i)) " [%" (.a i) " + " (.n i) "] class " (.k i)))
+           ((= op M-ST) (str "store" (* 8 (.w i)) " [%" (.a i) " + " (.n i) "] class " (.k i) " = %" (.b i)))
+           ((= op M-LDX) (str "load" (* 8 (.w i)) " [%" (.a i) " + %" (.b i) " * " (.n i) "] class " (.k i)))
+           ((= op M-STX) (str "store" (* 8 (.w i)) " [%" (.a i) " + %" (.b i) " * " (.n i) "] class " (.k i) " = %" (.c i)))
+           ((or (= op M-CALL) (= op M-TAIL)) (str (if (= op M-TAIL) "tail " "call ") (.name (at m-syms (.n i))) (args-str i)))
+           ((or (= op M-ICALL) (= op M-TAILI)) (str (if (= op M-TAILI) "tail [%" "call [%") (.a i) "]" (args-str i)))
+           ((= op M-EXT) (str "extern " (.name (at g-exts (.n i))) (args-str i)))
+           ((= op M-COPY) (str "copy %" (.a i) " <- %" (.b i) ", %" (.c i) " bytes"))
+           ((= op M-FILL) (str "fill %" (.a i) " with %" (.b i) ", %" (.c i) " bytes"))
+           ((= op M-SWITCH) (str "switch stack, save at %" (.a i) ", continue at %" (.b i)))
+           ((= op M-JMP) (str "jump b" (.n i))) ((= op M-BR) (str "if %" (.a i) to)) ((= op M-BRC) (str "if " pair to)) ((= op M-BRF) (str "if f64 " pair to))
+           ((= op M-PHI) (str "phi " (args-str i)))
+           ((= op M-PICK) (str (if (= (.w i) 1) "f64 " "") pair " ? %" (at (.args i) 0) " : %" (at (.args i) 1)))
+           ((= op M-MADD) (str "%" (.c i) (if (= (.n i) 1) " - %" " + %") (.a i) " * %" (.b i)))
+           ((= op M-V) (str "v" (.n i) "." (.w i) " %" (.a i) " %" (.b i) " %" (.c i)))
+           ((= op M-VLD) (str "load128 [%" (.a i) " + " (.n i) "] class " (.k i)))
+           ((= op M-VST) (str "store128 [%" (.a i) " + " (.n i) "] class " (.k i) " = %" (.b i)))
+           ((= op M-SEL) (str "select %" (.a i) " of " (/ (.len (.args i)) 2) " cases"))
+           ((= op M-RET) (if (< (.a i) 0) "return" (str "return %" (.a i))))
+           ((= op M-TRAP) "trap") (else "unreachable")))
+  (if (< (.d i) 0) r (str "%" (.d i) (cond ((= (at (.cls f) (.d i)) T-I) ":i64") ((= (at (.cls f) (.d i)) T-P) ":ptr") ((= (at (.cls f) (.d i)) T-V) ":v128") (else ":f64")) " = " r)))
+
+(defn show-mir [] -> str
+  (def sb (new StringBuilder))
+  (for [k 0 (.len m-fns)]
+    (def f (at m-fns k))
+    (.push sb (str "\nfn " (.name (at m-syms (.sym f))) " ("))
+    (for [i 0 (.len (.params f))] (.push sb (str (if (> i 0) ", " "") "%" (at (.params f) i))))
+    (.push sb ")\n")
+    (for [bi 0 (.len (.order f))]
+      (def b (at (.blks f) (at (.order f) bi)))
+      (.push sb (str "b" (at (.order f) bi) ":" (if (.cold b) " ; rare" "") "\n"))
+      (for [i 0 (.len (.code b))] (.push sb (str "  " (show-ins f (at (.code b) i)) "\n")))))
+  (.finish sb))

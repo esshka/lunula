@@ -1,0 +1,15 @@
+// node tests/run-wasm.mjs file.wasm [export [expected [args...]]]
+import { readFileSync } from 'node:fs';
+const [file, fn = 'main', want, ...args] = process.argv.slice(2);
+let mem;
+const env = {
+  lunula_write(fd, p, n) {
+    (fd === 2n ? process.stderr : process.stdout).write(Buffer.from(mem.buffer, Number(p), Number(n)));
+  },
+};
+const { instance } = await WebAssembly.instantiate(readFileSync(file), { env });
+mem = instance.exports.memory;
+const r = instance.exports[fn](...args.map(BigInt));
+instance.exports.check_end?.();                            // built with LUNULA_HEAP=check
+if (r !== undefined) console.log(String(r));
+if (want !== undefined && String(r) !== want) { console.error(`expected ${want}, got ${r}`); process.exit(1); }

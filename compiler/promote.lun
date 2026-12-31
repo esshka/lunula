@@ -1,0 +1,87 @@
+;; promote.lun — a field that a loop writes on each trip, for example the length of a growing Vec, lives in a register
+;; while the loop runs. Memory gets it at the end of the loop, and before rare calls that can look at it.
+
+(var pr-head (new (Vec i64)))                              ; first block of the loop
+(var pr-ins (new (Vec Ins)))                               ; a read of the field
+(var pr-done (new (Vec i64)))                              ; loops that need no second look
+
+(defn same-place [x Ins, i Ins] -> bool
+  (and (or (= (.op x) M-ST) (= (.op x) M-LD)) (= (.a x) (.a i)) (= (.n x) (.n i)) (= (.w x) 8)))
+(defn is-ours [f MFn, l i64, i Ins] -> bool                ; does only the store or read itself use this place in the warm part of loop l?
+  (def body (at lp-body l))
+  (for [bi 0 (.len body)]
+    (def b (bk f (at body bi)))
+    (for [k 0 (.len (.code b))]
+      (def x (at (.code b) k))
+      (cond ((same-place x i)
+             (def v (if (= (.op x) M-ST) (.b x) (.d x)))
+             (when (!= (at (.cls f) v) (at (.cls f) (.d i))) (return false)))
+            ((is-store x) (when (may-touch x i) (return false)))
+            ((is-load x) (when (and (!= (.k x) A-FIX) (may-touch i x)) (return false)))
+            ((or (= (.op x) M-CMP) (= (.op x) M-BRC))      ; maybe a test for null: the field is not always there
+             (when (or (= (.a x) (.a i)) (= (.b x) (.a i))) (return false)))
+            ((or (= (.op x) M-COPY) (= (.op x) M-FILL)) (when (changes x i) (return false)))
+            ((and (is-barrier x) (or (not (is-call (.op x))) (is-real-call b k)))
+             (when (and (not (.cold b)) (or (reads-place x i) (changes x i))) (return false)))
+            (else (do)))))
+  true)
+(defn reads-place [x Ins, i Ins] -> bool                   ; can the call x read the place of i? A function that only reads changes nothing
+  (not (and (= (.op x) M-EXT) (or (= (.name (at g-exts (.n x))) "malloc") (= (.name (at g-exts (.n x))) "free")))))
+
+(defn plan-promote [f MFn] -> bool                         ; SSA form, with the tables of gvn
+  (.clear pr-head) (.clear pr-ins)
+  (find-dominators f) (find-loops f) (find-defs f) (vn-cover f)
+  (for [l 0 (.len lp-head)]
+    (def h (at lo-seq (at lp-head l)))
+    (when (and (>= (pre-of l) 0) (not (.cold (bk f h))) (not (has-i pr-done h)))
+      (.push pr-done h)
+      (def body (at lp-body l))
+      (for [bi 0 (.len body)]
+        (def b (bk f (at body bi)))
+        (for [k 0 (.len (.code b))]
+          (def s (at (.code b) k))
+          (when (and (= (.op s) M-ST) (= (.w s) 8) (>= (.k s) A-FLD) (not (.cold b)) (stays l (.a s)) (< (.len pr-ins) 24))
+            (def i (Ins :op M-LD :d (.b s) :a (.a s) :b -1 :c -1 :n (.n s) :w 8 :k (.k s) :args g-noints))
+            (var new-one true)
+            (for [j 0 (.len pr-ins)]
+              (def o (loop-of-head (at pr-head j)))
+              (when (and (same-place (at pr-ins j) i) (in-loop o h)) (set! new-one false)))
+            (when (and new-one (is-ours f l i)) (.push pr-head h) (.push pr-ins i)))))))
+  (> (.len pr-ins) 0))
+
+(defn promote [f MFn]                                      ; plain code
+  (for [j 0 (.len pr-ins)]
+    (find-dominators f) (find-loops f)
+    (def i (at pr-ins j))
+    (def l (loop-of-head (at pr-head j)))
+    (def p (if (>= l 0) (pre-of l) -1))
+    (when (>= p 0)
+      (def m (.len (.cls f)))                              ; the register for the field
+      (.push (.cls f) (at (.cls f) (.d i)))
+      (def body (copy-i (at lp-body l)))
+      (def inside (falses (.len (.blks f))))
+      (for [bi 0 (.len body)] (set! (at inside (at body bi)) true))
+      (before-end (bk f p) (place-read i m))
+      (def next (new (Vec i64)))
+      (for [bi 0 (.len body)]
+        (def b (bk f (at body bi)))
+        (def out (new (Vec Ins)))
+        (for [k 0 (.len (.code b))]
+          (def x (at (.code b) k))
+          (cond ((same-place x i) (.push out (if (= (.op x) M-ST) (new-ins M-MOV m (.b x) 0) (new-ins M-MOV (.d x) m 0))))
+                ((and (is-barrier x) (or (not (is-call (.op x))) (is-real-call b k)) (.cold b))
+                 (.push out (place-write i m)) (.push out x) (.push out (place-read i m)))
+                (else (.push out x))))
+        (set! (.code b) out)
+        (next-blocks (block-end b) next)
+        (def ways (copy-i next))
+        (for [q 0 (.len ways)]                             ; on each way out: write it, except if the program stops there
+          (def t (at ways q))
+          (when (and (< t (.len inside)) (not (at inside t)) (!= (.op (block-end (bk f t))) M-DEAD))
+            (def c (new (Vec Ins)))
+            (.push c (place-write i m)) (.push c (new-ins M-JMP -1 -1 t))
+            (def e (add-block f c (bk f t)))
+            (redirect (block-end b) t e)
+            (set! (.order f) (put-before (.order f) t e))))))))
+(defn place-read [i Ins, m i64] -> Ins (Ins :op M-LD :d m :a (.a i) :b -1 :c -1 :n (.n i) :w 8 :k (.k i) :args g-noints))
+(defn place-write [i Ins, m i64] -> Ins (Ins :op M-ST :d -1 :a (.a i) :b m :c -1 :n (.n i) :w 8 :k (.k i) :args g-noints))
