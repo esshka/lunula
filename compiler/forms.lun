@@ -298,6 +298,7 @@
   (when (= (.tag p) S-SYM)
     (def si (scope-find (.s p)))
     (when (>= si 0)
+      (see-local p (at c-sf si) (at c-si si))
       (def l (at (.locals (at g-fns (at c-sf si))) (at c-si si)))
       (when (!= (at c-sf si) c-fn)
         (return (fail e "immutable_assign" (str "`" (.s p) "` is captured by copy and cannot be changed in a closure"))))
@@ -504,7 +505,9 @@
     (def mark (.len c-sn))
     (def an (node N-ARM TY-VOID arm))
     (set! (.ids an) (new (Vec i64)))
-    (def nm (if (is-list p) (.s (kid p 0)) (.s p)))
+    (def ps (if (is-list p) (kid p 0) p))
+    (def nm (.s ps))
+    (see-member ps 0 (str/len nm) t)
     (def tag (if (or (is-sym p "_") (is-sym p "else")) -1 (variant-tag t nm)))
     (when wild (err arm "unreachable_arm" "an earlier arm already matches everything"))
     (cond

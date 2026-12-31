@@ -7,7 +7,7 @@ N ?= 2000
 .PHONY: all test fuzz bench bench-rust web dist clean
 .DELETE_ON_ERROR:
 
-all: bin/lunula            ## build bin/lunula, bin/lisp and bin/lunula-hot
+all: bin/lunula            ## build bin/lunula, bin/lisp, bin/lunula-hot and bin/lunula-lsp
 
 bin/lunula: $(SRC)
 	boot/bootstrap.sh

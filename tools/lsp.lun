@@ -1,0 +1,298 @@
+;; bin/lunula-lsp — the language server behind `lunula lsp`: errors, definitions, types and names for an editor, as JSON-RPC
+;; on stdin and stdout.
+;;
+;; The compiler keeps its state in globals and works only once in a process. So each question runs in a child made with
+;; `fork`: it has the texts of the editor already, and if it crashes, the server goes on.
+(use ../compiler/main :as lunula)
+(include "lsp/text.lun")
+(include "lsp/names.lun")
+
+(extern fork [] -> i32)
+(extern pipe [Ptr] -> i32)
+(extern dup2 [i32 i32] -> i32)
+(extern close [i32] -> i32)
+(extern waitpid [i32 Ptr i32] -> i32)
+(extern alarm [i32] -> i32)
+(extern chdir [Ptr] -> i32)
+(extern poll [Ptr i64 i32] -> i32)
+(extern (read-fd "read") [i32 Ptr i64] -> i64)
+
+(defstruct Doc [uri str, path str, text str, root str])    ; root: the program to check for this file, see find-root
+(defstruct Diag [path str, line i64, col i64, code str, msg str]) ; line 0: no place
+(defstruct Report [files (Vec str), diags (Vec Diag)])     ; of one root: the open-keys of all its files; empty if the check crashed
+
+(var docs (new (Map str Doc)))                             ; by open-key
+(var reports (new (Map str Report)))                       ; by root
+(var dirty (new (Vec str)))                                ; roots to check
+(var shown (new (Map str bool)))                           ; files for which the editor shows errors
+
+(defn uri-of [path str] -> str                             ; the editor must see the name that it uses
+  (match (.get docs (lunula/open-key path)) ((Some d) d.uri) (None (path->uri (tidy path)))))
+(defn text-of [path str] -> str
+  (match (.get docs (lunula/open-key path)) ((Some d) d.text) (None (fs/read-text path))))
+
+;; --- child processes
+
+(def SECONDS 60)                                           ; more than any program needs; a macro can run forever
+(defstruct Reply [noise str, answer str, ok bool])         ; noise: what the compiler printed; ok: the child came to its end
+
+(defn read-all [fd i64] -> str
+  (def b (Bytes/zeroed 65536))
+  (def sb (new StringBuilder))
+  (while true
+    (def n (read-fd fd b.data 65536))
+    (when (<= n 0) (break))
+    (.push sb (core/str-from b.data n)))
+  (.finish sb))
+(defn in-child [work (fn [] str)] -> Reply
+  (def fds (Bytes/zeroed 8))
+  (core/flush-out)
+  (when (!= (pipe fds.data) 0) (return (Reply "" "" false)))
+  (def in (raw/load32 fds.data 0)) (def out (raw/load32 fds.data 4))
+  (def pid (fork))
+  (when (= pid 0)
+    (alarm SECONDS)
+    (dup2 out 1) (dup2 out 2)
+    (close in) (close out) (close 0)
+    (set! lunula/g-editing true)
+    (each [i key docs.keys] (.put lunula/g-open key (.text (at docs.vals i))))
+    (def a (work))
+    (print "\x01" a "\x02")
+    (sys/exit 0))
+  (close out)
+  (def all (if (< pid 0) "" (read-all in)))
+  (close in)
+  (when (> pid 0) (waitpid pid (raw/null) 0) (do))
+  (def mark (str/last-index all 1))
+  (if (and (>= mark 0) (str/ends-with all "\x02"))
+      (Reply (str/slice all 0 mark) (str/slice all (+ mark 1) (- (.len all) 1)) true)
+      (Reply all "" false)))
+
+;; --- which program a file belongs to: a file that others `include` means nothing alone
+
+(defn includes? [path str, part str] -> bool
+  (def text (text-of path))
+  (def word "(include \"")
+  (var i 0)
+  (while true
+    (def k (str/index-of (str/slice text i (.len text)) word))
+    (when (< k 0) (return false))
+    (+= i (+ k (.len word)))
+    (def e (core/find-byte (core/cstr text) i (.len text) 34))
+    (when (= (tidy (str (lunula/dir-of path) "/" (str/slice text i e))) part) (return true)))
+  false)
+(defn find-root [path str, depth i64] -> str               ; looks in the folder of the file and in the one above
+  (unless (and (str/starts-with path "/") (< depth 8)) (return path))
+  (def dir (lunula/quote-arg (lunula/dir-of path)))
+  (def r (in-child (fn [] -> str (sys/exec (str "grep -lsF '(include \"' " dir "/*.lun " dir "/../*.lun")) "")))
+  (each [f (str/split r.noise 10)]
+    (def file (tidy f))
+    (when (and (!= f "") (!= file path) (includes? file path)) (return (find-root file (+ depth 1)))))
+  path)
+
+;; --- errors
+
+;; The compiler prints `path:line:col: error[code]: message`, then the line and a mark, then notes that start with `  = `.
+(defn read-diag [l str, k i64] -> Diag                     ; k: the place of `error[`
+  (def e (+ k (str/index-of (str/slice l k (.len l)) "]: ")))
+  (def code (str/slice l (+ k 6) e))
+  (def msg (str/slice l (+ e 3) (.len l)))
+  (def place (str/slice l 0 (- k 2)))
+  (def c (str/last-index place 58))
+  (def b (str/last-index (str/slice place 0 c) 58))
+  (when (or (= k 0) (<= b 0)) (return (Diag "" 0 0 code msg)))
+  (Diag (str/slice place 0 b) (str/to-i64 (str/slice place (+ b 1) c)) (str/to-i64 (str/slice place (+ c 1) (.len place))) code msg))
+(defn read-diags [noise str] -> (Vec Diag)
+  (def out (new (Vec Diag)))
+  (each [l (str/split noise 10)]
+    (def k (if (str/starts-with l "  ") -1 (str/index-of l "error[")))
+    (cond ((and (>= k 0) (str/contains l "]: ")) (.push out (read-diag l k)))
+          ((or (= l "") (str/starts-with l "  | ")) (do))
+          ((> (.len out) 0) (def d (.last out)) (set! d.msg (str d.msg "\n" (if (str/starts-with l "  = ") (str/slice l 4 (.len l)) l))))
+          (else (.push out (Diag "" 0 0 "" l)))))
+  out)
+
+(defn in-library [path str] -> bool (str/starts-with (lunula/open-key path) (str (fs/real-path (lunula/find-home)) "/std/")))
+(defn check-root [root str]
+  (def r (in-child (fn [] -> str
+                     (lunula/front root false)
+                     (def keys (new (Vec str)))
+                     (each [f lunula/g-files] (.push keys (lunula/open-key f)))
+                     (str/join keys "\n"))))
+  (def diags (new (Vec Diag)))
+  (each [d (read-diags r.noise)]
+    (cond ((and (str/starts-with d.code "private_") (in-library d.path)) (do)) ; the library can use what is private, but not if it is the program
+          ((and (> d.line 0) (or (not (in-library d.path)) (.has docs (lunula/open-key d.path)))) (.push diags d))
+          ((= d.line 0) (.push diags (Diag root 1 1 d.code d.msg)))
+          (else (.push diags (Diag root 1 1 d.code (str (tidy d.path) ":" d.line ":" d.col ": " d.msg))))))
+  (when (and (not r.ok) (= (.len diags) 0))
+    (.push diags (Diag root 1 1 "" "the compiler stopped before its end, so this file is not checked")))
+  (def files (if r.ok (str/split r.answer 10) (new (Vec str))))
+  (.put reports root (Report files diags))
+  (def seen (new (Vec str)))
+  (each [i key docs.keys] (when (or (has files key) (= key (lunula/open-key root))) (.push seen (.uri (at docs.vals i)))))
+  (show-errors seen))
+
+(defn mark-end [l str, from i64] -> i64                    ; an error marks a name, or a bracket with the name after it
+  (var i from)
+  (while (or (= (str/byte-at l i) \() (= (str/byte-at l i) \[)) (inc! i))
+  (def tok (token-at l (+ i (if (= (str/byte-at l i) 34) 1 0))))
+  (max tok.to (+ from 1)))
+(defn diag-json [d Diag] -> str
+  (def l (line-at (text-of d.path) (- d.line 1)))
+  (def from (byte-of-col l d.col))
+  (str "{\"range\":" (range-in l (- d.line 1) from (mark-end l from)) ",\"severity\":1,\"source\":\"lunula\",\"code\":" (quote-json d.code)
+       ",\"message\":" (quote-json d.msg) "}"))
+(defn show-errors [checked (Vec str)]                      ; two programs can find the same error in a file that both use
+  (def by-uri (new (Map str (Vec str))))
+  (each [u shown.keys] (.put by-uri u (new (Vec str))))
+  (each [u checked] (.put by-uri u (new (Vec str))))
+  (each [r reports.vals]
+    (each [d r.diags]
+      (def u (uri-of d.path))
+      (def j (diag-json d))
+      (unless (.has by-uri u) (.put by-uri u (new (Vec str))))
+      (def list (.get-or by-uri u (new (Vec str))))
+      (var new? true)
+      (each [x list] (when (= x j) (set! new? false)))
+      (when new? (.push list j))))
+  (def now (new (Map str bool)))
+  (each [i u by-uri.keys]
+    (def list (at by-uri.vals i))
+    (when (> (.len list) 0) (.put now u true))
+    (notify "textDocument/publishDiagnostics" (str "{\"uri\":" (quote-json u) ",\"diagnostics\":[" (str/join list ",") "]}")))
+  (set! shown now))
+
+(defn has [v (Vec str), s str] -> bool (each [x v] (when (= x s) (return true))) false)
+(defn mark-dirty [root str] (unless (has dirty root) (.push dirty root)))
+(defn drop-unused []                                       ; forget the programs that have no open file any more
+  (def old (new (Vec str)))
+  (each [root reports.keys]
+    (var used false)
+    (each [d docs.vals] (when (= d.root root) (set! used true)))
+    (unless used (.push old root)))
+  (each [r old] (.remove reports r))
+  (when (> (.len old) 0) (show-errors (new (Vec str)))))
+(defn touch [key str]                                      ; this file changed: check all programs that contain it
+  (each [d docs.vals]
+    (match (.get reports d.root) ((Some r) (when (or (has r.files key) (= (.len r.files) 0)) (mark-dirty d.root))) (None (mark-dirty d.root)))))
+
+;; --- messages
+
+(var closing false)                                        ; after `shutdown`
+(defn send [body str] (print "Content-Length: " (.len body) "\r\n\r\n" body) (core/flush-out))
+(defn notify [method str, params str] (send (str "{\"jsonrpc\":\"2.0\",\"method\":" (quote-json method) ",\"params\":" params "}")))
+(defn answer [id str, result str] (send (str "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"result\":" result "}")))
+(defn refuse [id str, code i64, msg str]
+  (send (str "{\"jsonrpc\":\"2.0\",\"id\":" id ",\"error\":{\"code\":" code ",\"message\":" (quote-json msg) "}}")))
+
+(defn input-waits? [] -> bool
+  (def p (Bytes/zeroed 8))                                 ; struct pollfd: the file 0, and 1 = POLLIN
+  (raw/store32 p.data 4 1)
+  (> (poll p.data 1 0) 0))
+(var ended false)
+(defn read-bytes [n i64] -> str
+  (def b (Bytes/zeroed n))
+  (var have 0)
+  (while (< have n)
+    (def k (read-fd 0 (raw/add b.data have) (- n have)))
+    (when (<= k 0) (set! ended true) (return ""))
+    (+= have k))
+  (.to-str b))
+(def LONGEST 268435456)
+(defn read-message [] -> str                               ; "" if there is no message here; the next call goes on after it
+  (var size 0)
+  (while true
+    (def l (sys/read-line))
+    (when (= l "") (set! ended true) (return ""))
+    (def t (str/trim l))
+    (when (= t "") (break))
+    (when (str/starts-with (str/lower t) "content-length:") (set! size (str/to-i64 (str/slice t 15 (.len t))))))
+  (if (and (> size 0) (< size LONGEST)) (read-bytes size) ""))
+
+(defn part [d json/JsonDoc, key str] -> json/JsonDoc (json/parse (.get-json d key)))
+
+(defn open-doc [uri str, text str]
+  (def path (uri->path uri))
+  (def key (lunula/open-key path))
+  (.put docs key (Doc uri path text path))
+  (def d (at docs.vals (.entry docs key (Doc uri path text path))))
+  (set! d.root (find-root path 0))
+  (touch key)
+  (mark-dirty d.root))
+
+(defn ask [id str, method str, params json/JsonDoc]             ; a question about a place in an open file
+  (def uri (.get-str (part params "textDocument") "uri"))
+  (def pos (part params "position"))
+  (def line (.get-i64 pos "line" 0)) (def unit (.get-i64 pos "character" 0))
+  (match (.get docs (lunula/open-key (uri->path uri)))
+    (None (answer id "null"))
+    ((Some d)
+     (def r (in-child (fn [] -> str
+                        (cond ((= method "textDocument/hover") (hover d.root d.path d.text line unit))
+                              ((= method "textDocument/definition") (definition d.root d.path d.text line unit))
+                              ((= method "textDocument/completion") (complete d.root d.path d.text line unit))
+                              (else (symbols d.path d.text))))))
+     (answer id (if r.ok r.answer "null")))))
+
+(def ABILITIES (str "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":true},"
+                    "\"hoverProvider\":true,\"definitionProvider\":true,\"documentSymbolProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\"/\"]}},"
+                    "\"serverInfo\":{\"name\":\"lunula\"}}"))
+
+(defn handle-request [id str, method str, params json/JsonDoc]
+  (cond ((= method "initialize")
+         (def root (.get-str params "rootUri"))            ; (read-file "x") in a macro starts there
+         (when (str/starts-with root "file:") (chdir (core/cstr (uri->path root))) (do))
+         (answer id ABILITIES))
+        ((= method "shutdown") (set! closing true) (answer id "null"))
+        ((or (= method "textDocument/hover") (= method "textDocument/definition") (= method "textDocument/completion")
+             (= method "textDocument/documentSymbol")) (ask id method params))
+        (else (refuse id -32601 (str "unknown method " method)))))
+
+(defn handle-notification [method str, params json/JsonDoc]
+  (def doc (part params "textDocument"))
+  (def uri (.get-str doc "uri"))
+  (def key (lunula/open-key (uri->path uri)))
+  (cond ((= method "exit") (sys/exit (if closing 0 1)))
+        ((= method "textDocument/didOpen") (when (!= uri "") (open-doc uri (.get-str doc "text"))))
+        ((= method "textDocument/didChange")
+         (def changes (part params "contentChanges"))
+         (match (.get docs key)
+           ((Some d)
+            (when (> (.count changes) 0)
+              (set! d.text (.at-get-str changes (- (.count changes) 1) "text"))
+              (touch key)))
+           (None (do))))
+        ((= method "textDocument/didClose")
+         (.remove docs key)
+         (touch key)                                       ; the file on the disk counts again
+         (drop-unused))
+        ((= method "textDocument/didSave")                 ; the disk changed, so other programs can `include` this file now
+         (each [d docs.vals] (set! d.root (find-root d.path 0)) (mark-dirty d.root))
+         (drop-unused))
+        (else (do))))
+
+(defn handle-message [body str]
+  (def m (json/parse body))
+  (def id (.get-json m "id"))
+  (def method (.get-str m "method"))
+  (cond ((not (.valid? m)) (refuse "null" -32700 "this is not JSON"))
+        ((and (= method "") (or (.has m "result") (.has m "error"))) (do)) ; an answer; the server never asks
+        ((= method "") (refuse (if (= id "") "null" id) -32600 "a message needs a method"))
+        ((= id "") (handle-notification method (part m "params")))
+        (else (handle-request id method (part m "params")))))
+
+(defn main [] -> i64
+  (until-end)
+  (if closing 0 1))
+(defn until-end []
+  (while (not ended)
+    (if (and (> (.len dirty) 0) (not (input-waits?)))      ; while somebody types, only the last text matters
+        (do
+          (def root (.remove dirty 0))
+          (var used false)
+          (each [d docs.vals] (when (= d.root root) (set! used true)))
+          (when used (check-root root)))
+        (do
+          (def body (read-message))
+          (when (!= body "") (handle-message body))))))

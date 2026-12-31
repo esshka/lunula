@@ -12,6 +12,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 1 | `reader.lun` | text to S-expressions, each with file, line and column; error output |
 | 2 | `macro.lun` | the compile-time Lisp that runs macros |
 | 3 | `types.lun` | the tables above, and the typed AST (`Node`, `N-...`) |
+| 3 | `spot.lun` | only for `lunula lsp`: texts that are not saved, and what the name under the cursor means |
 | 4 | `modules.lun` | load modules, declare names, resolve names |
 | 5 | `instance.lun` | types and functions for each set of type arguments; scopes |
 | 6 | `check.lun`, `forms.lun` | S-expressions to typed AST: names, calls, methods; then the built-in forms |
@@ -150,6 +151,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |
 | `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
 | `hot` | edits to a running program |
+| `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |
 | `fuzz` | random programs with `--paranoid`: a check that was "proved" must never fire |
 
 ## The tutorial in a browser
@@ -167,6 +169,24 @@ or stage 0 and stage 1 compile the same code in different ways.
 
 The compiler keeps its state in globals, so each compilation gets a new instance of the module. That takes some milliseconds.
 
+## The editor server
+
+`lunula lsp` starts `bin/lunula-lsp`, which is `tools/lsp.lun` with the compiler as a module. [EDITORS.md](EDITORS.md) is the page for users.
+
+| File | Purpose |
+|---|---|
+| `tools/lsp.lun` | the protocol, the open files, which programs to check, and the errors |
+| `tools/lsp/names.lun` | hover, definition, symbols and completion |
+| `tools/lsp/text.lun` | lines and columns in UTF-16 units, and URIs |
+| `compiler/spot.lun` | the two questions to the checker that it needs |
+
+The compiler keeps its state in globals and works once in a process. So the server never runs it: for each check and each question it makes a
+child with `fork`, which has the texts of the editor in its memory and sends its answer through a pipe. A child that crashes gives an error
+in the editor, and the server goes on. The errors are the lines that `lunula check` prints.
+
+Most names need no help from the checker, because `resolve` finds them in the tables. Only it knows locals and the types in front of a `.`,
+so it reports those: `see-local` and `see-member`.
+
 ## How to add something
 
 **A lesson.** Write it in `docs/TUTORIAL.md`. The first lines of `web/lesson.js` list the kinds of code blocks. The `web` test runs all of them.
@@ -175,7 +195,7 @@ The compiler keeps its state in globals, so each compilation gets a new instance
 outside world through `extern`. Test it in `tests/stdlib.lun`.
 
 **A library module.** Create `std/name.lun`. It loads at the first use of `name/...`, with no registration.
-Add the name to the list in `docs/LANGUAGE.md`, and each file to the list in `tools/web.lun`. For a large module, put parts in `std/name/` and `include`
+Add the name to the lists in `docs/LANGUAGE.md` and `tools/lsp/names.lun`, and each file to the list in `tools/web.lun`. For a large module, put parts in `std/name/` and `include`
 them, as `std/lisp.lun` does.
 
 **A macro for everyone.** Add a `defmacro` to `std/core.lun`, and its name to the lists in `web/syntax.js`, which color and indent code. If it takes a body, also to `FM-BODY` in `fmt.lun`. First ask if a function is sufficient.

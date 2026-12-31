@@ -272,6 +272,7 @@
   (.push (.locals f) (new-local name t mut false (.line e)))
   (def id (- (.len (.locals f)) 1))
   (scope-push name id c-fn)
+  (see-local e c-fn id)
   id)
 (defn scope-push [name str, id i64, fi i64] (.push c-sn name) (.push c-si id) (.push c-sf fi))
 (defn scope-pop [mark i64] (.truncate c-sn mark) (.truncate c-si mark) (.truncate c-sf mark))
@@ -296,6 +297,7 @@
   (- (.len (.locals f)) 1))
 
 (defn local-node [si i64, e Sexp] -> Node
+  (see-local e (at c-sf si) (at c-si si))
   (def id (capture c-fn (at c-sf si) (at c-si si)))
   (def n (node N-LOCAL (.ty (at (.locals (at g-fns c-fn)) id)) e))
   (set! (.x n) id)

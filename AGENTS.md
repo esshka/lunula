@@ -6,7 +6,7 @@ recipe for each kind of extension.
 ## Commands
 
 ```sh
-make                          # build bin/lunula, bin/lisp, bin/lunula-hot (about 10 s)
+make                          # build bin/lunula, bin/lisp, bin/lunula-hot, bin/lunula-lsp (about 10 s)
 make test                     # all test groups in parallel (about 20 s)
 tests/all.sh soundness wasm   # only these; the top of the file lists all groups
 make fuzz N=10000             # longer verifier fuzzing

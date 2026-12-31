@@ -48,7 +48,7 @@
                   (err (.sx (at g-defs d)) "invalid_drop" "drop must be (defn drop [self] ...)"))))
             (inc! t)))))
 
-(defn check-program [path str, src str, lib str] -> i64
+(defn load-program [path str, src str, lib str] -> i64       ; declares all names; returns the module of `path`, or -1
   (set! c-lib lib)
   (types-init) (ct-init) (check-init)
   (when (< (load-module (str lib "/std/core.lun") "core" true g-nosx) 0) (return -1))
@@ -56,6 +56,11 @@
   (def m (- (.len g-mods) 1))
   (.put g-modkey path m)
   (declare-all (read-source path src) m)
+  m)
+
+(defn check-program [path str, src str, lib str] -> i64
+  (def m (load-program path src lib))
+  (when (< m 0) (return -1))
   (var d 0)
   (while (< d (.len g-defs))                               ; everything in user modules is checked
     (def df (at g-defs d))

@@ -1,0 +1,79 @@
+;; text.lun — places and file names. The compiler counts lines and characters from 1; an editor counts from 0, and in UTF-16
+;; units: a character above U+FFFF has 2. An editor names a file with a URI.
+
+(defn line-at [text str, line i64] -> str                  ; line counts from 0
+  (var a 0)
+  (for [i 0 line]
+    (def e (core/find-byte (core/cstr text) a (.len text) 10))
+    (when (= e (.len text)) (return ""))
+    (set! a (+ e 1)))
+  (str/slice text a (core/find-byte (core/cstr text) a (.len text) 10)))
+
+(defn starts-char? [b i64] -> bool (!= (bit-and b 192) 128)) ; the first byte of a UTF-8 character?
+(defn valid-utf8 [s str] -> str                            ; a file can have other bytes, but a message to the editor must not
+  (def sb (new StringBuilder))
+  (var i 0)
+  (while (< i (.len s))
+    (def b (at s i))
+    (def n (cond ((< b 128) 1) ((and (>= b 194) (< b 224)) 2) ((and (>= b 224) (< b 240)) 3) ((and (>= b 240) (< b 245)) 4) (else 0)))
+    (var good (> n 0))
+    (for [k 1 n] (when (starts-char? (str/byte-at s (+ i k))) (set! good false)))
+    (.push sb (if good (str/slice s i (+ i n)) "?"))
+    (+= i (if good n 1)))
+  (.finish sb))
+(defn units [s str, bytes i64] -> i64                      ; UTF-16 units in the first bytes of s
+  (var n 0)
+  (for [i 0 (min bytes (.len s))]
+    (def b (str/byte-at s i))
+    (when (starts-char? b) (+= n (if (>= b 240) 2 1))))
+  n)
+(defn byte-of-unit [s str, unit i64] -> i64
+  (var i 0)
+  (while (and (< i (.len s)) (or (< (units s i) unit) (not (starts-char? (str/byte-at s i))))) (inc! i))
+  i)
+(defn byte-of-col [s str, col i64] -> i64                  ; col counts characters from 1
+  (var i 0) (var left (- col 1))
+  (while (and (< i (.len s)) (or (> left 0) (not (starts-char? (str/byte-at s i)))))
+    (when (starts-char? (str/byte-at s i)) (dec! left))
+    (inc! i))
+  i)
+
+(defn position [line i64, unit i64] -> str (str "{\"line\":" line ",\"character\":" unit "}"))
+(defn range-json [l0 i64, u0 i64, l1 i64, u1 i64] -> str (str "{\"start\":" (position l0 u0) ",\"end\":" (position l1 u1) "}"))
+(defn range-in [l str, line i64, from i64, to i64] -> str  ; bytes from..to of the line l, which has the number `line`
+  (range-json line (units l from) line (units l to)))
+
+;; --- names of files
+
+(defn tidy [path str] -> str                               ; /a/./b/../c is /a/c
+  (def out (new (Vec str)))
+  (each [p (str/split path \/)]
+    (cond ((or (= p "") (= p ".")) (do))
+          ((and (= p "..") (> (.len out) 0) (!= (.last out) "..")) (.pop out) (do))
+          (else (.push out p))))
+  (str (if (str/starts-with path "/") "/" "") (str/join out "/")))
+
+(defn hex-digit [c i64] -> i64
+  (cond ((and (>= c \0) (<= c \9)) (- c \0)) ((and (>= c \a) (<= c \f)) (- c 87)) ((and (>= c \A) (<= c \F)) (- c 55)) (else -1)))
+(defn uri->path [uri str] -> str                           ; a document that is not a file keeps its URI as its name
+  (unless (str/starts-with uri "file://") (return uri))
+  (def s (str/slice uri 7 (.len uri)))
+  (def sb (new StringBuilder))
+  (var i (max 0 (str/index-of s "/")))                     ; after the name of the host
+  (while (< i (.len s))
+    (def h (hex-digit (str/byte-at s (+ i 1)))) (def l (hex-digit (str/byte-at s (+ i 2))))
+    (if (and (= (at s i) \%) (>= h 0) (>= l 0))
+        (do (.push-byte sb (+ (* h 16) l)) (+= i 3))
+        (do (.push-byte sb (at s i)) (inc! i))))
+  (.finish sb))
+(defn path->uri [path str] -> str
+  (unless (str/starts-with path "/") (return path))
+  (def sb (new StringBuilder))
+  (.push sb "file://")
+  (for [i 0 (.len path)]
+    (def c (at path i))
+    (if (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z)) (and (>= c \0) (<= c \9)) (str/contains "/-._~" (str/slice path i (+ i 1))))
+        (.push-byte sb c)
+        (do (.push sb "%")
+            (each [d [(bit-and (>> c 4) 15) (bit-and c 15)]] (.push-byte sb (at "0123456789ABCDEF" d))))))
+  (.finish sb))

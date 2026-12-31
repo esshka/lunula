@@ -18,6 +18,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `if-target` also knows `darwin` and `linux`.
 - `extern` can name a shared library: `(extern f [i64] -> i64 :from "libname")`. The first call loads it, and the message has both names
   if the library or the function is missing. `lunula audit` lists the libraries of a program.
+- `lunula lsp` is a language server. An editor shows the errors of the checker and the prover after each change, goes to definitions, shows types
+  and contracts, lists the names of a file, and completes `module/name`. [Lunula in your editor](docs/EDITORS.md) has the steps for Neovim and VS Code.
+- `(.get-json doc "key")` of `std/json` gives a value inside a document as JSON text, for `json/parse`.
 
 ### Changed
 

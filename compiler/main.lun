@@ -3,6 +3,7 @@
 (include "reader.lun")
 (include "macro.lun")
 (include "types.lun")
+(include "spot.lun")
 (include "modules.lun")
 (include "instance.lun")
 (include "check.lun")
@@ -99,12 +100,13 @@
   (println "  lunula expand <file.lun>            print the program after macro expansion")
   (println "  lunula emit-llvm <in> <out.ll>      write LLVM IR")
   (println "  lunula repl                         interactive session")
+  (println "  lunula lsp                          language server for editors, on stdin and stdout")
   (println "  lunula --version"))
 
 ;; parse, check, verify. Returns false if anything was wrong.
 (defn front [path str, full bool] -> bool
-  (unless (fs/exists path) (eprintln "lunula: cannot read " path) (return false))
-  (check-program path (fs/read-text path) (find-home))
+  (unless (or (in-editor path) (fs/exists path)) (eprintln "lunula: cannot read " path) (return false))
+  (check-program path (file-text path) (find-home))
   (when (> g-errors 0) (return false))
   (for [i 0 (.len g-fns)] (check-moves i))
   (find-names)
@@ -441,6 +443,12 @@
     (while (= (fs/read-text path) old) (when (!= (sys/exec "sleep 0.1") 0) (return 1))))
   0)
 
+(defn cmd-lsp [] -> i64
+  (def home (fs/real-path (find-home)))                    ; the server goes to the folder of the project
+  (def bin (str home "/bin/lunula-lsp"))
+  (unless (fs/exists bin) (eprintln "lunula: " bin " is missing; run boot/bootstrap.sh") (return 1))
+  (sys/exec (str "LUNULA_HOME=" (quote-arg home) " exec " (quote-arg bin))))
+
 (defn main [] -> i64
   (set! g-host (sys/host))
   (def argc (sys/argc))
@@ -453,6 +461,7 @@
     ((or (= cmd "--version") (= cmd "-V") (= cmd "version")) (println VERSION) 0)
     ((or (= cmd "--help") (= cmd "-h") (= cmd "help")) (usage) 0)
     ((= cmd "repl") (cmd-repl))
+    ((= cmd "lsp") (cmd-lsp))
     ((= cmd "build") (cmd-build))
     ((< argc 3) (eprintln "lunula " cmd ": missing input file (see lunula help)") 1)
     ((= cmd "run") (cmd-run a))

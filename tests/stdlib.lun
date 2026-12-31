@@ -111,6 +111,10 @@
   (assert= (.count o) 3)
   (assert= (.get-i64 o "debt" 0) -350)
   (assert= (.get-str o "name") "Bob")
+  (def nest (json/parse "{\"a\": {\"b\":[1, \"]\"]} ,\"c\":null}"))
+  (assert= (.get-json nest "a") "{\"b\":[1, \"]\"]}")
+  (assert= (.at-str (json/parse (.get-json (json/parse (.get-json nest "a")) "b")) 1) "]")
+  (assert (and (= (.get-json nest "c") "null") (= (.get-json nest "x") "")))
   (assert= (json/quote-str "a\"b\n") "\"a\\\"b\\n\""))
 
 (defn test-fs []

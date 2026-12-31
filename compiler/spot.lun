@@ -1,0 +1,29 @@
+;; spot.lun — what the editor server (tools/lsp.lun) needs from the checker: files that are not saved yet, and what the
+;; name under the cursor means. Without the server, nothing here does anything.
+
+(var g-editing false)
+(var g-open (new (Map str str)))    ; open-key -> the text in the editor
+(defn open-key [path str] -> str    ; one name for each file, also behind `..` and symlinks
+  (def r (fs/real-path path))
+  (if (= r "") path r))
+(defn in-editor [path str] -> bool (and g-editing (.has g-open (open-key path))))
+(defn file-text [path str] -> str
+  (if (in-editor path) (.get-or g-open (open-key path) "") (fs/read-text path)))
+
+;; The question: the open-key of the file, the place and the text of the name, and the byte in it where the cursor is.
+(var q-file "") (var q-line -1) (var q-col 0) (var q-name "") (var q-at 0)
+;; The answer. Only the checker knows these two; `resolve` finds all other names.
+(def Q-LOCAL 1) (def Q-MEMBER 2)
+(var q-kind 0) (var q-fn 0) (var q-local 0)                ; local number q-local of the function q-fn
+(var q-ty 0) (var q-part "")                               ; the field, method or variant q-part of the type q-ty
+
+(defn seen-at [e Sexp, from i64, to i64] -> bool           ; is the cursor on these bytes of the name e?
+  (and (= (.line e) q-line) (= (.col e) q-col) (= q-kind 0) (<= from q-at) (<= q-at to)
+       (= (.s e) q-name) (= (open-key (at g-files (.file e))) q-file)))
+(defn see-local [e Sexp, fi i64, id i64]                   ; e can go on with fields: a.b.c
+  (when (= (.line e) q-line)
+    (var n 1)
+    (while (and (< n (str/len (.s e))) (!= (str/byte-at (.s e) n) 46)) (inc! n))
+    (when (seen-at e 0 n) (set! q-kind Q-LOCAL) (set! q-fn fi) (set! q-local id))))
+(defn see-member [e Sexp, from i64, to i64, t i64]
+  (when (seen-at e from to) (set! q-kind Q-MEMBER) (set! q-ty t) (set! q-part (str/slice (.s e) from to))))

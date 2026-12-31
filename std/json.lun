@@ -182,6 +182,9 @@
   (defn get-i64 [self, key str, d i64] -> i64 (int-at self.src (.find self key) d))
   (defn get-f64 [self, key str, d f64] -> f64 (float-at self.src (.find self key) d))
   (defn get-str [self, key str] -> str (str-at self.src (.find self key)))
+  (defn get-json [self, key str] -> str                    ; any value as JSON text, for `parse`; "" if absent
+    (def v (.find self key))
+    (if (< v 0) (core/str-alloc 0) (str/slice self.src v (skip self.src v))))
   (defn at-i64 [self, i i64, d i64] -> i64 (int-at self.src (.elem self i) d))
   (defn at-str [self, i i64] -> str (str-at self.src (.elem self i)))
   (defn at-get-i64 [self, i i64, key str, d i64] -> i64

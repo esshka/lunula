@@ -69,7 +69,7 @@ The tests also need `clang`, and `node` 20 or later.
 Lunula is tested on macOS (Apple silicon) and Linux (x86-64 and arm64).
 
 ```sh
-make                                 # builds bin/lunula, bin/lisp and bin/lunula-hot
+make                                 # builds bin/lunula, bin/lisp, bin/lunula-hot and bin/lunula-lsp
 bin/lunula run examples/hello.lun
 bin/lunula repl
 ```
@@ -106,6 +106,7 @@ python3 -m http.server -d build/web 8000      # then open http://localhost:8000
 | `lunula audit f.lun` | declared and real capabilities of each function, and the shared libraries |
 | `lunula expand f.lun` | the code after macros |
 | `lunula repl` | interactive session, compiles each line |
+| `lunula lsp` | errors, types, definitions and completion in [your editor](docs/EDITORS.md) |
 | `lisp`, `lisp --watch f.scm` | REPL and hot reload for the embedded [dynamic Lisp](docs/LISP.md) |
 
 ## Learn by example
@@ -147,7 +148,7 @@ the real compiler, and the result compiles itself again. The build fails if the 
 | `compiler/` | reader, macros, type checker, ownership, verifier, MIR, and the code generators |
 | `std/` | the library, all in Lunula; `core.lun` is always loaded, the rest on first use |
 | `boot/` | the build from source |
-| `tools/` | `bin/lisp`, `bin/lunula-hot`, the runner behind `lunula watch`, and the compiler for the browser |
+| `tools/` | `bin/lisp`, `bin/lunula-hot`, the runner behind `lunula watch`, `bin/lunula-lsp`, the server behind `lunula lsp`, and the compiler for the browser |
 | `examples/`, `tests/`, `bench/`, `web/` | programs, test groups, benchmarks, the tutorial for the browser |
 
 ## Speed
@@ -181,7 +182,7 @@ Lunula is at version 0.5. The language can still change. Know these limits befor
 - Values that own each other in a circle are never released, as with `Rc` in Rust. Use a `weak` reference for the way back.
 - Programs are single-threaded.
 - `std/net` has plain TCP and no TLS.
-- There is no debugger information, no editor server, and no package manager.
+- There is no debugger information and no package manager.
 - Native builds on x86-64 need `clang` on the machine that compiles.
 
 The [roadmap](docs/ROADMAP.md) shows what comes next.
@@ -199,6 +200,7 @@ make bench-rust                      # compare them with Rust (needs rustc)
 | Document | Contents |
 |---|---|
 | [Language](docs/LANGUAGE.md) | the full language |
+| [Editors](docs/EDITORS.md) | how to connect Neovim, VS Code and others |
 | [Error codes](docs/ERRORS.md) | what each error means, and how to fix it |
 | [Dynamic Lisp](docs/LISP.md) | `std/lisp`, for scripts and live code |
 | [Architecture](docs/ARCHITECTURE.md) | how the compiler works, and how to extend it |

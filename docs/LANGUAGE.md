@@ -377,6 +377,9 @@ program that uses one does not compile.
 
 When `t` goes away, also after an early `return`, and when the program ends or panics, the terminal gets its old mode back.
 
+A JSON document gives values by name, such as `(.get-str doc "name")`. For an object or an array inside it, `(json/parse (.get-json doc "tags"))`
+makes a document of its own.
+
 ## Hot reload
 
 `lunula watch app.lun` compiles the program, runs it, and swaps new code into the running process each

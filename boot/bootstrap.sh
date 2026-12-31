@@ -27,5 +27,6 @@ cmp "$a" "$b" || { echo "bootstrap: stage 1 and stage 2 differ" >&2; exit 1; }
 rm -f bin/lunula; cp build/stage1 bin/lunula
 bin/lunula build tools/lisp.lun -o bin/lisp
 bin/lunula build tools/hot.lun -o bin/lunula-hot
+bin/lunula build tools/lsp.lun -o bin/lunula-lsp
 echo "fixed point: stage 1 == stage 2 ($(wc -c < "$a" | tr -d ' ') $what)"
-echo "built bin/lunula, bin/lisp and bin/lunula-hot"
+echo "built bin/lunula, bin/lisp, bin/lunula-hot and bin/lunula-lsp"

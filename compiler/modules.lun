@@ -50,7 +50,7 @@
   (.push g-mods (Mod :name uniq :dir (dir-of path) :std std :alias (new (Map str i64)) :names (new (Map str str))))
   (def m (- (.len g-mods) 1))
   (.put g-modkey path m)
-  (declare-all (read-source path (fs/read-text path)) m)
+  (declare-all (read-source path (file-text path)) m)
   m)
 
 (defn in-std [name str] -> bool (not (str/contains name ".."))) ; `std/../x` is a user file and gets no trust
@@ -119,7 +119,7 @@
     ((= h "include")
      (def p (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))))
      (if (fs/exists p)
-         (declare-all (read-source p (fs/read-text p)) m)
+         (declare-all (read-source p (file-text p)) m)
          (err e "module_not_found" (str "cannot find " p))))
     ((= h "defmacro")
      (when (< n 4) (err e "syntax" "expected (defmacro name [args] body)") (return))
