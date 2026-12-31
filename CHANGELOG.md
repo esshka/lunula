@@ -21,12 +21,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `lunula lsp` is a language server. An editor shows the errors of the checker and the prover after each change, goes to definitions, shows types
   and contracts, lists the names of a file, and completes `module/name`. [Lunula in your editor](docs/EDITORS.md) has the steps for Neovim and VS Code.
 - `(.get-json doc "key")` of `std/json` gives a value inside a document as JSON text, for `json/parse`.
+- `std/net` can be a server: `net/listen` and `net/accept`. Port 0 takes a free port, and `net/port` gives its number. The host that you give
+  says who can connect: `"127.0.0.1"` is only this computer. `examples/server.lun` serves a page.
+- Unix sockets: `net/listen-unix` and `net/connect-unix`.
+- `net/recv-exact` reads exactly `n` bytes, or says that the connection ended.
+- A new capability, `net/Listen`. A function with only `net/Connect` cannot open a port.
 
 ### Changed
 
 - An `extern` that the program uses can have only `:from "library"` after its types. Other text there is the error `syntax`; before, it was ignored.
 - A program can have 55 capabilities and operations of effects of its own. Before, it was 56.
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
+
+### Fixed
+
+- `net/send` to a peer that is gone returns `false`. Before, it could stop the program with SIGPIPE.
+- On Linux, `net/connect` with a port above 65535 connected to a different port. Now it returns -1.
 
 ## [0.5.0] - 2026-12-31
 

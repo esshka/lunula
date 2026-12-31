@@ -223,6 +223,13 @@
     (rejects "cap4" "(defstruct Disk [path str]) (impl Disk (defn size [self] -> i64 (str/len (fs/read-text self.path)))) (defn f [d Disk] -> i64 :with [pure] (.size d)) (defn main [] (println (f (Disk \"/etc/hosts\"))))" "capability_violation")
     (rejects "cap5" "(defn twice [f (fn [i64] i64), x i64] -> i64 :with [pure] (f (f x))) (defn main [] (println (twice (fn [x i64] -> i64 (+ x 1)) 1)))" "capability_violation")
     (rejects "cap6" "(extern getppid [] -> i32) (defn f [] -> i64 :with [sys/Exec] (getppid)) (defn main [] (println (f)))" "capability_violation")
+    ;; who may only connect cannot open a port
+    (each [i c ["(net/listen \"127.0.0.1\" 0)" "(net/listen-unix \"/tmp/lunula-never\")" "(net/accept 3)" "(net/port 3)"]]
+      (rejects (str "listen" i) (str "(defn f [] :with [net/Connect] (ignore " c ")) (defn main [] (f))") "capability_violation"))
+    (each [i c ["(net/open-tcp \"127.0.0.1\" 0 true)" "(net/bind 3 (raw/null) 0)" "(net/c-listen 3 1)"]]
+      (rejects (str "listen-p" i) (str "(defn main [] (ignore " c "))") "private_symbol"))
+    (rejects "listen-c" "(defn f [] -> i64 :with [net/Listen] (net/connect \"127.0.0.1\" 1)) (defn main [] (println (f)))" "capability_violation")
+    (check! (= (sh (str CC " audit " (src "listen-a" "(defn f [] :with [net/Listen] (ignore (net/listen \"127.0.0.1\" 0))) (defn main [] (f))") " | grep -q 'whole program: net/Listen$'")) 0) "audit names net/Listen")
     (check! (= (sh (str CC " check " (src "cap7" "(defn save [s str] -> bool :with [fs/Write] (fs/write-text \"/tmp/lunula-never\" s)) (defn both [] -> bool :with [fs/Read fs/Write] (save (fs/read-text \"/etc/hosts\"))) (defn main [] (println (both)))") " >/dev/null")) 0) "cap7: what a function declares, it may do")
     (rejects "cap8" "(defn key [] -> Bytes :with [pure] (crypto/random-bytes 32)) (defn main [] (println (.len (key))))" "capability_violation")
     (prints "cap9" "(defn key [] -> Bytes :with [sys/Random] (crypto/random-bytes 32)) (defn main [] (println (.len (key))))" "32")

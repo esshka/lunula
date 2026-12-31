@@ -1,34 +1,98 @@
-;; net — blocking TCP client sockets. No TLS.
+;; net — blocking TCP and Unix sockets, client and server. No TLS.
+;; A socket is a number. Each function that can fail with a reason gives it in a Result.
 (extern getaddrinfo [Ptr Ptr Ptr Ptr] -> i32)
 (extern freeaddrinfo [Ptr])
+(extern gai_strerror [i32] -> Ptr)
 (extern socket [i32 i32 i32] -> i32)
+(extern setsockopt [i32 i32 i32 Ptr i32] -> i32)
+(extern getsockname [i32 Ptr Ptr] -> i32)
+(extern bind [i32 Ptr i32] -> i32)
+(extern (c-listen "listen") [i32 i32] -> i32)
+(extern (c-accept "accept") [i32 Ptr Ptr] -> i32)
 (extern (c-connect "connect") [i32 Ptr i32] -> i32)
 (extern (c-send "send") [i32 Ptr i64 i32] -> i64)
 (extern (c-recv "recv") [i32 Ptr i64 i32] -> i64)
 (extern (c-close "close") [i32] -> i32)
+(extern __error [] -> Ptr)                                 ; the place of errno on macOS
+(extern __errno_location [] -> Ptr)                        ; and on Linux
+(extern strerror [i32] -> Ptr)
 
-(defn connect [host str, port i64] -> i64 :performs [net/Connect]   ; socket, or -1
+(def MAC (if-target darwin true false))                    ; macOS and Linux have different constants and socket addresses
+
+(defn- errno [] -> i64 :performs [] (raw/load32 (if-target darwin (__error) (__errno_location)) 0))
+(defn- reason [] -> str :performs [] (sys/from-c (strerror (errno))))
+
+;; a socket that listens at this address, or that is connected to it
+(defn- open-at [family i64, addr Ptr, size i64, serve bool] -> (Result i64 str)
+  (def fd (socket family 1 0))
+  (when (< fd 0) (return (Err (reason))))
+  (def yes (Bytes/zeroed 4))
+  (set! (at yes 0) 1)
+  (when serve                                              ; SO_REUSEADDR: a server can start again at once with the same port
+    (if MAC (setsockopt fd 65535 4 (.data yes) 4) (setsockopt fd 1 2 (.data yes) 4)))
+  (def done (if serve
+                (and (= (bind fd addr size) 0) (= (c-listen fd 128) 0))
+                (= (c-connect fd addr size) 0)))
+  (when done (return (Ok fd)))
+  (def why (reason))                                       ; before `close` changes it
+  (c-close fd)
+  (Err why))
+
+(defn- open-tcp [host str, port i64, serve bool] -> (Result i64 str)
+  (when (or (< port 0) (> port 65535)) (return (Err "a port is a number from 0 to 65535")))
   (def res (Bytes/zeroed 8))
   (def service (str port))
-  (when (!= (getaddrinfo (core/cstr host) (core/cstr service) (raw/null) (.data res)) 0) (return -1))
+  (def bad (getaddrinfo (core/cstr host) (core/cstr service) (raw/null) (.data res)))
+  (when (!= bad 0) (return (Err (sys/from-c (gai_strerror bad)))))
   (def list (raw/load Ptr (.data res) 0))
-  (var a list) (var fd -1)
-  (while (!= a (raw/null))
-    ;; ai_addr sits at 24 on Linux and 32 on macOS, where 24 is a null ai_canonname
-    (def p24 (raw/load Ptr a 24))
-    (def addr (if (= p24 (raw/null)) (raw/load Ptr a 32) p24))
-    (set! fd (socket (raw/load32 a 4) 1 0))
-    (when (>= fd 0)
-      (when (= (c-connect fd addr (raw/load32 a 16)) 0) (break))
-      (c-close fd)
-      (set! fd -1))
+  (var a list) (var out (the (Result i64 str) (Err "no address")))
+  (while (and (!= a (raw/null)) (not (.ok? out)))
+    ;; ai_addr sits at 24 on Linux and 32 on macOS
+    (set! out (open-at (raw/load32 a 4) (raw/load Ptr a (if MAC 32 24)) (raw/load32 a 16) serve))
     (set! a (raw/load Ptr a 40)))
   (freeaddrinfo list)
-  fd)
-(defn send [fd i64, s str] -> bool :performs [net/Connect]
+  out)
+
+(defn- open-unix [path str, serve bool] -> (Result i64 str)
+  (def n (.len path))
+  (def room (if MAC 104 108))                              ; a NUL would cut the path, or name a socket outside of the file system
+  (when (or (= n 0) (>= n room) (< (core/find-byte (core/cstr path) 0 n 0) n))
+    (return (Err (str "a socket path has 1 to " (- room 1) " bytes, and no byte 0"))))
+  (def addr (Bytes/zeroed (+ n 3)))                        ; the family, AF_UNIX = 1, is one byte after a length on macOS, and two bytes on Linux
+  (if MAC (do (set! (at addr 0) (+ n 3)) (set! (at addr 1) 1)) (set! (at addr 0) 1))
+  (raw/copy (raw/add (.data addr) 2) (core/cstr path) n)
+  (open-at 1 (.data addr) (+ n 3) serve))
+
+(defn- explain [r (Result i64 str), what str] -> (Result i64 str)
+  (match r ((Ok fd) (Ok fd)) ((Err why) (Err (str "cannot " what ": " why)))))
+
+;; The host says who can connect: "127.0.0.1" only programs on this computer, "0.0.0.0" or "::" everybody. Port 0 takes a free one.
+(defn listen [host str, port i64] -> (Result i64 str) :performs [net/Listen]
+  (explain (open-tcp host port true) (str "listen on " host " port " port)))
+(defn listen-unix [path str] -> (Result i64 str) :performs [net/Listen] ; makes the file `path`, which must not exist, and never removes it
+  (explain (open-unix path true) (str "listen on " path)))
+(defn port [fd i64] -> (Option i64) :performs [net/Listen] ; of a TCP socket
+  (def b (Bytes/zeroed 128))
+  (def size (Bytes/zeroed 4))
+  (set! (at size 0) 128)
+  (when (!= (getsockname fd (.data b) (.data size)) 0) (return None))
+  (if (= (at b (if MAC 1 0)) 1) None (Some (+ (* (at b 2) 256) (at b 3)))))
+(defn accept [fd i64] -> (Result i64 str) :performs [net/Listen] ; waits for the next client
+  (while true
+    (def c (c-accept fd (raw/null) (raw/null)))
+    (when (>= c 0) (return (Ok c)))
+    (when (!= (errno) (if MAC 53 103))                     ; ECONNABORTED: this client is gone already, so wait for the next one
+      (return (Err (str "cannot accept: " (reason)))))))
+
+(defn connect [host str, port i64] -> i64 :performs [net/Connect] ; socket, or -1
+  (.or-else (open-tcp host port false) -1))
+(defn connect-unix [path str] -> (Result i64 str) :performs [net/Connect]
+  (explain (open-unix path false) (str "connect to " path)))
+(defn send [fd i64, s str] -> bool :performs [net/Connect] ; false if the peer is gone
   (var off 0)
   (while (< off (.len s))
-    (def k (c-send fd (raw/add (core/cstr s) off) (- (.len s) off) 0))
+    ;; MSG_NOSIGNAL: without it, a peer that is gone stops this program with SIGPIPE
+    (def k (c-send fd (raw/add (core/cstr s) off) (- (.len s) off) (if MAC 524288 16384)))
     (when (<= k 0) (return false))
     (+= off k))
   true)
@@ -37,4 +101,15 @@
   (def k (c-recv fd (.data b) (if (> max 0) max 1) 0))
   (when (> k 0) (set! (.len b) k))
   b)
+(defn recv-exact [fd i64, n i64] -> (Result Bytes str) :performs [net/Connect] ; n bytes, or an error if the connection ends before
+  (when (< n 0) (return (Err (str "cannot receive " n " bytes"))))
+  (def b (new Bytes))
+  (while (< (.len b) n)
+    (def want (min (- n (.len b)) 65536))                  ; the peer often sends n, so take memory only for bytes that arrive
+    (.reserve b want)
+    (def k (c-recv fd (raw/add (.data b) (.len b)) want 0))
+    (when (< k 0) (return (Err (str "cannot receive: " (reason)))))
+    (when (= k 0) (return (Err (str "the connection ended after " (.len b) " of " n " bytes"))))
+    (set! (.len b) (+ (.len b) k)))
+  (Ok b))
 (defn close [fd i64] :performs [net/Connect] (c-close fd) (do))

@@ -552,7 +552,7 @@ All `defcap` and `defeffect` forms of a program together can have 55 operations.
 
 ### `unknown_capability`
 
-The names are `pure`, `fs/Read`, `fs/Write`, `sys/Exec`, `sys/Args`, `sys/Random`, `net/Connect` and `ffi/Raw`. Upper and lower case matter.
+The names are `pure`, `fs/Read`, `fs/Write`, `sys/Exec`, `sys/Args`, `sys/Random`, `net/Connect`, `net/Listen` and `ffi/Raw`. Upper and lower case matter.
 
 ```lisp
 (defn config [] -> str :with [fs/read] (fs/read-text "app.conf"))

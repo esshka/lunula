@@ -33,7 +33,7 @@ source. The [changelog](../CHANGELOG.md) has the list. The tools for editors mov
 | Highlighting for editors | VS Code, Vim and Emacs show `.lun` files in color, with the words of `web/syntax.js` |
 | Debugger information | `lldb` stops at a line of a `.lun` file and shows integer locals |
 | Packages | a program can use a library from a git address with a fixed version |
-| Server sockets | `std/net` can listen, and an example serves a page |
+| Server sockets | done: `std/net` can listen, and [an example](../examples/server.lun) serves a page |
 | HTTPS | `std/net` reaches an `https://` address; choose first: system library or own code |
 | Separate compilation | a small edit in a large program does not compile everything again |
 

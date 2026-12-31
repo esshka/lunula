@@ -68,7 +68,10 @@ t_loops() {
   [ -z "$OWN" ] || python3 tests/loops.py "${LOOPS:-30}"; ok $? "loops that our optimizer changes, against LLVM without optimization"
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }
-t_net() { python3 tests/net.py; ok $? "std/net against a local server"; }
+t_net() {
+  for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/sockets.lun > "$T/net" 2>&1; r=$?; [ $r = 0 ] || cat "$T/net"; ok $r "sockets that listen, accept and end, with the backend $b"; done
+  python3 tests/net.py; ok $? "std/net: a client, a server, and both together"
+}
 t_crypto() {
   for b in $OWN llvm; do
     LUNULA_BACKEND=$b LUNULA_HEAP=check $L run tests/crypto.lun > /dev/null; ok $? "std/crypto with the vectors of the RFCs, with the backend $b"

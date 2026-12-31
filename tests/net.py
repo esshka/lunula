@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""std/net: fetch from a local web server, then from a port nobody listens on."""
-import http.server, subprocess, sys, threading
+"""std/net: fetch from a web server of Python, and from a port nobody listens on; a server and a client in Lunula; the example."""
+import http.client, http.server, socket, subprocess, sys, tempfile, threading
 
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(s): s.send_response(200); s.end_headers(); s.wfile.write(b'x' * 10000)   # needs several recv calls
@@ -15,4 +15,31 @@ srv.shutdown(); srv.server_close()
 down = fetch(srv.server_port)
 ok = up.startswith('HTTP/1.0 200 OK (10') and down.startswith('no connection')
 if not ok: print('up:', up, 'down:', down)
+
+def server(*args):
+    """start a server in Lunula; returns it and its first line, the address"""
+    p = subprocess.Popen(args, stdout=subprocess.PIPE, text=True)
+    return p, p.stdout.readline().strip()
+
+with tempfile.TemporaryDirectory(dir='/tmp') as d:        # a socket path is short, and TMPDIR on macOS is not
+    build = lambda src: subprocess.run(['bin/lunula', 'build', src, '-o', f'{d}/p'], check=True)
+    build('tests/sockets.lun')
+    for where in [], [f'{d}/s']:                           # TCP, then a Unix socket
+        p, to = server(f'{d}/p', 'serve', *where)
+        try:
+            talk = subprocess.run([f'{d}/p', 'talk', to], capture_output=True, text=True, timeout=60).stdout.split('\n')
+            served = p.communicate(timeout=60)[0]
+        finally: p.kill()
+        if len(talk) != 4 or talk[0] != 'you said hello' or len(talk[1]) != 9009 or talk[2] != 'you said stop' or served != '4 clients\n' or p.returncode:
+            ok = False; print('server and client', where, talk, served, p.returncode)
+    build('examples/server.lun')
+    p, url = server(f'{d}/p')
+    try:
+        host = url.removeprefix('http://')
+        def get(path):
+            c = http.client.HTTPConnection(host, timeout=60); c.request('GET', path); r = c.getresponse(); return r.status, r.read()
+        socket.create_connection(('127.0.0.1', int(host.split(':')[1]))).close()   # a client that asks nothing
+        got = get('/'), get('/nope'), get('/')
+    finally: p.kill(); p.wait()
+    if [s for s, _ in got] != [200, 404, 200] or not got[2][1].endswith(b'number 2</p>'): ok = False; print('examples/server.lun:', url, got)
 sys.exit(not ok)

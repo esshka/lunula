@@ -160,7 +160,7 @@ strict mode. Still checked while running: `assert`, `panic`, `(.pop heap)`, aren
 
 ## Capabilities
 
-`:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args sys/Random net/Connect ffi/Raw` limits what a
+`:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args sys/Random net/Connect net/Listen ffi/Raw` limits what a
 function may reach, including through everything it calls. Calling an unknown function
 value counts as unknown and is refused. A `drop` counts where a value is released, and each use of a
 `Ptr` needs `ffi/Raw`. Printing and reading the clock are always allowed. A
@@ -380,6 +380,40 @@ When `t` goes away, also after an early `return`, and when the program ends or p
 A JSON document gives values by name, such as `(.get-str doc "name")`. For an object or an array inside it, `(json/parse (.get-json doc "tags"))`
 makes a document of its own.
 
+## Network
+
+`std/net` has blocking sockets: TCP, and Unix sockets, which connect programs on one computer through a file. A socket is a number.
+
+```lisp
+(defn serve-once [] -> (Result i64 str) :with [net/Listen net/Connect]
+  (def server (try! (net/listen "127.0.0.1" 0)))   ; port 0: the system takes a free one
+  (println (.or-else (net/port server) 0))         ; its number
+  (def client (try! (net/accept server)))          ; waits for a client
+  (def size (try! (net/recv-exact client 4)))      ; exactly 4 bytes, or an Err
+  (net/send client "thanks")                       ; false if the client is gone
+  (net/close client) (net/close server)
+  (Ok size.len))
+```
+
+| Function | Result | Needs |
+|---|---|---|
+| `(net/listen host port)`, `(net/listen-unix path)` | `(Result i64 str)`: a socket that listens | `net/Listen` |
+| `(net/accept socket)` | `(Result i64 str)`: the connection to the next client | `net/Listen` |
+| `(net/port socket)` | `(Option i64)`: the port of a TCP socket | `net/Listen` |
+| `(net/connect host port)` | `i64`: a connection, or -1 | `net/Connect` |
+| `(net/connect-unix path)` | `(Result i64 str)`: a connection | `net/Connect` |
+| `(net/send socket s)` | `bool`: false if the peer is gone | `net/Connect` |
+| `(net/recv socket max)` | `Bytes`: what is there, at most `max` bytes; empty at the end of the connection | `net/Connect` |
+| `(net/recv-exact socket n)` | `(Result Bytes str)`: `n` bytes, or an `Err` if the connection ends before | `net/Connect` |
+| `(net/close socket)` | nothing | `net/Connect` |
+
+- The host of `net/listen` has no default, because it says who can connect: `"127.0.0.1"` is only programs on this computer, and `"0.0.0.0"`
+  or `"::"` is everybody who can reach it. So you see in the code that a port is open to the network.
+- `net/Listen` opens a port and accepts clients. To talk to them, a server needs `net/Connect` too.
+- `net/listen-unix` makes the file `path` and needs no `fs/Write`. If there is already a file, it gives an error. The file stays after
+  `net/close`: use `fs/remove` before you listen again.
+- A program is single-threaded, so a server talks to one client after the other.
+
 ## Hot reload
 
 `lunula watch app.lun` compiles the program, runs it, and swaps new code into the running process each
@@ -442,5 +476,6 @@ are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `
 `(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin` and `linux` name
 the system of a native build.
 
-The functions of `fs`, `sys` and `net` that are not in the table above call C functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in
+The functions of `fs` and `sys` that are not in the table of [files and programs](#files-programs-and-the-terminal), and all of `net`, call C
+functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in
 memory. The [tutorial](TUTORIAL.md) uses it to run programs, and the compiler itself, in a browser.

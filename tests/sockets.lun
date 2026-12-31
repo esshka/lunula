@@ -1,0 +1,152 @@
+;; sockets.lun — both sides of std/net. `lunula test` runs the short tests in one process: the system finishes a connection
+;; before the server accepts it. tests/net.py runs a server and a client as two programs:
+;;   sockets.lun serve [path]            prints its address, then answers until a client says "stop"
+;;   sockets.lun talk <port or path>
+
+(defn (ok T) [r (Result T str)] -> T
+  (match r ((Ok v) v) ((Err why) (panic why))))
+(defn (why T) [r (Result T str)] -> str
+  (match r ((Ok _) "") ((Err e) e)))
+(defn has [s str, part str]
+  (unless (str/contains s part) (panic (str "`" s "` does not contain `" part "`"))))
+(defn local [] -> i64 (ok (net/listen "127.0.0.1" 0)))
+(defn port-of [fd i64] -> i64 (.or-else (net/port fd) -1))
+(defn free-path [] -> str (str "/tmp/lunula-socket-" (sys/pid)))
+
+;; a message is four digits with its length, and its text
+(defn say [fd i64, s str] -> bool
+  (def n (str (.len s)))
+  (net/send fd (str (str/slice "0000" (.len n) 4) n s)))
+(defn hear [fd i64] -> (Result str str)
+  (def n (str/to-i64 (.to-str (try! (net/recv-exact fd 4)))))
+  (Ok (.to-str (try! (net/recv-exact fd n)))))
+
+(deftest "if-target knows the system"                     ; std/net takes its constants from it
+  (assert (str/starts-with (sys/host) (if-target darwin "darwin" (if-target linux "linux" "neither"))))
+  (assert= (if-target native 1 2) 1))
+
+(deftest "port 0 gives a free port"
+  (def a (local)) (def b (local))
+  (assert (and (> (port-of a) 0) (< (port-of a) 65536) (!= (port-of a) (port-of b))))
+  (net/close a) (net/close b))
+
+(deftest "a client and a server"
+  (def server (local))
+  (def client (net/connect "127.0.0.1" (port-of server)))
+  (assert (>= client 0))
+  (def peer (ok (net/accept server)))
+  (assert (say client "hello")) (assert= (ok (hear peer)) "hello")
+  (assert (say peer "")) (assert= (ok (hear client)) "")
+  (net/close client) (net/close peer) (net/close server))
+
+(deftest "exactly n bytes, or the connection ended"
+  (def server (local))
+  (def client (net/connect "127.0.0.1" (port-of server)))
+  (def peer (ok (net/accept server)))
+  (net/send client "ab") (net/send client "cdefg")
+  (assert= (.to-str (ok (net/recv-exact peer 4))) "abcd")
+  (assert= (.len (ok (net/recv-exact peer 0))) 0)
+  (net/close client)
+  (assert= (why (net/recv-exact peer 1000000000000)) "the connection ended after 3 of 1000000000000 bytes")
+  (assert= (why (net/recv-exact peer 1)) "the connection ended after 0 of 1 bytes")
+  (assert= (why (net/recv-exact peer -1)) "cannot receive -1 bytes")
+  (net/close peer) (net/close server)
+  (has (why (net/recv-exact peer 1)) "cannot receive: Bad file descriptor"))
+
+(defn send-until-gone [fd i64] -> bool                     ; the first bytes after the end can still go into a buffer
+  (for [i 0 1000]
+    (unless (net/send fd "hello") (return true))
+    (sys/sleep-ms 1))
+  false)
+(deftest "a client that goes away does not stop the server"
+  (def server (local))
+  (def early (net/connect "127.0.0.1" (port-of server)))
+  (net/close early)                                        ; before the server accepts it
+  (def client (net/connect "127.0.0.1" (port-of server)))
+  (def first (ok (net/accept server)))
+  (assert (send-until-gone first))
+  (def second (ok (net/accept server)))
+  (net/close client)
+  (assert (send-until-gone second))
+  (net/close first) (net/close second) (net/close server))
+
+(deftest "TCP errors say why"
+  (def server (local))
+  (def p (port-of server))
+  (has (why (net/listen "127.0.0.1" p)) (str "cannot listen on 127.0.0.1 port " p ": Address already in use"))
+  (has (why (net/listen "192.0.2.1" 0)) "assign requested address")
+  (has (why (net/listen "no.such.host.invalid" 0)) "cannot listen on no.such.host.invalid port 0: ")
+  (has (why (net/listen "127.0.0.1" 65536)) "from 0 to 65535")
+  (has (why (net/listen "127.0.0.1" -1)) "from 0 to 65535")
+  (net/close server)
+  (has (why (net/accept server)) "cannot accept: Bad file descriptor")
+  (assert (not (.some? (net/port server))))
+  (assert= (net/connect "127.0.0.1" p) -1))
+
+(deftest "the same port again at once"                     ; the closed connection still waits in the system
+  (def server (local))
+  (def p (port-of server))
+  (def client (net/connect "127.0.0.1" p))
+  (def peer (ok (net/accept server)))
+  (net/close peer) (net/close client) (net/close server)
+  (net/close (ok (net/listen "127.0.0.1" p))))
+
+(deftest "Unix sockets"
+  (def path (free-path))
+  (has (why (net/connect-unix path)) (str "cannot connect to " path ": No such file"))
+  (def server (ok (net/listen-unix path)))
+  (assert (not (.some? (net/port server))))
+  (has (why (net/listen-unix path)) "Address already in use")
+  (def client (ok (net/connect-unix path)))
+  (def peer (ok (net/accept server)))
+  (assert (say client "hello")) (assert= (ok (hear peer)) "hello")
+  (assert (say peer "world")) (assert= (ok (hear client)) "world")
+  (net/close client)
+  (assert (send-until-gone peer))
+  (net/close peer) (net/close server)
+  (has (why (net/connect-unix path)) "Connection refused")
+  (sys/exec (str "rm " path)) (do))
+
+(defn long-path [n i64] -> str
+  (def sb (new StringBuilder))
+  (.push sb (free-path))
+  (while (< sb.len n) (.push-byte sb \x))
+  (.finish sb))
+(deftest "paths of Unix sockets"
+  (def room (if (str/starts-with (sys/host) "darwin") 103 107))
+  (def longest (long-path room))
+  (net/close (ok (net/listen-unix longest)))
+  (assert (fs/exists longest))
+  (sys/exec (str "rm " longest))
+  (has (why (net/listen-unix (long-path (+ room 1)))) (str "has 1 to " room " bytes"))
+  (has (why (net/listen-unix "")) "a socket path has")
+  (def b (Bytes/from-str "/tmp/a b"))
+  (set! (at b 6) 0)
+  (has (why (net/connect-unix (.to-str b))) "and no byte 0"))
+
+(defn serve [fd i64] :with [net/Listen net/Connect]
+  (var served 0)
+  (while true
+    (def c (ok (net/accept fd)))
+    (def text (.or-else (hear c) ""))
+    (say c (str "you said " text))
+    (net/close c)
+    (inc! served)
+    (when (= text "stop") (println served " clients") (return))))
+(defn ask [to str, text str] -> str :with [net/Connect]
+  (def c (if (str/starts-with to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to))))
+  (say c text)
+  (def answer (.or-else (hear c) "no answer"))
+  (net/close c)
+  answer)
+(defn main []
+  (def to (sys/arg 2))
+  (if (= (sys/arg 1) "serve")
+      (do (def fd (if (= to "") (local) (ok (net/listen-unix to))))
+          (println (if (= to "") (str (port-of fd)) to))
+          (core/flush-out)                                 ; tests/net.py waits for this line
+          (serve fd))
+      (do (println (ask to "hello"))
+          (net/close (if (str/starts-with to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to)))) ; says nothing
+          (println (ask to (long-path 9000)))
+          (println (ask to "stop")))))

@@ -147,7 +147,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
 | `loops` | a program for each pass of the optimizer; random loops, and random objects with several names, that must do the same as with LLVM |
-| `net` | `std/net` against a local server |
+| `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |
 | `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
 | `hot` | edits to a running program |
