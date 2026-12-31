@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
+- The home page and the tutorial fit phones: a centered first screen, larger buttons, no zoom when you tap the editor, and no keyboard on top of the result. The tutorial has a button that goes back to the lesson.
 
 ## [0.5.0] - 2026-12-31
 

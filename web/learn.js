@@ -13,7 +13,8 @@ const store = {
 };
 
 let module, worker, busy = false, events = 0, defs = [], out = '', show = null;
-let all = [], now = null;
+let all = [], now = null, place = 0;                        // place: where the reader left the lesson
+const narrow = matchMedia('(max-width: 900px)'), touch = matchMedia('(pointer: coarse)');
 const done = new Set((store.get('done') ?? '').split(' ').filter(Boolean));
 
 // --- the editor ---
@@ -29,6 +30,11 @@ function type(field, text) {                               // like a person, so 
 }
 function load(src) {
   if (code.value === src) return;
+  if (touch.matches) {                                     // focus would open the keyboard on top of the result
+    code.value = src; code.scrollTop = 0;
+    code.dispatchEvent(new Event('input'));
+    return;
+  }
   code.focus({ preventScroll: true }); code.select(); type(code, src);
   code.setSelectionRange(0, 0); code.scrollTop = 0;
   paint();
@@ -127,14 +133,15 @@ function sample(src, how, text) {
   box.append(run);
   return box;
 }
-const narrow = matchMedia('(max-width: 900px)');
-function toWork() { if (narrow.matches) $('work').scrollIntoView(); }
+function toWork() { if (narrow.matches) { place = scrollY; $('work').scrollIntoView(); } }
 function solved() {
   const box = document.querySelector('.task');
   if (!done.has(now.id)) { done.add(now.id); store.set('done', [...done].join(' ')); menu(); }
   if (box.classList.contains('done')) return;
   box.classList.add('done');
+  const top = $('work').offsetTop;
   box.append(make('p', { className: 'praise', textContent: 'Done. Your program prints the right thing.' }));
+  if (narrow.matches) scrollBy(0, $('work').offsetTop - top);   // the new line is above the program: keep the program in place
   print('Right! This task is done.\n', 'note');
 }
 function menu() {
@@ -158,12 +165,14 @@ function open() {
       make('details', {}, make('summary', { textContent: 'Show the answer' }), sample(task.answer, task.out.startsWith('verified:') ? 'verify' : 'run')));
   }
   const link = (l, label) => make('button', { textContent: label, onclick: () => { location.hash = l.id; } });
-  text.append(make('nav', {}, i ? link(all[i - 1], 'Back') : '', i < all.length - 1 ? link(all[i + 1], `Next: ${all[i + 1].title}`) : ''));
+  text.append(make('nav', {}, i ? link(all[i - 1], 'Back') : make('span'), i < all.length - 1 ? link(all[i + 1], `Next: ${all[i + 1].title}`) : ''));
   text.scrollTop = 0;
+  place = 0;
   if (narrow.matches) scrollTo(0, 0);
   menu();
   code.value = store.get(`code:${now.id}`) ?? now.blocks.find(b => b.code)?.code ?? '(defn main []\n  (println "Hello!"))';
   code.setSelectionRange(0, 0);
+  code.blur();                                             // Safari gives the focus to a field with a new selection
   paint();
 }
 
@@ -178,6 +187,7 @@ code.addEventListener('keydown', e => {
 document.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); go('run'); } });
 for (const id of ['run', 'test', 'verify']) $(id).onclick = () => go(id);
 $('stop').onclick = () => { hire(); show = null; events = 0; fresh(); print('Stopped.\n', 'err'); state(false); };
+$('back').onclick = () => scrollTo(0, place);
 $('lessons').onchange = e => { location.hash = e.target.value; };
 addEventListener('hashchange', () => { open(); $('lesson').focus({ preventScroll: true }); });
 
