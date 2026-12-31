@@ -14,32 +14,25 @@ Released. The [changelog](../CHANGELOG.md) has the list, and 0.7 and 0.8 below h
 
 ## 0.3 — easy to start, weak references
 
-Released. The tutorial runs in a browser. The [changelog](../CHANGELOG.md) has the list. Colors for editors moved to 0.5.
+Released. The tutorial runs in a browser. The [changelog](../CHANGELOG.md) has the list. Colors for editors moved to 0.6.
 
 ## 0.4 — no hidden errors
 
 Released. Tests are counted, an ignored `Result` is an error, and each native build checks its releases. The [changelog](../CHANGELOG.md) has the list.
 The stronger prover moved to 0.5.
 
-## 0.5 — a stronger prover, and tools
+## 0.5 — a stronger prover, and a new name
 
-`--strict` is useful only if normal code passes.
+Released. The prover follows struct fields and functions of any size, a failed proof says what is missing, and `lunula fmt` formats the
+source. The [changelog](../CHANGELOG.md) has the list. The tools for editors moved to 0.6.
+
+## 0.6 — tools, and larger programs
 
 | Item | Done when |
 |---|---|
-| More than 43 tracked values in a function | done: a function with 100 integer locals keeps its proofs |
-| Facts about struct fields | done: `(< i p.n)` helps to prove an index |
-| Errors that explain | done: a failed proof shows what is known, and which fact is missing |
-| Benchmarks in strict mode | done: all programs in `bench/` pass `--strict` |
-| Debugger information | `lldb` stops at a line of a `.lun` file and shows integer locals |
 | Highlighting for editors | VS Code, Vim and Emacs show `.lun` files in color, with the words of `web/syntax.js` |
 | Editor server | an editor shows errors, types and definitions |
-| `lunula fmt` | done: the full repository is formatted, and a second run changes nothing |
-
-## 0.6 — larger programs
-
-| Item | Done when |
-|---|---|
+| Debugger information | `lldb` stops at a line of a `.lun` file and shows integer locals |
 | Packages | a program can use a library from a git address with a fixed version |
 | Server sockets | `std/net` can listen, and an example serves a page |
 | HTTPS | `std/net` reaches an `https://` address; choose first: system library or own code |

@@ -6,7 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-The language has a new name: Lichor is Lunula now. The prover knows more: fields of structs, and functions of any size. If you come from 0.4.1:
+## [0.5.0] - 2026-12-31
+
+This is the first public version. The language has a new name: Lichor is Lunula now. The prover knows more: fields of structs, and functions of any size. If you come from 0.4.1:
 
 - The command is `lunula`, and source files end with `.lun`. Rename your files: the compiler does not look for `.lic` modules.
 - Environment variables start with `LUNULA_`, for example `LUNULA_HOME` and `LUNULA_BACKEND`.
