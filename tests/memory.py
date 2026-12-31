@@ -7,7 +7,7 @@ a value that is released too early prints something else than in the build that 
 the programs make no cycles, so nothing may be left. LUNULA_COUNT=1 gives each value a count, as in a
 hot build. LLVM without optimization builds some of them too. Usage: python3 tests/memory.py [count] [seed]
 """
-import os, random, subprocess, sys, tempfile
+import os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 60
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
@@ -84,7 +84,7 @@ EFFECT = r'''
 '''
 
 class G:
-    def __init__(s, r): s.r = r; s.n = 0; s.fns = []; s.loop = 0; s.ret = None; s.budget = 0; s.eff = False; s.refs = REFS; s.weak = False
+    def __init__(s, r): s.r = r; s.n = 0; s.fns = []; s.loop = 0; s.ret = None; s.budget = 0; s.eff = False; s.refs = REFS; s.weak = False; s.later = set()
     def name(s): s.n += 1; return f'x{s.n}'
     def e(s, t, env, d=0):
         r = s.r; k = r.random()
@@ -174,6 +174,10 @@ class G:
         if s.eff and r.random() < .06:                                            # drop a continuation while a clause of the next one runs
             return ' '.join(f'(println (halted {s.e("P", env)} {s.e("P", env)} {b}))' for b in ('true', r.choice(['false', 'true']), 'false'))
         if r.random() < .12: return s.look(env)
+        if r.random() < .1 and d < 3:
+            old = s.loop, s.ret; s.loop, s.ret = 0, None
+            b = s.body([(v, t, 0) for v, t, _ in env], 2, d + 1); s.loop, s.ret = old
+            s.later.update(re.findall(r'x\d+', b)); return f'(defer {b})'
         if k < .2:
             t = r.choice(s.refs + ['i']); e = s.e(t, env); v = s.name(); m = r.random() < .5
             env.append((v, t, 1 if m else 2)); return f'({"var" if m else "def"} {v} {e})'
@@ -206,7 +210,7 @@ class G:
             if c < .5 and t != 'fs': return f'(set! g-{t} {s.e(t, env)})'
             return r.choice([f'(.push g-vh {s.e("H", env)})', f'(.push g-vp {s.e("P", env)})', f'(.put g-mp "k{i % 4}" {s.e("P", env)})', '(.clear g-vh)', f'(set! g-P.s {s.e("s", env)})'])
         if k < .79 and d == 0:                                                    # give a local away early
-            c = [(j, v, t) for j, (v, t, m) in enumerate(env) if m]
+            c = [(j, v, t) for j, (v, t, m) in enumerate(env) if m and v not in s.later]
             if c and s.loop == 0: j, v, t = r.choice(c); env.pop(j); return r.choice([f'(println (d-{t} (take {v})))', f'(take {v}) (do)']) if t != 'i' else None
         if k < .9 and d < 3:
             c = r.random()
@@ -224,7 +228,9 @@ class G:
         r = s.r; ps = [(s.name(), r.choice(s.refs + ['i']), 0) for _ in range(r.randint(1, 3))]; t = r.choice(s.refs)
         s.ret = t; s.loop = 0
         b = s.body(ps, r.randint(2, 6), 0); s.budget = 14
-        n = f'f{len(s.fns)}'; txt = f'(defn {n} [{", ".join(f"{v} {T[u]}" for v, u, _ in ps)}] -> {T[t]}\n  {b}\n  {s.e(t, ps)})'
+        c = [f for f in s.fns if f[2] == t]; f = r.choice(c) if c and r.random() < .3 else None
+        end = f'(become ({f[0]} {" ".join(s.e(u, ps) for u in f[1])}))' if f else s.e(t, ps)
+        n = f'f{len(s.fns)}'; txt = f'(defn {n} [{", ".join(f"{v} {T[u]}" for v, u, _ in ps)}] -> {T[t]}\n  {b}\n  {end})'
         s.fns.append((n, [u for _, u, _ in ps], t)); return txt
     def program(s):
         s.eff = s.r.random() < .3; s.weak = s.r.random() < .5
@@ -262,7 +268,7 @@ def one(k):
         for b, got in res.items():
             # with fixed rules, `become` never releases what it passes on, and the code that starts a fiber never ends
             # and what stopped code owns is not released
-            if got[0] == 87 and (b == 'counted' and (src.count('(spin ') > 1 or 'std/effect' in src) or '(halted ' in src):
+            if got[0] == 87 and (b == 'counted' and (src.count('(spin ') > 1 or '(become (f' in src or 'std/effect' in src) or '(halted ' in src):
                 got = 0, got[1][:got[1].rindex('memory: ')]
             want = res['keep-counted' if 'counted' in b else 'keep']      # a `drop` can run at another moment
             if got != want and (b != 'wasm' or want[0] == 0):                 # a program that stops says less on wasm

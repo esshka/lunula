@@ -58,6 +58,8 @@ must keep a value need a given one. `keep.lun` looks at the whole program and re
 - **Counts.** Only a struct type with an `F-KEEP` somewhere has a count, one word at its end. Strings, enums and closures keep it in
   the unused half of their first number. The count of constant data is 0, and it never changes.
 
+- **`defer`** is a macro: a hidden local whose `drop` calls a closure. The compiler knows only its type (`is-defer`), because a local that the
+  closure uses is used at the end of the scope: `own.lun` refuses `take`, and `keep.lun` does not move it (`later`).
 - **Weak references.** `weak` is code in `std/core.lun`. Only two things are in the compiler: `raw/side`, the address of one more word
   that each value of such a type has, and the release, which writes 0 into the `Weak` that this word leads to.
 
@@ -148,6 +150,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `web` | the compiler as wasm makes the same bytes as the native one; its console; each program of the tutorial, here and natively |
 | `asan` | no memory error under AddressSanitizer |
 | `memory` | when values go away; no leak in the examples; random programs that store, share and drop values |
+| `defer` | every way out of a scope with each backend and as wasm; programs with `defer` that must not compile |
 | `lisp` | `std/lisp`, each case also with a collection before every step |
 | `url` | `std/url`: the examples of RFC 3986, bad URLs, random URLs; natively and as wasm |
 | `octagon` | the fast closure against the textbook algorithm and known solutions |

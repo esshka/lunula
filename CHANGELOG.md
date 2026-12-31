@@ -28,6 +28,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A new capability, `net/Listen`. A function with only `net/Connect` cannot open a port.
 - `(derive User [= show copy json])` from `std/derive` writes equality, `show`, a deep copy, and JSON in both directions for structs and enums.
 - Macros can ask for the fields of a type, also of another module: `(fields User)`.
+- `(defer (net/close fd))` runs code at the end of the scope, also with `return`, `break`, `continue`, `try!`, `some!` and `become`.
+- A macro can expand to a `def` or a `var` in a body. Before, this was possible only at the top level.
 
 ### Changed
 
@@ -37,6 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- A value was released too early if `break`, `continue`, `return` or `become` left a scope, or the middle of an expression, with a value whose
+  `drop` releases other values.
 - `net/send` to a peer that is gone returns `false`. Before, it could stop the program with SIGPIPE.
 - On Linux, `net/connect` with a port above 65535 connected to a different port. Now it returns -1.
 

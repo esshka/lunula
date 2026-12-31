@@ -24,6 +24,13 @@
   (def n (check e want))
   (if (= (.ty n) TY-VOID) (fail e "type_mismatch" "this expression has no value") n))
 
+(defn unfold [e Sexp] -> Sexp                              ; a macro in a body can give a `def`
+  (when (or (!= (.tag e) S-LIST) (= (nkids e) 0)) (return e))
+  (def h (kid e 0))
+  (when (or (!= (.tag h) S-SYM) (>= (scope-find (.s h)) 0) (> (.get-or g-special (.s h) 0) 0)) (return e))
+  (def mac (find-macro h c-mod))
+  (if (= (.len mac) 0) e (unfold (expand-macro (.get-or g-macros mac g-nosx) e))))
+
 (defn check-body [e Sexp, from i64, want i64] -> Node
   (def mark (.len c-sn))
   (def out (node N-DO TY-VOID e))
@@ -31,7 +38,9 @@
   (def n (nkids e))
   (var dead false)
   (for [i from n]
-    (def f (kid e i))
+    (def before g-errors)
+    (def f (unfold (kid e i)))
+    (when (> g-errors before) (set! dead true) (continue))
     (def last (= i (- n 1)))
     (if (or (head-is f "def") (head-is f "var"))
         (do
@@ -148,6 +157,7 @@
   (def f (at g-fns fi))
   (set! c-fn fi)
   (def b (check-val (.sx g) -1))
+  (when (is-defer (.ty b)) (err (.sx g) "syntax" "defer needs a scope that ends, such as the body of a function"))
   (def body (node1 N-DO (.ty b) (.sx g) b))
   (set! (.body f) body) (set! (.ret f) (.ty b)) (set! (.done f) true)
   (set! (.ty g) (.ty b)) (set! (.init g) fi)

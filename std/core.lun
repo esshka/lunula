@@ -45,6 +45,8 @@
 
 ;; (ignore e): run e and forget its value, also if it is a Result
 (defmacro ignore [e] `(let [x# ~e] (do)))
+;; (defer e ...): run this at the end of the scope, on each way out; see std/defer.lun
+(defmacro defer [& body] `(def end# (new defer/Defer (fn [] ~@body (do)))))
 ;; (try! e): unwrap an Ok/Some, or return the Err/None from this function
 (defmacro try! [e] `(match ~e ((Ok v#) v#) ((Err x#) (return (Err x#)))))
 (defmacro some! [e] `(match ~e ((Some v#) v#) (None (return None))))

@@ -166,7 +166,7 @@ def test_names(e):
     want('the text to insert', (got['square']['textEdit']['newText'], cut(e.docs['app.lun'], got['square']['textEdit']['range'])), ('s/square', 's/'))
     want('what it is', (got['square']['detail'], got['twice']['detail']), ('(defn square [n i64] -> Rect)', '(defmacro twice [x])'))
     got = e.complete('app.lun', '(lo| ')
-    want('each module of std/ is in the completion', [m for m in sorted(os.listdir('std')) if m.endswith('.lun') and m != 'core.lun' and m[:-4] not in got], [])
+    want('each module of std/ is in the completion', [m for m in sorted(os.listdir('std')) if m.endswith('.lun') and m not in ('core.lun', 'defer.lun') and m[:-4] not in got], [])
     want('completion in the library', 'starts-with' in e.complete('app.lun', 'str/sta| '), True)
     got = e.complete('app.lun', '(lo| '); want('completion of a plain name', [n in got for n in ('safe-div', 'helper', 'LIMIT', 's', 'str', 'println', 'when', 'square')], [True] * 7 + [False])
     e.change('app.lun', MAIN.replace('(println (.area r)', '(println (s/Shape/ (.area r)')); want('completion in an enum', sorted(e.complete('app.lun', 's/Shape/| ')), ['Box', 'Empty'])

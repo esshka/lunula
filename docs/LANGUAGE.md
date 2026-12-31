@@ -40,6 +40,7 @@ Integer arithmetic wraps. Struct values are references.
 (become (f x))                                    ; guaranteed tail call, also of a function value
 (try! e)  (some! e)                               ; unwrap, or return the Err / None
 (ignore e)                                        ; run e and forget its value
+(defer e ...)                                     ; run e at the end of the scope
 (-> x (f 1) .len)
 ```
 
@@ -49,6 +50,27 @@ Integer arithmetic wraps. Struct values are references.
 `(fn [x i64] -> i64 ...)` is a closure; it captures by copy. As an argument, it can leave out the types that the
 function already knows: `(.map xs (fn [x] (* x 2)))`. A function with `-> never` must not reach its end.
 A `Result` that nobody uses is an error, because a failure would be lost: use `match` or `try!`, or say `(ignore e)`.
+
+### `defer`
+
+```lisp
+(defn size [host str] -> (Option i64)
+  (def fd (net/connect host 80))
+  (when (< fd 0) (return None))
+  (defer (net/close fd))                          ; runs on each way out below
+  (unless (net/send fd "GET / HTTP/1.0\r\n\r\n") (return None))
+  (Some (.len (net/recv fd 4096))))
+```
+
+- The code runs one time when the enclosing body ends: at its end, and with `return`, `break`, `continue`, `try!`, `some!` and `become`.
+  The body is the nearest one, also that of a `when`, a `let` or a loop, and not the function. Write `defer` directly in it, like `def`.
+- The last `defer` runs first. Values with a [`drop`](#memory) are in the same order: what was made last goes away first.
+- The result of the body is ready before the code runs. With `become`, the code runs before the call.
+- The code is a closure, so it sees the value that a local has at the `defer`: after `(var n 1) (defer (println n)) (set! n 2)` it prints 1, and it cannot
+  `set!` a local. It does see later changes inside of a value, such as a `push`, and in globals.
+- A local that the code uses cannot be given away with `take` before the end of that body: `use_after_move`.
+- `break`, `return` with a value and `try!` cannot leave the scope from the code. `:with` counts what the code does.
+- It does not run if the program stops with an error, or if nobody resumes the computation (see [Effects](#effects)).
 
 ## Tests
 
@@ -221,6 +243,7 @@ A value goes away when its last owner does, together with everything in it:
 (println u.name)
 ```
 
+- For code at the end of one scope, [`defer`](#defer) needs no type.
 - A value with one owner costs nothing extra. If the program keeps a value in two places at once, the compiler gives its type a
   count of its owners, like `Rc` in Rust. Strings, enums and closures always have room for it.
 - Values that own each other in a circle never go away. Make one of the references a [weak](#weak-references) one.
@@ -269,6 +292,7 @@ A macro is a function from code to code, run by the compiler:
 (defmacro const-fact [n] (fact n))                          ; (const-fact 10) is just 3628800
 ```
 
+In a body, a macro can expand to a `def` or a `var`, and the name is there until the end of that body.
 Templates nest as in Scheme: inside an inner quasiquote, `~~x` reaches the outer level.
 
 Compile-time code has `list cons first second last rest nth count concat map filter reduce reverse

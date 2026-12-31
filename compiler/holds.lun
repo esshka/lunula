@@ -20,6 +20,7 @@
   (for [k 0 (if (< (.len v) (.len w)) (.len v) (.len w))]
     (when (!= (bit-and (at v k) (at w k)) 0) (return true)))
   false)
+(defn in-list [v (Vec i64), x i64] -> bool (for [i 0 (.len v)] (when (= (at v i) x) (return true))) false)
 
 ;; --- types -----------------------------------------------------------------------------
 

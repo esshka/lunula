@@ -363,7 +363,8 @@ local outside it.
 
 ### `use_after_move`
 
-`take` gave the value away, so the name is empty after it.
+`take` gave the value away, so the name is empty after it. The code of a `defer` runs at the end of its scope, so a local that it uses
+cannot be given away in that scope.
 
 ```lisp
 (defn total [v (Vec i64)] -> i64 (.len v))

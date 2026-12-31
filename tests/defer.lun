@@ -1,0 +1,112 @@
+;; defer.lun — code at the end of a scope. `trace` has what ran, in this order. tests/defer.py runs it with each backend.
+
+(var trace "")
+(defn log [s str] (set! trace (str trace s " ")))
+(defn traced [f (fn [] void)] -> str (set! trace "") (f) trace)
+(defstruct Res [name str])
+(impl Res (defn drop [self] (log (str "-" self.name))))
+
+(deftest "it runs at the end of its scope, and the last one runs first"
+  (assert= (traced (fn [] (defer (log "a")) (defer (log "b")) (log "body"))) "body b a ")
+  (assert= (traced (fn [] (do (defer (log "in")) (log "1")) (log "2"))) "1 in 2 ")
+  (assert= (traced (fn [] (when true (defer (log "in"))) (log "2"))) "in 2 ")
+  (assert= (traced (fn [] (let [x 1] (defer (log (str "x" x))) (log "1")) (log "2"))) "1 x1 2 ")
+  (assert= (traced (fn [] (for [i 0 2] (defer (log (str "end" i))) (log (str i))))) "0 end0 1 end1 ")
+  (assert= (traced (fn [] (each [x ["p" "q"]] (defer (log "end")) (log x)))) "p end q end ")
+  (assert= (traced (fn [] (defer (log "a") (log "b")) (log "body"))) "body a b "))
+
+(defn ways [n i64] -> i64
+  (defer (log "out"))
+  (var i 0)
+  (while true
+    (defer (log (str "trip" i)))
+    (inc! i)
+    (when (= i 1) (continue))
+    (when (= n 0) (break))
+    (when (= i 3) (return i)))
+  (log "after")
+  9)
+(deftest "return, break and continue"
+  (assert= (traced (fn [] (assert= (ways 0) 9))) "trip0 trip1 after out ")
+  (assert= (traced (fn [] (assert= (ways 1) 3))) "trip0 trip1 trip2 out "))
+
+(defn half [n i64] -> (Result i64 str) (if (= (% n 2) 0) (Ok (/ n 2)) (Err (str "odd " n))))
+(defn quarter [n i64] -> (Result i64 str)
+  (defer (log "q1"))
+  (def a (try! (half n)))
+  (defer (log "q2"))
+  (Ok (try! (half a))))
+(defn both [a (Option str), b (Option str)] -> (Option str)
+  (defer (log "o1"))
+  (def x (some! a))
+  (defer (log (str "o2" x)))
+  (Some (str x (some! b))))
+(deftest "try! and some!"
+  (assert= (traced (fn [] (match (quarter 8) ((Ok n) (assert= n 2)) ((Err _) (assert false))))) "q2 q1 ")
+  (assert= (traced (fn [] (match (quarter 6) ((Ok _) (assert false)) ((Err e) (assert= e "odd 3"))))) "q2 q1 ")
+  (assert= (traced (fn [] (match (quarter 5) ((Ok _) (assert false)) ((Err e) (assert= e "odd 5"))))) "q1 ")
+  (assert= (traced (fn [] (assert (not (.some? (both None (Some "b"))))))) "o1 ")
+  (assert= (traced (fn [] (assert (not (.some? (both (Some (str "a" 1)) None)))))) "o2a1 o1 ")
+  (assert= (traced (fn [] (match (both (Some "a") (Some "b")) ((Some s) (assert= s "ab")) (None (assert false))))) "o2a o1 "))
+
+(defn down [n i64] -> i64
+  (defer (log (str "d" n)))
+  (log (str n))
+  (if (= n 0) 7 (become (down (- n 1)))))
+(defn pass [s str] -> str (log s) s)
+(defn hand-over [f (fn [str] str)] -> str
+  (def r (Res "r"))
+  (def s (str r.name "!"))
+  (defer (log (str "end " s)))
+  (become (f s)))
+(deftest "become leaves the scope before the call"
+  (assert= (traced (fn [] (assert= (down 2) 7))) "2 d2 1 d1 0 d0 ")
+  (assert= (traced (fn [] (assert= (hand-over pass) "r!"))) "end r! -r r! "))
+
+(deftest "other values with a `drop` keep their place in the order"
+  (assert= (traced (fn []
+                     (def a (Res "a")) (defer (log "1"))
+                     (def b (Res "b")) (defer (log "2"))
+                     (def c (Res "c")) (log (str a.name b.name c.name)))) "abc -c 2 -b 1 -a ")
+  (assert= (traced (fn []                                  ; a is used last by the deferred code, and still goes away after b
+                     (def a (Res "a")) (def b (Res "b"))
+                     (defer (log a.name))
+                     (log "body"))) "body a -b -a ")
+  (assert= (traced (fn [] (def a (Res "a")) (def b (Res "b")) (defer (log a.name)) (defer (log (str a.name 2))))) "a2 a -b -a "))
+
+(var all (new (Vec Res)))
+(defn stored [a Res] -> Res (.push all a) a)
+(defn give [] -> Res (def a (Res "a")) (def b (Res "b")) (defer (log a.name)) a)
+(deftest "a value that also goes somewhere else is still there"
+  (assert= (traced (fn [] (def a (Res "a")) (defer (log a.name)) (.push all a) (.clear all) (log "body"))) "body a -a ")
+  (assert= (traced (fn [] (def a (stored (Res "p"))) (defer (log a.name)) (.clear all) (log "body"))) "body p -p ")
+  (assert= (traced (fn [] (def r (give)) (log (str "got-" r.name)))) "a -b got-a -a "))
+
+(defstruct Point [x i64])
+(deftest "it sees the value that a local has at the `defer`, and changes inside of a value"
+  (assert= (traced (fn [] (var n 1) (defer (log (str n))) (set! n 2) (log (str n)))) "2 1 ")
+  (assert= (traced (fn [] (var s (str "s" 1)) (defer (log s)) (set! s (str "s" 2)) (log s))) "s2 s1 ")
+  (assert= (traced (fn [] (def p (Point 1)) (defer (log (str p.x))) (set! p.x 2))) "2 ")
+  (assert= (traced (fn [] (def v [1]) (defer (log (str (.len v)))) (.push v 2) (.push v 3))) "3 "))
+
+(defn first-of [v (Vec str)] -> str (defer (.clear v)) (at v 0))
+(defn size-of [v (Vec str)] -> i64 (defer (.clear v)) (.len v))
+(deftest "the result is ready before the deferred code changes things"
+  (assert= (first-of [(str "x" 1) "y"]) "x1")
+  (assert= (size-of ["x" "y"]) 2))
+
+(defn (with-end T) [x T, f (fn [T] void)] -> T (defer (f x)) x)
+(deftest "in a generic function, in a closure, in deferred code, and after `take`"
+  (assert= (traced (fn [] (assert= (with-end 5 (fn [n] (log (str "end" n)))) 5) (def r (with-end (Res "r") (fn [r] (log r.name)))) (log "x"))) "end5 r x -r ")
+  (assert= (traced (fn [] (defer (defer (log "2")) (log "1")) (log "0"))) "0 1 2 ")
+  (assert= (traced (fn [] (def a (Res "a")) (do (defer (log a.name))) (take a) (log "x"))) "a -a x ")
+  (assert= (traced (fn [] (var a (Res "a")) (take a) (set! a (Res "b")) (defer (log a.name)))) "-a b -b "))
+
+(defmacro local [name value] `(def ~name ~value))
+(defmacro twice [e] `(do ~e ~e))
+(defmacro counter [name] `(var ~name 0))
+(deftest "a macro can give a `def` or a `var` to the body where it is"
+  (local a 3)
+  (counter n)
+  (twice (inc! n))
+  (assert= (+ a n) 5))

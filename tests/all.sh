@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner fmt errors wasm web asan memory owners lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
+ALL="examples runner fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -51,6 +51,7 @@ t_memory() {  # nothing is released too early, twice or never
   python3 tests/memory.py "${MEMORY:-40}"; ok $? "random programs that share and drop values"
 }
 t_owners() { LUNULA_HOME=. $L run tests/owncheck.lun; ok $? "the compiler sees releases that are wrong"; }
+t_defer() { python3 tests/defer.py; ok $? "defer: every way out of a scope, and what is refused"; }
 t_lisp() { $L run tests/lisp.lun; ok $? "std/lisp (every case also with constant garbage collection)"; }
 t_url() {  # natively, as wasm, with a heap that finds leaks, and with AddressSanitizer
   $L run tests/url.lun > "$T/url"; ok $? "std/url: the examples of RFC 3986, bad URLs, random URLs"

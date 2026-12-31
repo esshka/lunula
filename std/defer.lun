@@ -1,0 +1,7 @@
+;; defer.lun — what the macro `defer` of core.lun makes: a local that nobody can name, and whose `drop` runs the code.
+;; The compiler knows the name `defer/Defer`: `is-defer` in compiler/types.lun.
+
+(defstruct Defer [run (fn [] void)])
+(impl Defer
+  (defn new [run (fn [] void)] -> Defer (Defer run))
+  (defn drop [self] :performs [] ((.run self))))           ; what the closure needs counts at the `defer`, where it is made

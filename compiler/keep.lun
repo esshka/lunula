@@ -31,6 +31,7 @@
 (var kp-late false)                                        ; can a temporary live until the end of the block?
 (var kp-cls 0) (var kp-roots (new (Vec i64)))              ; the last expression
 (var kp-site (new (Vec Node))) (var kp-site-x (new (Vec i64))) ; places that give a local away
+(var kp-loop (new (Vec i64)))                              ; blocks around each loop
 (var kp-brk (new (Vec (Vec Trail)))) (var kp-cont (new (Vec (Vec Trail))))
 (var kp-split (new (Vec i64)))                             ; enums that a `match` takes apart
 (var kp-all (new (Vec i64)))                               ; all types
@@ -45,7 +46,6 @@
 (defn res [c i64] (set! kp-cls c) (set! kp-roots g-noints))
 (defn res-with [c i64, r (Vec i64)] (set! kp-cls c) (set! kp-roots r))
 
-(defn in-list [v (Vec i64), x i64] -> bool (for [i 0 (.len v)] (when (= (at v i) x) (return true))) false)
 (defn one [x i64] -> (Vec i64) (def v (new (Vec i64))) (.push v x) v)
 (defn either [a (Vec i64), b (Vec i64)] -> (Vec i64)
   (when (= (.len a) 0) (return b))
@@ -281,11 +281,11 @@
   (kp-read x)
   (cond
     ((not (.own l))
-     (if (and mine (managed t) (.param l) (< x (.nparam (at g-fns kp-f))) (not (.fixed (at g-fns kp-f))))
+     (if (and mine (managed t) (.param l) (not (.later l)) (< x (.nparam (at g-fns kp-f))) (not (.fixed (at g-fns kp-f))))
          (do (own-param kp-f x) (be-whole t) (res C-GIVE)) ; the next pass gives it away
          (lend n want (.roots l))))
     ((not mine) (res-with C-BORROW (if (= (ty-kind t) K-FN) (either (one x) (.roots l)) (one x))))
-    ((or (has-flag n F-STAY) (.pin l)) (lend n W-OWN g-noints))
+    ((or (has-flag n F-STAY) (.pin l) (.later l)) (lend n W-OWN g-noints)) ; the code of a `defer` comes after all other uses
     (else (be-whole t) (give-away n x))))
 (defn kp-take [n Node, want i64]
   (def x (.x n)) (def l (kp-l x))
@@ -341,7 +341,12 @@
   (res C-NONE))
 (defn kp-new [n Node]
   (def nn (.len (.kids n)))
-  (for [i 0 nn] (kw (nk n (if (= (.k n) N-NEW) (at (.ids n) i) i)) W-OWN))
+  (def mark (.len ht-node))
+  (for [i 0 nn]
+    (def x (nk n (if (= (.k n) N-NEW) (at (.ids n) i) i)))
+    (kw x W-OWN)
+    (hold x C-NONE))
+  (unhold mark)
   (res (if (and (managed (.ty n)) (or (> nn 0) (= (.k n) N-NEW))) C-GIVE C-STATIC))) ; a variant without values is a constant
 (defn kp-closure [n Node, want i64]
   (def g (at g-fns (.x n)))
@@ -371,6 +376,12 @@
   (when kp-hooks
     (def ls (.locals (at g-fns kp-f)))
     (for [i 0 (.len ls)] (def l (at ls i)) (when (and (.own l) (>= (.depth l) depth)) (ev-release (.ty l))))))
+(defn leave-early [depth i64, held i64]                    ; ... in the middle of an expression: the operands that wait go away too
+  (when kp-hooks
+    (for [i 0 held]
+      (def a (at ht-node i))
+      (when (or (= (at ht-cls i) C-GIVE) (has-flag a F-HAND)) (ev-release (.ty a))))
+    (release-from depth)))
 (defn kp-do [n Node, want0 i64]
   (def outer kp-depth) (def late kp-late)
   (def nn (.len (.kids n)))
@@ -470,6 +481,7 @@
 (defn kp-while [n Node]
   (def late kp-late)
   (set! kp-late false)
+  (.push kp-loop kp-depth)
   (var going (not (.dead kp-s)))
   (while going
     (def start kp-s)
@@ -489,6 +501,7 @@
     (if (tr-same next start)
         (do (set! going false) (set! kp-s out))            ; one more trip changes nothing
         (set! kp-s next)))
+  (.pop kp-loop)
   (set! kp-late late)
   (res C-NONE))
 
@@ -499,14 +512,14 @@
   (for [i 0 (.len r)]
     (def x (at r i))
     (when (and (< x (.nparam f)) (not (at (.pder f) x))) (set! (at (.pder f) x) true) (fact))))
-(defn end-of-fn [] (release-from 0))                       ; all that the function owns goes away
+(defn end-of-fn [held i64] (leave-early 0 held))           ; all that the function owns goes away
 (defn kp-out [x Node]                                      ; x is a result of the function
   (def f (at g-fns kp-f))
   (def t (.ret f))
   (kw x (if (and (managed t) (.rown f)) W-OWN W-ANY))
   (def c kp-cls) (def r kp-roots)
   (def h (hold-end x c))
-  (end-of-fn)
+  (end-of-fn h)
   (when (and (stale-end h) (managed t)) (give-result kp-f))
   (res-with c r)
   (cond ((= (.ty x) TY-NEVER) (do))
@@ -533,7 +546,7 @@
             (else (need-give a) (own-by-type c (- i from)))))
     (hold a (if own C-NONE kp-cls)))
   (settle mark)
-  (end-of-fn)                                              ; before the call
+  (end-of-fn mark)                                         ; before the call
   (for [i mark (.len ht-node)]
     (def a (at ht-node i)) (def j (- i mark))
     (when (and (>= j from) (still-stale i))
@@ -587,10 +600,11 @@
      (set! kp-late late)
      (set! kp-s (tr-join s kp-s))
      (res C-NONE))
-    ((= k N-RET) (if (= (.len (.kids n)) 1) (kp-out (nk n 0)) (end-of-fn)) (set! (.dead kp-s) true) (res C-NONE))
+    ((= k N-RET) (if (= (.len (.kids n)) 1) (kp-out (nk n 0)) (end-of-fn (.len ht-node))) (set! (.dead kp-s) true) (res C-NONE))
     ((= k N-BECOME) (kp-become n))
     ((or (= k N-BREAK) (= k N-CONT))
      (def to (if (= k N-BREAK) kp-brk kp-cont))
+     (leave-early (+ (at kp-loop (- (.len kp-loop) 1)) 1) (.len ht-node)) ; the locals of the loop go away
      (.push (at to (- (.len to) 1)) (tr-copy kp-s))
      (set! (.dead kp-s) true)
      (res C-NONE))

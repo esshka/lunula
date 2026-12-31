@@ -88,6 +88,11 @@ l = g.want(r'^gen \d+'); n = int((re.search(r'gen (\d+)', l) or [0, 0])[1])
 if n < 40: fails += 1; print('  FAIL the generator started again', l)
 g.stop()
 
+case('defer runs on every way out in each version')
+ways = re.compile(r'\(deftest "[^"]*"'); text = open('tests/defer.lun').read(); k = len(ways.findall(text)); ids = iter(range(k))
+WAYS = ways.sub(lambda m: f'(defn t{next(ids)} []', text) + f'(var n 0) (defn main []) (defn tick [] (inc! n) (when (= (% n 20) 0) {" ".join(f"(t{i})" for i in range(k))} (println (str "one" n))))'
+e = App('e', WAYS); e.want(r'^one\d+$'); e.edit(WAYS.replace('"one"', '"two"'), r'^two\d+$'); e.edit(WAYS.replace('(log "out")', '(log "gone")'), r'assert'); e.stop()
+
 case('a crash waits for the fix')
 c = App('c', '(defn main [] (println "x")) (defn tick [] (println (at [1 2] (str/to-i64 "5"))))'); c.want('out of bounds'); c.want('waiting for a change')
 c.w('(defn main [] (println "fixed")) (defn tick [] -> bool false)'); c.want('^fixed'); c.pr.wait(10)

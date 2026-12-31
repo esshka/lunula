@@ -2,7 +2,7 @@
 const TOKEN = /(?<space>[\s,]+)|(?<comment>;[^\n]*|#\|[^]*?(?:\|#|$))|(?<string>"(?:[^"\\]|\\[^])*"?)|(?<char>\\[^][^\s()[\]";,]*)|(?<open>[([])|(?<close>[)\]])|(?<quote>~@|['`~]|#_)|(?<atom>[^\s()[\]";,]+)/gy;
 
 // These take a body, so a new line in them starts two columns to the right.
-const BODY = new Set(('comptime def defcap defeffect defenum defmacro defn defn- defstruct deftest deftype do dotimes doto each extern fn for ' +
+const BODY = new Set(('comptime def defcap defeffect defenum defer defmacro defn defn- defstruct deftest deftype do dotimes doto each extern fn for ' +
   'handle if-target impl let loop match unless var when while').split(' '));
 export const FORMS = new Set([...BODY, ...('-> ->> and as assert assert= at become break cond continue else hash-of if ignore inst new not or panic print ' +
   'println derive eprint eprintln quasiquote quote resume return set! some! str swap! take the try! unquote use inc! dec! += -= *= abs min max').split(' ')]);

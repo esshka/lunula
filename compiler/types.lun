@@ -101,15 +101,19 @@
                    :kids g-nonodes :ids g-noints :flag 0 :tmp -1 :caps g-nonodes))
 (var g-nosx (Sexp :tag S-SYM :line 0 :col 0 :file -1 :n 0 :s "nil" :kids g-nokids))
 
+(defn is-defer [t i64] -> bool                             ; the hidden local of a `defer`: see std/defer.lun
+  (and (= (ty-kind t) K-STRUCT) (= (.name (at g-defs (.decl (at g-tys t)))) "defer/Defer")))
+
 ;; --- functions ------------------------------------------------------------------
 
 (defstruct Local [name str, ty i64, mut bool, param bool, line i64, oct i64,
                   esc bool, alias bool, taint bool, sole bool, retf bool, ; own.lun: which names reach the same value
-                  own bool, keep bool, pin bool, moved bool, depth i64, roots (Vec i64)]) ; keep.lun: who releases it
+                  own bool, keep bool, pin bool, moved bool, depth i64, roots (Vec i64), ; keep.lun: who releases it
+                  later bool])                             ; a `defer` uses it at the end of its scope
 (defn new-local [name str, t i64, mut bool, param bool, line i64] -> Local
   (Local :name name :ty t :mut mut :param param :line line :oct -1
          :esc false :alias param :taint false :sole false :retf false
-         :own false :keep false :pin false :moved false :depth 0 :roots (new (Vec i64))))
+         :own false :keep false :pin false :moved false :depth 0 :roots (new (Vec i64)) :later false))
 
 (defstruct Fn [name str, def i64, mod i64, sx Sexp, bstart i64, ptys (Vec i64), nparam i64, ret i64,
                locals (Vec Local), body Node, reqs (Vec Node), enss (Vec Node), resl i64,
