@@ -1,4 +1,4 @@
-/* The colors and letters of the book "Between Orbits", for home.html and index.html. */
+/* The colors and letters of the book "Between Orbits", for index.html and tutorial.html. */
 @font-face { font-family: "Inter Tight"; font-weight: 300 600; src: url(home/inter-tight.woff2) format("woff2"); font-display: swap; }
 @font-face { font-family: Newsreader; src: url(home/newsreader.woff2) format("woff2"); font-display: swap; }
 :root {

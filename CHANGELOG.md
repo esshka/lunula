@@ -6,6 +6,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
+
 ## [0.5.0] - 2026-12-31
 
 This is the first public version. The language has a new name: Lichor is Lunula now. The prover knows more: fields of structs, and functions of any size. If you come from 0.4.1:

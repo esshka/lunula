@@ -24,7 +24,7 @@ bench: bin/lunula          ## time the benchmarks
 bench-rust: bin/lunula     ## compare the benchmarks with Rust (needs rustc)
 	python3 bench/compare.py
 
-web: bin/lunula            ## the tutorial with the compiler as wasm, in build/web: any web server can show it
+web: bin/lunula            ## the home page and the tutorial with the compiler as wasm, in build/web: any web server can show it
 	rm -rf build/web && mkdir -p build/web
 	cp -R web/*.html web/*.css web/*.js web/home build/web/
 	cp docs/TUTORIAL.md build/web/tutorial.md

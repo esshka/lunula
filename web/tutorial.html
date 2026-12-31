@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learn Lunula</title>
+<meta name="description" content="A tutorial for Lunula, a small compiled Lisp. The compiler runs in this page.">
+<link rel="icon" href="home/favicon.svg">
+<link rel="stylesheet" href="book.css">
+<link rel="stylesheet" href="learn.css">
+<body>
+<header>
+  <h1><a href="./"><img src="home/logo.svg" alt="Lunula" width="180" height="40"></a></h1>
+  <label for="lessons">Lesson</label>
+  <select id="lessons"></select>
+  <p id="progress"></p>
+</header>
+<main>
+  <article id="lesson" tabindex="-1"></article>
+  <section id="work" aria-label="Your program">
+    <div id="editor">
+      <pre aria-hidden="true"></pre>
+      <textarea id="code" aria-label="Code" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off"></textarea>
+    </div>
+    <div id="bar">
+      <button id="run" class="main" title="Ctrl+Enter or ⌘Enter" disabled>Run</button>
+      <button id="test" title="Run each deftest" disabled>Test</button>
+      <button id="verify" title="Show how many checks the compiler removed" disabled>Proofs</button>
+      <button id="stop" hidden>Stop</button>
+      <p id="status" role="status">Loading the compiler…</p>
+    </div>
+    <iframe id="page" title="The page that your program makes" hidden></iframe>
+    <div id="console">
+      <div id="log" role="log" aria-label="Output" tabindex="0"></div>
+      <label id="prompt"><span aria-hidden="true">&gt;</span>
+        <textarea id="input" rows="1" aria-label="Console: type a form and press Enter" placeholder="(+ 1 2)" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" disabled></textarea>
+      </label>
+    </div>
+  </section>
+</main>
+<script type="module" src="learn.js"></script>
+</html>

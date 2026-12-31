@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/TUTORIAL.md">Tutorial</a> ·
+  <a href="https://esshka.github.io/lunula/tutorial.html">Tutorial</a> ·
   <a href="docs/LANGUAGE.md">Language</a> ·
   <a href="examples">Examples</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a> ·
@@ -82,13 +82,14 @@ sudo ln -s "$PWD/bin/lunula" /usr/local/bin/lunula
 
 ## Learn it in your browser
 
+Open **[esshka.github.io/lunula](https://esshka.github.io/lunula/)**. Its [tutorial](https://esshka.github.io/lunula/tutorial.html) has an editor
+and a console. The compiler runs in the page, as 410 KB of WebAssembly that it made itself, so there is no server behind it. To have the
+same pages on your computer:
+
 ```sh
 make web
 python3 -m http.server -d build/web 8000      # then open http://localhost:8000
 ```
-
-This is the [tutorial](docs/TUTORIAL.md) with an editor and a console. The compiler runs in the page, as 390 KB of WebAssembly that it made
-itself, so there is no server behind it.
 
 ## Commands
 

@@ -1,4 +1,4 @@
-// The programs and numbers of home.html; tests/web.mjs checks them. `bad` does not compile with the error `code`; `good` is the same program after one change, and prints `out`.
+// The programs and numbers of index.html; tests/web.mjs checks them. `bad` does not compile with the error `code`; `good` is the same program after one change, and prints `out`.
 export const demos = [
   {
     name: 'A missing test', word: 'Proved, so it runs', button: 'Add the missing test', code: 'octagon_contract_violation',
