@@ -6,6 +6,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2027-01-01
+
+An editor server, a larger library, `defer`, `derive`, and a program that stops shows its calls. This version also fixes two errors that can
+make a correct program do wrong things: a wrong proof, and a value that was released too early. **Build your programs again.** If you come from 0.5.0:
+
+- The prover is more careful with the smallest number, so with `--strict` a program can need one more test.
+- An `extern` with text after its types does not compile now. Only `:from "library"` can be there.
+- `defer`, `wrap+`, `wrap-` and `wrap*` are names of the language now. Rename a function of yours that has one of these names.
+- After an error, there are more lines on stderr: the calls. Look at this if a script compares the full text.
+- A wasm module that uses `net` imports more C functions. If your own page gives them, look at the list of imports.
+
 ### Added
 
 - `std/url` reads and joins URLs (RFC 3986), encodes and decodes percent sequences, and reads and builds queries.

@@ -26,18 +26,10 @@ The stronger prover moved to 0.5.
 Released. The prover follows struct fields and functions of any size, a failed proof says what is missing, and `lunula fmt` formats the
 source. The [changelog](../CHANGELOG.md) has the list. The tools for editors moved to 0.6.
 
-## 0.6 — tools, and larger programs
+## 0.6 — tools, and a larger library
 
-| Item | Done when |
-|---|---|
-| Highlighting for editors | VS Code, Vim and Emacs show `.lun` files in color, with the words of `web/syntax.js` |
-| Debugger information | `lldb` stops at a line of a `.lun` file and shows integer locals |
-| Packages | a program can use a library from a git address with a fixed version |
-| Server sockets | done: `std/net` can listen, and [an example](../examples/server.lun) serves a page |
-| HTTPS | `std/net` reaches an `https://` address; choose first: system library or own code |
-| Separate compilation | a small edit in a large program does not compile everything again |
-
-Done: the [editor server](EDITORS.md), `lunula lsp`.
+Released. Editors show errors and types with `lunula lsp`, `std/net` can be a server, programs start without a shell, and `defer`, `derive` and
+`--checked-arith` are there. The [changelog](../CHANGELOG.md) has the list. What was still open moved to 0.7.
 
 ## 0.7 — no LLVM
 
@@ -78,6 +70,16 @@ other than 1.
 - `wasm.lun` reads the typed AST. From MIR, it needs its blocks and loops back, but then checks and drops exist in one place only.
 
 Windows needs PE files and x86-64. It is easier after step 8, and it is not a part of this version.
+
+**Moved from 0.6**
+
+| Item | Done when |
+|---|---|
+| Highlighting for editors | VS Code, Vim and Emacs show `.lun` files in color, with the words of `web/syntax.js` |
+| Debugger information | `lldb` stops at a line of a `.lun` file and shows integer locals |
+| Packages | a program can use a library from a git address with a fixed version |
+| HTTPS | `std/net` reaches an `https://` address; choose first: system library or own code |
+| Separate compilation | a small edit in a large program does not compile everything again |
 
 ## 0.8 — effects
 
