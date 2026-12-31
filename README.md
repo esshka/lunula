@@ -97,7 +97,7 @@ python3 -m http.server -d build/web 8000      # then open http://localhost:8000
 |---|---|
 | `lunula run f.lun [args]` | compile and run |
 | `lunula watch f.lun [args]` | run, and swap in new code on save without a restart |
-| `lunula build f.lun [-o out]` | native binary; `--strict`, `--paranoid`, `--dev`, `--arch native`, `--emit-ir`, `--emit-mir` |
+| `lunula build f.lun [-o out]` | native binary; `--strict`, `--checked-arith`, `--paranoid`, `--dev`, `--arch native`, `--emit-ir`, `--emit-mir` |
 | `lunula build --target wasm32 f.lun` | standalone `.wasm` |
 | `lunula test f.lun folder` | run the `(deftest ...)` blocks of files and folders |
 | `lunula fmt f.lun folder` | format the source; `--check` only names the files that differ |

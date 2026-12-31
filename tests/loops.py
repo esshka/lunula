@@ -2,7 +2,7 @@
 """Random loops over arrays: our own code generator, which changes loops a lot, against LLVM without optimization.
 
 Arrays have random lengths and sometimes two names; indexes can leave them, and then both programs must stop with the
-same message. The shapes are the ones that the passes look for: sums, conditions, stores, searches, rows of a matrix,
+same message. Every second program uses --checked-arith, so sums can stop them too. The shapes are the ones that the passes look for: sums, conditions, stores, searches, rows of a matrix,
 points that iterate until they escape, structs of f64, fields with two names, and small functions as arguments. Usage: python3 tests/loops.py [count] [seed]
 """
 import os, random, subprocess, sys, tempfile
@@ -157,8 +157,9 @@ PRE = '''(var calls 0)
 def one(d, i):
     src = G(random.Random(SEED * 1000003 + i)).source()
     p = f'{d}/p{i}.lun'; open(p, 'w').write(src)
+    opt = ['--checked-arith'] if i % 2 else []
     for back, flag in (('own', '--release'), ('llvm', '--dev')):
-        c = subprocess.run(['bin/lunula', 'build', flag, p, '-o', f'{d}/p{i}-{back}'], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': back, 'LUNULA_CHECK': '1'})
+        c = subprocess.run(['bin/lunula', 'build', *opt, flag, p, '-o', f'{d}/p{i}-{back}'], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': back, 'LUNULA_CHECK': '1'})
         if c.returncode: sys.exit(f'build with {back} failed: {c.stderr[:600]}\nprogram {i} of seed {SEED}')
     stops = 0
     for f in range(PER):

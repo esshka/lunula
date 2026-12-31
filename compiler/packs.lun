@@ -9,6 +9,7 @@
 (var ck-need (new (Vec (Vec i64))))                        ; check -> the entities in it
 (var ck-node (new (Vec Node)))
 (var ck-bit (new (Vec i64)))                               ; the flag that says it is proved; 0: always look
+(var ck-arith (new (Vec Node)))                             ; checks of --checked-arith: they get the runs that are left
 (var pk-in (new (Vec bool)))
 (var pk (new (Vec i64)))
 
@@ -104,6 +105,7 @@
   (cond
     ((and (= k N-BIN) (>= (.x n) O-EQ)) (link-all (flow-of n)))
     ((and (= k N-BIN) (or (= (.x n) O-DIV) (= (.x n) O-REM)) (= (.ty n) TY-I64)) (add-check n F-PROVED (flow-of (nk n 1))))
+    ((is-arith n) (.push ck-arith n))
     ((is-assign n) (def t (target-of n)) (when (>= t 0) (link-from t (assigned n))))
     ((or (= k N-AT) (= k N-ATSET))
      (def v (flow-of (nk n 0)))
@@ -124,7 +126,7 @@
   (for [i 0 nn] (find-links f (nk n i))))
 
 (defn link-function [f Fn]
-  (.clear gr-strong) (.clear gr-weak) (.clear ck-need) (.clear ck-node) (.clear ck-bit) (.clear ck-done)
+  (.clear gr-strong) (.clear gr-weak) (.clear ck-need) (.clear ck-node) (.clear ck-bit) (.clear ck-done) (.clear ck-arith)
   (for [i 0 (ent-count)] (.push gr-strong (new (Vec i64))) (.push gr-weak (new (Vec i64))))
   (find-links f (.body f))
   (for [i 0 (.len (.reqs f))] (link-all (flow-of (at (.reqs f) i))))
@@ -132,7 +134,8 @@
     (def v (flow-of (at (.enss f) i)))
     (link-all v)
     (add-check g-dummy 0 v))
-  (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0)) (link-from (.resl f) (.body f))))
+  (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0)) (link-from (.resl f) (.body f)))
+  (for [i 0 (.len ck-arith)] (add-check (at ck-arith i) F-PROVED (flow-of (at ck-arith i)))))
 
 (defn pack-add [e i64] (unless (at pk-in e) (set! (at pk-in e) true) (.push pk e)))
 (defn pack-grow [weak bool, most i64, limit i64]           ; the nearest variables first, but not through one with more than `most` others
@@ -161,7 +164,8 @@
       (ent-set-oct e n) (inc! n)))
   (when (= (.len pl) 0) (set! pl-first n))
   (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0) (is-var-ty (.ret f))) (ent-set-oct (.resl f) 0))
-  (set! od (* n 2)))
+  (set! od (* n 2))
+  (when g-checked (note-sizes)))
 
 (defn analyse-packs [f Fn]
   (link-function f)

@@ -21,11 +21,13 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 8 | `holds.lun`, `keep.lun` | what is inside each type; who owns each value, and where it is released: see [Memory](#memory) |
 | 9 | `caps.lun` | what each function can reach; the order of global initializers |
 | 10 | `oct.lun`, `verify.lun`, `contracts.lun` | the octagon domain; the prover that runs functions over it; calls and their contracts |
+| 10 | `overflow.lun` | `--checked-arith`: which operations have a check, and the proof that a result fits |
 | 10 | `places.lun`, `packs.lun`, `explain.lun` | the fields that the prover can follow, and who changes them; which variables each run gets; the text of a failed proof |
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |
 | 12 | `lower.lun`, `lower-program.lun` | typed AST to MIR: expressions and checks; whole programs and hot builds |
 | 12 | `libraries.lun` | `extern` with `:from`: the lookup at the first call, and the list for `lunula audit` |
 | 12 | `trace.lun` | the place of each call in the source, for the calls that a program shows when it stops |
+| 12 | `checked.lun` | the code of an overflow check, in MIR and in wasm |
 | 12 | `release.lun` | the code that counts owners and releases values |
 | 12 | `owncheck.lun` | a second look at the releases: see [Memory](#memory) |
 | 13 | `opt.lun` and the files in [The optimizer](#the-optimizer) | faster MIR |
@@ -173,6 +175,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
 | `loops` | a program for each pass of the optimizer; random loops, and random objects with several names, that must do the same as with LLVM |
+| `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |
 | `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |

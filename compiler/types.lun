@@ -79,6 +79,7 @@
 (def F-GIVE 256)     ; the value of this node must belong to who gets it
 (def F-LATE 512)     ; a temporary that lives until the end of the block: it is the local `tmp`
 (def F-HAND 1024)    ; an operand that gives its value to the operation
+(def F-WRAP 2048)    ; wrap+, wrap- or wrap*: no check with --checked-arith
 
 (defstruct Node [k i64, ty i64, line i64, col i64, file i64, x i64, y i64, s str,
                  kids (Vec Node), ids (Vec i64), flag i64, tmp i64, caps (Vec Node)]) ; caps: what a closure captures, as nodes

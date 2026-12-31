@@ -18,6 +18,7 @@
 (include "packs.lun")
 (include "explain.lun")
 (include "contracts.lun")
+(include "overflow.lun")
 (include "verify.lun")
 (include "mir.lun")
 (include "trace.lun")
@@ -25,6 +26,7 @@
 (include "release.lun")
 (include "lower.lun")
 (include "libraries.lun")
+(include "checked.lun")
 (include "lower-program.lun")
 (include "owncheck.lun")
 (include "llvm.lun")
@@ -88,6 +90,7 @@
   (println "      --release | --dev               fast program (default), or fast build; differs only with LLVM")
   (println "      --arch native|portable          tune for this CPU, or run anywhere (default); only with LLVM")
   (println "      --strict                        reject any bounds or division check that is not proved")
+  (println "      --checked-arith                 stop when a result of + - * does not fit in i64; also for run, watch, test, check, verify")
   (println "      --paranoid                      keep checks the verifier removed; report any that fail")
   (println "      --emit-ir                       write LLVM IR instead of a binary")
   (println "      --emit-mir                      write the middle form of the compiler instead of a binary")
@@ -184,12 +187,13 @@
   (def t (sys/env "TMPDIR"))
   (str (if (> (str/len t) 0) t "/tmp") "/lunula-" (sys/pid) "-" tag))
 
+(var g-arg 2)                                              ; the first argument after the command and its options
 (defn cmd-run [path str] -> i64
   (def bin (temp-path "run"))
   (when (!= (native path bin "-O1" false) 0) (return 1))
   (def cmd (new StringBuilder))
   (.push cmd (quote-arg bin))
-  (for [i 3 (sys/argc)] (.push cmd " ") (.push cmd (quote-arg (sys/arg i))))
+  (for [i (+ g-arg 1) (sys/argc)] (.push cmd " ") (.push cmd (quote-arg (sys/arg i))))
   (def rc (sys/exec (.finish cmd)))
   (sys/exec (str "rm -f " (quote-arg bin)))
   rc)
@@ -223,7 +227,7 @@
     (when (str/contains (fs/read-text f) with) (.push out f)))
   true)
 (defn run-tests [path str, bin str] -> bool                ; false: the user stopped it
-  (def built (sys/exec (str (quote-arg (sys/arg 0)) " build --test " (quote-arg path) " -o " (quote-arg bin))))
+  (def built (sys/exec (str (quote-arg (sys/arg 0)) " build --test " (if g-checked "--checked-arith " "") (quote-arg path) " -o " (quote-arg bin))))
   (when (!= built 0) (inc! t-broken) (return (!= built 130)))
   (def names (lines-of (fs/read-text (str bin ".names"))))
   (for [i 0 (.len names)]
@@ -234,7 +238,7 @@
   true)
 (defn test-all [tmp str] -> i64
   (def files (new (Vec str)))
-  (for [i 2 (sys/argc)] (unless (find-files (sys/arg i) "(deftest" tmp files) (return 1)))
+  (for [i g-arg (sys/argc)] (unless (find-files (sys/arg i) "(deftest" tmp files) (return 1)))
   (for [i 0 (.len files)]
     (when (> (.len files) 1) (println (at files i)))
     (unless (run-tests (at files i) (str tmp i)) (return 130)))
@@ -314,6 +318,7 @@
           ((= a "--strict") (set! g-strict true))
           ((= a "--hot") (set! g-hot true) (set! flags "-O1 -shared -fPIC"))
           ((= a "--paranoid") (set! g-paranoid true))
+          ((= a "--checked-arith") (set! g-checked true))
           ((= (str/byte-at a 0) 45) (eprintln "lunula: unknown option " a) (return 1))
           (else (set! in a)))
     (inc! i))
@@ -340,7 +345,8 @@
   (var fns 0)
   (for [i 0 (.len g-fns)] (unless (.std (at g-fns i)) (inc! fns)))
   (println "verified: fns=" fns " bounds_elided=" g-bounds-proved "/" g-bounds-total
-           " div0_elided=" g-div-proved "/" g-div-total " musttail=" g-tail-calls)
+           " div0_elided=" g-div-proved "/" g-div-total " musttail=" g-tail-calls
+           (if g-checked (str " overflow_elided=" g-arith-proved "/" g-arith-total) ""))
   0)
 
 (defn cmd-audit [path str] -> i64
@@ -439,8 +445,8 @@
   (unless (fs/exists path) (eprintln "lunula: cannot read " path) (return 1))
   (def cmd (new StringBuilder))
   (def tmp (quote-arg (temp-path "hot")))
-  (.push cmd (str "LUNULA_HOT_TMP=" tmp " LUNULA=" (quote-arg (str bin "/lunula")) " " (quote-arg (str bin "/lunula-hot"))))
-  (for [i 2 (sys/argc)] (.push cmd " ") (.push cmd (quote-arg (sys/arg i))))
+  (.push cmd (str "LUNULA_HOT_TMP=" tmp " LUNULA_HOT_OPTIONS=" (if g-checked "--checked-arith" "") " LUNULA=" (quote-arg (str bin "/lunula")) " " (quote-arg (str bin "/lunula-hot"))))
+  (for [i g-arg (sys/argc)] (.push cmd " ") (.push cmd (quote-arg (sys/arg i))))
   (def run (.finish cmd))
   (while true
     (def rc (sys/exec run))
@@ -458,21 +464,25 @@
   (unless (fs/exists bin) (eprintln "lunula: " bin " is missing; run boot/bootstrap.sh") (return 1))
   (sys/exec (str "LUNULA_HOME=" (quote-arg home) " exec " (quote-arg bin))))
 
+(defn take-option [cmd str, a str] -> bool                 ; an option between a command and its file; `build` reads its own
+  (def look (or (= cmd "check") (= cmd "verify")))
+  (cond ((and look (= a "--strict")) (set! g-strict true) true)
+        ((and (or look (= cmd "run") (= cmd "test") (= cmd "watch")) (= a "--checked-arith")) (set! g-checked true) true)
+        (else false)))
+
 (defn main [] -> i64
   (set! g-host (sys/host))
   (def argc (sys/argc))
   (def cmd (if (> argc 1) (sys/arg 1) "help"))
-  (var a (sys/arg 2))
-  (when (and (= a "--strict") (or (= cmd "check") (= cmd "verify")))
-    (set! g-strict true)
-    (set! a (sys/arg 3)))
+  (while (take-option cmd (sys/arg g-arg)) (inc! g-arg))
+  (def a (sys/arg g-arg))
   (cond
     ((or (= cmd "--version") (= cmd "-V") (= cmd "version")) (println VERSION) 0)
     ((or (= cmd "--help") (= cmd "-h") (= cmd "help")) (usage) 0)
     ((= cmd "repl") (cmd-repl))
     ((= cmd "lsp") (cmd-lsp))
     ((= cmd "build") (cmd-build))
-    ((< argc 3) (eprintln "lunula " cmd ": missing input file (see lunula help)") 1)
+    ((<= argc g-arg) (eprintln "lunula " cmd ": missing input file (see lunula help)") 1)
     ((= cmd "run") (cmd-run a))
     ((= cmd "watch") (cmd-watch a))
     ((= cmd "test") (cmd-test))

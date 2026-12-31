@@ -4,10 +4,10 @@ import os, re, signal, subprocess, sys, tempfile, threading, time
 D = os.environ['TMPDIR'] = tempfile.mkdtemp(); fails = 0; lat = []
 
 class App:
-    def __init__(s, name, src, extra={}):
+    def __init__(s, name, src, extra={}, opts=()):
         s.p = f'{D}/{name}.lun'; s.w(src)
         for f, t in extra.items(): open(f'{D}/{f}', 'w').write(t)
-        s.out = []; s.pr = subprocess.Popen(['bin/lunula', 'watch', s.p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=os.setsid)
+        s.out = []; s.pr = subprocess.Popen(['bin/lunula', 'watch', *opts, s.p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=os.setsid)
         threading.Thread(target=lambda: [s.out.append((time.time(), l.rstrip())) for l in s.pr.stdout], daemon=True).start()
     def w(s, src, f=None): open(f or s.p, 'w').write(src); s.t = time.time()
     def want(s, pat, since=None, t=6):
@@ -98,6 +98,10 @@ c = App('c', '(defn main [] (println "x")) (defn tick [] (println (at [1 2] (str
 c.w('(defn main [] (println "fixed")) (defn tick [] -> bool false)'); c.want('^fixed'); c.pr.wait(10)
 case('no tick: main runs again after a change')
 d = App('d', '(var runs 0) (defn main [] (inc! runs) (println "hi " runs " " (sys/argc)))'); d.want('^hi 1 1'); d.edit('(var runs 0) (defn main [] (inc! runs) (println "yo " runs))', '^yo 2'); d.stop()
+case('--checked-arith holds for each new version')
+CHK = '(var n 9223372036854775806) (defn main [] (println "start")) (defn tick [] (println "n " (- n 1)) (sys/sleep-ms 50))'
+e = App('e', CHK, opts=['--checked-arith']); e.want('^n 9223372036854775805')
+e.w(CHK.replace('(- n 1)', '(do (inc! n) n)')); e.want(r'^n 9223372036854775807'); e.want(r'the result of 9223372036854775807 \+ 1 does not fit in i64'); e.want('waiting for a change'); e.stop()
 subprocess.run(f'rm -rf {D}', shell=True)
 print(f'hot reload: {fails} failed, median {sorted(lat)[len(lat)//2]} ms from save seen to live')
 sys.exit(fails != 0)

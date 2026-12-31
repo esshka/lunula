@@ -30,7 +30,7 @@
 (defn- trig [x f64, add i64] -> f64
   (def q (round (/ x 1.5707963267948966)))
   (def r (- (- x (* q 1.5707963267341256)) (* q 6.077100506506192e-11)))
-  (def n (bit-and (+ (as i64 q) add) 3))
+  (def n (bit-and (wrap+ (as i64 q) add) 3))
   (def z (* r r))
   (def odd (= (bit-and n 1) 1))
   (var t (if odd 1.0 r)) (var s t) (var k (if odd 1 2))

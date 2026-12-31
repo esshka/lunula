@@ -1,0 +1,88 @@
+;; checked.lun — the code of a check of overflow.lun, in MIR and in wasm.
+;; In MIR it is a rare branch in front of or behind an operation that wraps, made of instructions that all passes know.
+;; So the optimizer and LLVM need no rule for it.
+
+;; --- one constant operand: the other one must be in a range -------------------------------------------------
+
+(var fit-lo 0) (var fit-hi 0)
+(defn find-range [n Node] -> i64                           ; the operand that must be in fit-lo ... fit-hi: 0 or 1, or -1 if no operand is constant
+  (def op (arith-op n))
+  (def neg (= (.k n) N-NEG))
+  (def right (and (not neg) (= (.k (nk n 1)) N-INT)))
+  (unless (or neg right (= (.k (nk n 0)) N-INT)) (return -1))
+  (def c (cond (neg 0) (right (.x (nk n 1))) (else (.x (nk n 0)))))
+  (def least (i64-min)) (def most (i64-max))
+  (set! fit-lo least) (set! fit-hi most)
+  (cond ((= op O-ADD) (if (>= c 0) (set! fit-hi (- most c)) (set! fit-lo (- least c))))
+        ((and (= op O-SUB) right) (if (>= c 0) (set! fit-lo (+ least c)) (set! fit-hi (+ most c))))
+        ((= op O-SUB) (if (>= c 0) (set! fit-lo (- c most)) (set! fit-hi (- c least))))
+        ((or (= c 0) (= c 1)) (do))
+        ((= c -1) (set! fit-lo (- 0 most)))
+        ((> c 1) (set! fit-lo (/ least c)) (set! fit-hi (/ most c)))
+        (else (set! fit-lo (/ most c)) (set! fit-hi (/ least c))))
+  (if right 0 1))
+(defn no-limits [] -> bool (and (= fit-lo (i64-min)) (= fit-hi (i64-max))))
+
+;; --- MIR --------------------------------------------------------------------------------------------------------
+
+(defn test-range [v i64, bad i64, ok i64]
+  (cond ((= fit-hi (i64-max)) (brc O-LT v (int-v fit-lo) bad ok 1))
+        ((= fit-lo (i64-min)) (brc O-GT v (int-v fit-hi) bad ok 1))
+        (else                                              ; one comparison: v - lo is below the size of the range, unsigned
+         (def d (bin-v O-SUB v (int-v fit-lo)))
+         (def size (+ (- fit-hi fit-lo) 1))
+         (if (= size (i64-min)) (brc O-LT d (int-v 0) bad ok 1) (brc O-UGE d (int-v size) bad ok 1)))))
+(defn gen-arith [n Node, a i64, b i64] -> i64              ; a and b: the registers of the operands
+  (def op (arith-op n))
+  (unless (and (is-arith n) (not (proved n))) (return (bin-v op a b)))
+  (def side (find-range n))
+  (when (and (>= side 0) (no-limits)) (return (bin-v op a b)))
+  (def bad (blk)) (def ok (blk))
+  (var r -1)
+  (cond ((>= side 0) (test-range (if (= side 0) a b) bad ok))
+        ((= op O-MUL)
+         (set! r (bin-v op a b))
+         (brc O-NE (bin-v O-MULH a b) (bin-v O-SHR r (int-v 63)) bad ok 1))
+        (else
+         (set! r (bin-v op a b))
+         (def x (if (= op O-ADD) (bin-v O-XOR b r) (bin-v O-XOR a b)))
+         (brc O-LT (bin-v O-AND (bin-v O-XOR a r) x) (int-v 0) bad ok 1)))
+  (at-blk bad)
+  (def as (two a b)) (.push as (adr-v (str-const (show-op op)))) (.push as (where n))
+  (stop-with "overflow-fail" as)
+  (at-blk ok)
+  (if (< r 0) (bin-v op a b) r))
+
+;; --- wasm ---------------------------------------------------------------------------------------------------------
+
+(defn warith-op [op i64] (wop (cond ((= op O-ADD) 124) ((= op O-SUB) 125) (else 126))))
+(defn wcompare [v i64, k i64, op i64] (wget v) (wconst k) (wop op)) ; leaves an i32
+(defn wgen-arith [n Node]                                  ; both operands are on the stack
+  (def op (arith-op n))
+  (def side (if (is-arith n) (find-range n) -1))
+  (when (or (not (is-arith n)) (has-flag n F-PROVED) (and (>= side 0) (no-limits))) (warith-op op) (return))
+  (def b (wtemp TY-I64)) (def a (wtemp TY-I64)) (def r (wtemp TY-I64))
+  (wset b) (wset a)
+  (wget a) (wget b) (warith-op op) (wset r)
+  (cond ((>= side 0)
+         (def v (if (= side 0) a b))
+         (wcompare v fit-lo 83) (wcompare v fit-hi 85) (wop 114)) ; v < lo or v > hi
+        ((= op O-MUL) (wproduct a b r))
+        (else
+         (wget a) (wget r) (wop 133)
+         (wget b) (wget (if (= op O-ADD) r a)) (wop 133)
+         (wop 131) (wconst 0) (wop 83)))
+  (wblock 4 64)
+  (wget a) (wget b) (wconst (wstr (show-op op))) (wwhere n) (wcall-core "overflow-fail")
+  (wend)
+  (wget r))
+(defn wproduct [a i64, b i64, r i64]                       ; leaves an i32: r = a * b is not the product
+  (wget a) (wconst 2147483648) (wop 124) (wget b) (wconst 2147483648) (wop 124) (wop 132)
+  (wconst 32) (wop 136) (wconst 0) (wop 82)                ; two numbers of 32 bits always fit, and this is much faster than a division
+  (wblock 4 127)
+  (wcompare a -1 81)
+  (wblock 4 127) (wcompare b (i64-min) 81)
+  (wop 5) (wget a) (wop 80)
+  (wblock 4 127) (w32 0) (wop 5) (wget r) (wget a) (wop 127) (wget b) (wop 82) (wend)
+  (wend)
+  (wop 5) (w32 0) (wend))

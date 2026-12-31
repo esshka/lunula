@@ -38,7 +38,7 @@
 (defn lib-path [] -> str (str tmp "/v" version ".so"))
 
 (defn build-command [] -> str
-  (str "\"$LUNULA\" build --hot '" (str/replace app "'" "'\\''") "' -o '" (lib-path) "' 2> '" tmp "/err'; echo $? > '" tmp "/rc'"))
+  (str "\"$LUNULA\" build --hot " (sys/env "LUNULA_HOT_OPTIONS") " '" (str/replace app "'" "'\\''") "' -o '" (lib-path) "' 2> '" tmp "/err'; echo $? > '" tmp "/rc'"))
 
 (defn snapshot [] (each [f files] (.put seen f (fs/read-text f))))
 (defn changed? [] -> bool

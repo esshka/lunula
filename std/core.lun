@@ -134,10 +134,10 @@
 
 (defn find-byte [p Ptr, from i64, n i64, c i64] -> i64     ; the first place of the byte c in from..n, or n; 8 bytes at a time
   (var i from)
-  (def all (* c 72340172838076673))                        ; c in each byte
+  (def all (wrap* c 72340172838076673))                    ; c in each byte
   (while (<= (+ i 8) n)
     (def x (bit-xor (raw/load i64 p i) all))               ; now look for a byte 0
-    (def hit (bit-and (- x 72340172838076673) (bit-and (bit-not x) -9187201950435737472)))
+    (def hit (bit-and (wrap- x 72340172838076673) (bit-and (bit-not x) -9187201950435737472)))
     (when (!= hit 0) (return (+ i (>> (raw/ctz hit) 3))))
     (+= i 8))
   (while (< i n) (when (= (raw/load8 p i) c) (return i)) (inc! i))
@@ -152,7 +152,7 @@
   (- (.len a) (.len b)))
 
 (defn hash-i64 [x i64] -> i64                              ; the high half is the best one
-  (def a (* (bit-xor x (>>> x 32)) -7046029254386353131))
+  (def a (wrap* (bit-xor x (>>> x 32)) -7046029254386353131))
   (bit-xor a (>>> a 32)))
 (defn hash-str [s str] -> i64
   (def p (cstr s))
@@ -165,7 +165,7 @@
     (return (hash-i64 (bit-xor (<< h 56) w))))
   (var i 0)
   (while (< (+ i 8) n)
-    (set! h (* (bit-xor h (raw/load i64 p i)) -7046029254386353131))
+    (set! h (wrap* (bit-xor h (raw/load i64 p i)) -7046029254386353131))
     (set! h (bit-xor h (>>> h 32)))
     (+= i 8))
   (hash-i64 (bit-xor h (raw/load i64 p (- n 8)))))
@@ -443,6 +443,9 @@
 (defn div-fail [where str]
   (eprintln-str (str where ": division by zero"))
   (fail-exit))
+(defn overflow-fail [a i64, b i64, op str, where str]      ; only with --checked-arith
+  (eprintln-str (str where ": the result of " a " " op " " b " does not fit in i64"))
+  (fail-exit))
 (defn test-number [] -> i64                                ; which test a program of `lunula test` runs: its first argument
   (when (< (raw/argc) 2) (return 0))
   (def p (raw/load Ptr (raw/argv) 8))
@@ -497,8 +500,8 @@
     (def h (>>> (hash-of k) 32))
     (def mask (.mask self))
     (def bits (bit-xor mask 4294967295))
-    (def want (* (bit-and h bits) BOTH))
-    (def keep (* bits BOTH))
+    (def want (wrap* (bit-and h bits) BOTH))
+    (def keep (wrap* bits BOTH))
     (var g (bit-and h (bit-and mask -4)))
     (while true
       (def p (raw/add (.slots self) (* g 4)))
@@ -506,8 +509,8 @@
       (def a (bit-and (bit-xor (raw/load i64 p 0) want) keep))
       (def b (bit-and (bit-xor (raw/load i64 p 8) want) keep))
       ;; bits 0 and 32: slots 0 and 1; bits 1 and 33: slots 2 and 3
-      (var m (bit-or (>>> (bit-and (- a BOTH) (bit-and (bit-not a) TOPS)) 31)
-                     (>>> (bit-and (- b BOTH) (bit-and (bit-not b) TOPS)) 30)))
+      (var m (bit-or (>>> (bit-and (wrap- a BOTH) (bit-and (bit-not a) TOPS)) 31)
+                     (>>> (bit-and (wrap- b BOTH) (bit-and (bit-not b) TOPS)) 30)))
       (while (!= m 0)
         (def q (raw/ctz m))
         (def i (+ g (<< (bit-and q 1) 1) (>> q 5)))

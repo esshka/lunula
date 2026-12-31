@@ -18,6 +18,7 @@
 (include "../compiler/packs.lun")
 (include "../compiler/explain.lun")
 (include "../compiler/contracts.lun")
+(include "../compiler/overflow.lun")
 (include "../compiler/verify.lun")
 
 (var seed 1)

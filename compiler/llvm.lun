@@ -115,6 +115,10 @@
      (def q (op1 (str text d)))
      (def w (if (= op O-DIV) (op1 (str "sub i64 0, " a)) "0"))
      (op1 (str "select i1 " m ", i64 " w ", i64 " q)))
+    ((= op O-MULH)
+     (def x (op1 (str "sext i64 " a " to i128"))) (def y (op1 (str "sext i64 " b " to i128")))
+     (def h (op1 (str "lshr i128 " (op1 (str "mul i128 " x ", " y)) ", 64")))
+     (op1 (str "trunc i128 " h " to i64")))
     ((and (>= op O-SHL) (<= op O-USHR)) (op1 (str text (op1 (str "and i64 " b ", 63")))))
     (else (op1 (str text b)))))
 

@@ -126,7 +126,7 @@
 
 (defn ways [n i64] -> i64 (if (< n 2) 1 (+ (ways (- n 1)) (ways (- n 2)))))
 (defn count-down [n i64, acc i64] -> i64 (if (= n 0) acc (count-down (- n 1) (+ acc n))))
-(defn total [n i64] -> i64 (if (= n 0) 0 (+ n (total (- n 1)))))
+(defn total [n i64] -> i64 (if (= n 0) 0 (wrap+ n (total (- n 1))))) ; a check would need the calls
 (deftest "recursion"
   (assert= (ways 25) 121393)
   (assert= (count-down 1000000 0) 500000500000)

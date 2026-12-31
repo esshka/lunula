@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops net libraries os crypto hot lsp fuzz"
+ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops overflow net libraries os crypto hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -71,6 +71,7 @@ t_loops() {
   [ -z "$OWN" ] || python3 tests/loops.py "${LOOPS:-30}"; ok $? "loops that our optimizer changes, against LLVM without optimization"
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }
+t_overflow() { python3 tests/overflow.py "${OVERFLOW:-12}"; ok $? "--checked-arith: our own backend, LLVM and wasm stop at the same operation"; }
 t_net() {
   for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/sockets.lun > "$T/net" 2>&1; r=$?; [ $r = 0 ] || cat "$T/net"; ok $r "sockets that listen, accept and end, with the backend $b"; done
   python3 tests/net.py; ok $? "std/net: a client, a server, and both together"

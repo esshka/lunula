@@ -164,8 +164,8 @@
   (for [k (if neg (+ i 1) i) end]
     (def c (str/byte-at src k))
     (unless (digit? c) (return (as i64 (float-at src i 0.0))))
-    (set! v (- (* v 10) (- c \0))))
-  (if neg v (- v)))
+    (set! v (wrap- (wrap* v 10) (- c \0))))
+  (if neg v (wrap- v)))
 (defn- float-at [src str, i i64, d f64] -> f64
   (unless (num? src i) (return d))
   (str/to-f64 (str/slice src i (skip src i))))

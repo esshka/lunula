@@ -79,5 +79,6 @@
   (core-fn "small-alloc") (core-fn "small-free") (core-fn "small-realloc")
   (core-fn "check-alloc") (core-fn "check-free") (core-fn "check-realloc") (core-fn "check-resize") (core-fn "check-end") (core-fn "check-nothing")
   (core-fn "test-number")
+  (when g-checked (core-fn "overflow-fail") (do))
   (check-pending)
   m)

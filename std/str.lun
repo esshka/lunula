@@ -21,9 +21,9 @@
   (while (and (< i (.len s)) (<= (at s i) 32)) (inc! i))
   (when (and (< i (.len s)) (or (= (at s i) \-) (= (at s i) \+))) (set! neg (= (at s i) \-)) (inc! i))
   (while (and (< i (.len s)) (>= (at s i) \0) (<= (at s i) \9))
-    (set! v (+ (* v 10) (- (at s i) \0)))
+    (set! v (wrap+ (wrap* v 10) (- (at s i) \0)))
     (inc! i))
-  (if neg (- v) v))
+  (if neg (wrap- v) v))
 (defn to-f64 [s str] -> f64
   (if-target wasm32 (to-f64-soft s) (core/strtod (core/cstr s) (raw/null))))
 (defn to-f64-soft [s str] -> f64

@@ -61,6 +61,7 @@
   (sp "inst" X-INST) (sp "quote" X-QUOTE) (sp "quasiquote" X-QUOTE) (sp "unquote" X-QUOTE)
   (sp "if-target" X-TARGET)
   (sp "+" X-ARITH) (sp "-" X-ARITH) (sp "*" X-ARITH) (sp "/" X-ARITH) (sp "%" X-ARITH)
+  (sp "wrap+" X-ARITH) (sp "wrap-" X-ARITH) (sp "wrap*" X-ARITH)
   (sp "bit-and" X-BIT) (sp "bit-or" X-BIT) (sp "bit-xor" X-BIT) (sp "<<" X-BIT) (sp ">>" X-BIT) (sp ">>>" X-BIT)
   (sp "bit-not" X-BITNOT) (sp "=" X-CMP) (sp "!=" X-CMP) (sp "<" X-CMP) (sp "<=" X-CMP) (sp ">" X-CMP) (sp ">=" X-CMP)
   (sp "hash-of" X-HASH) (sp "def" X-DEF) (sp "var" X-DEF)
@@ -80,6 +81,7 @@
 
 (defn op-of [s str] -> i64
   (cond ((= s "+") O-ADD) ((= s "-") O-SUB) ((= s "*") O-MUL) ((= s "/") O-DIV) ((= s "%") O-REM)
+        ((= s "wrap+") O-ADD) ((= s "wrap-") O-SUB) ((= s "wrap*") O-MUL)
         ((= s "bit-and") O-AND) ((= s "bit-or") O-OR) ((= s "bit-xor") O-XOR)
         ((= s "<<") O-SHL) ((= s ">>") O-SHR) ((= s ">>>") O-USHR)
         ((= s "=") O-EQ) ((= s "!=") O-NE) ((= s "<") O-LT) ((= s "<=") O-LE) ((= s ">") O-GT) (else O-GE)))
@@ -277,7 +279,9 @@
   (inc! c-loop)
   (def w (node2 N-WHILE TY-VOID e c (check-body e 2 TY-VOID)))
   (dec! c-loop)
-  (def st (node1 N-SET TY-VOID e (bin O-ADD TY-I64 e (mk-local id e) (int-node 1 e))))
+  (def next (bin O-ADD TY-I64 e (mk-local id e) (int-node 1 e)))
+  (add-flag next F-WRAP)                                   ; the loop ends then: see above
+  (def st (node1 N-SET TY-VOID e next))
   (set! (.x st) id)
   (.push (.kids w) st)
   (.push (.kids out) w)
@@ -364,16 +368,21 @@
   (def n (nkids e))
   (when (< n 2) (return (fail e "arity_mismatch" "arithmetic needs an operand")))
   (def op (op-of (.s (kid e 0))))
-  (var acc (check-val (kid e 1) -1))
+  (def wrap (= (str/byte-at (.s (kid e 0)) 0) 119))
+  (var acc (check-val (kid e 1) (if wrap TY-I64 -1)))
   (def t (.ty acc))
   (when (= t TY-NEVER) (return acc))
   (when (and (!= t TY-I64) (!= t TY-F64))
     (return (fail (kid e 1) "type_mismatch" (str "`" (.s (kid e 0)) "` needs i64 or f64, got " (ty-name t)))))
   (when (= n 2)
     (when (!= op O-SUB) (return acc))
-    (when (= (.k acc) N-INT) (return (int-node (- (.x acc)) e)))
-    (return (node1 N-NEG t e acc)))
-  (for [i 2 n] (set! acc (bin op t e acc (check-val (kid e i) t))))
+    (when (and (= (.k acc) N-INT) (or wrap (not (and g-checked (= (.x acc) (i64-min)))))) (return (int-node (- (.x acc)) e)))
+    (set! acc (node1 N-NEG t e acc))
+    (when wrap (add-flag acc F-WRAP))
+    (return acc))
+  (for [i 2 n]
+    (set! acc (bin op t e acc (check-val (kid e i) t)))
+    (when wrap (add-flag acc F-WRAP)))
   acc)
 
 (defn cmp-node [op i64, a Node, b Node, e Sexp] -> Node

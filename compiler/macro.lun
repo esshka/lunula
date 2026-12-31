@@ -30,6 +30,7 @@
   (.push names "second") (.push names "last") (.push names "drop") (.push names "take-n")
   (.push names "range") (.push names "name") (.push names "read-file") (.push names "partition")
   (.push names "starts-with?") (.push names "substr") (.push names "fields")
+  (.push names "wrap+") (.push names "wrap-") (.push names "wrap*")
   (for [i 0 (.len names)] (.put ct-builtins (at names i) i)))
 
 (defn truthy [e Sexp] -> bool (not (or (is-sym e "false") (is-sym e "nil"))))
@@ -198,6 +199,9 @@
     (return 0))
   (.n (at args i)))
 
+(defn ct-too-big [site Sexp] -> Sexp
+  (err site "macro_error" "the result of a calculation at compile time does not fit in i64")
+  (mk-sym site "nil"))
 (defn ct-builtin [id i64, args (Vec Sexp), site Sexp] -> Sexp
   (def n (.len args))
   (def nil (mk-sym site "nil"))
@@ -255,13 +259,19 @@
     ((and (>= id 23) (<= id 26))
      (def x (ct-int args 0 site)) (def y (ct-int args 1 site))
      (ct-bool site (cond ((= id 23) (< x y)) ((= id 24) (> x y)) ((= id 25) (<= x y)) (else (>= x y)))))
-    ((and (>= id 27) (<= id 31))
+    ((or (and (>= id 27) (<= id 31)) (and (>= id 46) (<= id 48)))
+     (def wrap (>= id 46))
+     (def op (+ O-ADD (- id (if wrap 46 27))))
      (var r (ct-int args 0 site))
-     (when (and (= id 28) (= n 1)) (return (mk-int site (- r))))
+     (def stops (and g-checked (not wrap) (<= op O-MUL)))
+     (when (and (= op O-SUB) (= n 1))
+       (when (and stops (= r (i64-min))) (return (ct-too-big site)))
+       (return (mk-int site (- r))))
      (for [i 1 n]
        (def y (ct-int args i site))
-       (when (and (>= id 30) (= y 0)) (err site "macro_error" "division by zero at compile time") (return nil))
-       (set! r (cond ((= id 27) (+ r y)) ((= id 28) (- r y)) ((= id 29) (* r y)) ((= id 30) (/ r y)) (else (% r y)))))
+       (when (and (>= op O-DIV) (= y 0)) (err site "macro_error" "division by zero at compile time") (return nil))
+       (when (and stops (overflows op r y)) (return (ct-too-big site)))
+       (set! r (cond ((= op O-ADD) (+ r y)) ((= op O-SUB) (- r y)) ((= op O-MUL) (* r y)) ((= op O-DIV) (/ r y)) (else (% r y)))))
      (mk-int site r))
     ((= id 32) (ct-bool site (not (truthy a))))
     ((= id 33) (unless ct-open (err site "macro_error" (if (= (.tag a) S-STR) (.s a) (show a)))) nil)

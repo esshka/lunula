@@ -25,6 +25,7 @@
      (f-top))
     ((= k N-NEG)
      (def a (ev (nk n 0)))
+     (note-arith n (f-const 0) a)
      (if (and (= (.ty n) TY-I64) (finite a)) (f-sub (f-const 0) a) (f-top)))
     ((= k N-CAST)
      (def a (ev (nk n 0)))
@@ -131,6 +132,7 @@
   (def b (ev (nk n 1)))
   (when (!= (.ty n) TY-I64) (return (f-top)))
   (def a (still a0 (nk n 1)))
+  (note-arith n a b)
   (def al (f-lo a)) (def ah (f-hi a)) (def bl (f-lo b)) (def bh (f-hi b))
   (cond
     ((= op O-ADD)
@@ -426,7 +428,7 @@
 
 (defn oct-interesting [n Node] -> bool
   (def k (.k n))
-  (when (or (= k N-AT) (= k N-ATSET) (= k N-BECOME)
+  (when (or (= k N-AT) (= k N-ATSET) (= k N-BECOME) (is-arith n)
             (and (= k N-BIN) (or (= (.x n) O-DIV) (= (.x n) O-REM)))
             (and (= k N-CALL) (> (.len (.reqs (at g-fns (.x n)))) 0)))
     (return true))
@@ -469,5 +471,7 @@
   (find-writes)
   (for [i 0 (.len g-fns)] (unless (.std (at g-fns i)) (oct-fn i)))
   (def a g-bounds-total) (def b g-bounds-proved) (def c g-div-total) (def d g-div-proved) (def t g-tail-calls)
+  (def u g-arith-total) (def w g-arith-proved)
   (unless fast (for [i 0 (.len g-fns)] (when (.std (at g-fns i)) (oct-fn i))))
-  (set! g-bounds-total a) (set! g-bounds-proved b) (set! g-div-total c) (set! g-div-proved d) (set! g-tail-calls t))
+  (set! g-bounds-total a) (set! g-bounds-proved b) (set! g-div-total c) (set! g-div-proved d) (set! g-tail-calls t)
+  (set! g-arith-total u) (set! g-arith-proved w))

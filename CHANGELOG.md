@@ -33,6 +33,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A program that stops shows the calls that led there, each with its file, line and function: after a failed index check, a division by zero,
   a failed `assert` and a `panic`. This works with our own code generator, on ARM64. Programs do not become slower, but larger:
   130 bytes for a small one, a quarter for the compiler.
+- `--checked-arith` for `run`, `watch`, `build`, `test`, `check` and `verify`: the program stops with a location if a result of `+`, `-` or `*` does not fit in `i64`.
+  Native programs and wasm32 do the same. The prover removes the checks that it can prove, and `lunula verify` shows how many.
+  Without the option nothing changes.
+  It costs time: 1.5 times on average for the programs in `bench/` (CPU cycles, our own backend on Apple silicon). `matmul`, `nbody`, `quicksort` and `sieve` are as
+  fast as before, because the prover removes their checks; `words`, `fib`, `trees` and `hashmap` need 1.1 to 1.2 times as long, `closures` and `strings` 1.4 times. Two are much slower,
+  because a loop with a check does one trip at a time: `mandelbrot` 3.8 times, and `tailcall`, which only adds numbers, 8.8 times.
+- `wrap+`, `wrap-` and `wrap*` never stop, also in macros. Use them where you want to wrap, for example in a hash function.
 
 ### Changed
 
@@ -42,6 +49,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- The prover removed an index check that was necessary for the smallest number: it took `(- 0 x)` as positive for each `x` below 0, and a sum such as `(+ x 1)`
+  as no overflow because it was not more than `-y`. The negative of the smallest number does not exist: it wraps to itself.
 - A value was released too early if `break`, `continue`, `return` or `become` left a scope, or the middle of an expression, with a value whose
   `drop` releases other values.
 - `net/send` to a peer that is gone returns `false`. Before, it could stop the program with SIGPIPE.

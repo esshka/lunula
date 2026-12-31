@@ -202,6 +202,7 @@
   (when fl
     (when (= op O-REM) (return (c-call (c-ext "fmod" TY-F64 2 TY-F64) (two a b))))
     (def d (vreg T-F)) (ins M-FBIN d a b -1 op 0) (return d))
+  (when (<= op O-MUL) (return (gen-arith n a b)))
   (def d (vreg T-I))
   (def div (or (= op O-DIV) (= op O-REM)))
   (when (and div (not (proved n)))
@@ -347,7 +348,7 @@
 ;; --- raw memory ----------------------------------------------------------------------------------------------
 
 (defn scale-of [off Node, w i64] -> i64                    ; off = x * w: the index x can be used directly
-  (if (and (= w 8) (= (.k off) N-BIN) (= (.x off) O-MUL) (= (.k (nk off 1)) N-INT) (= (.x (nk off 1)) 8)) 8 1))
+  (if (and (= w 8) (or (not (is-arith off)) (proved off)) (= (.k off) N-BIN) (= (.x off) O-MUL) (= (.k (nk off 1)) N-INT) (= (.x (nk off 1)) 8)) 8 1))
 (var g-taken (new (Vec i64)))                              ; function, register, ...: values that `raw/take` moved out of memory, for owncheck.lun
 (defn gen-load [n Node] -> i64
   (def v (gen-load-from n))
@@ -464,7 +465,7 @@
     ((or (= k N-AND) (= k N-OR)) (gen-bool n))
     ((= k N-NEG)
      (def v (gen (nk n 0)))
-     (if (= (.ty n) TY-F64) (un-v U-FNEG T-F v) (bin-v O-SUB (int-v 0) v)))
+     (if (= (.ty n) TY-F64) (un-v U-FNEG T-F v) (gen-arith n (int-v 0) v)))
     ((= k N-BITNOT) (bin-v O-XOR (gen (nk n 0)) (int-v -1)))
     ((= k N-CAST) (kept n (gen-cast n)))
     ((= k N-IF) (gen-if n))

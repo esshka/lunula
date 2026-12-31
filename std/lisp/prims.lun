@@ -58,11 +58,11 @@
   (set! p (cdr l args))
   (when (not fl)
     (var a (int-val l (car l args)))
-    (when one (return (cond ((= id 19) (mk-int l (- a))) ((= id 21) (if (= a 0) (fail l "division by zero") (mk-flt l (/ 1.0 (as f64 a)))))
+    (when one (return (cond ((= id 19) (mk-int l (wrap- a))) ((= id 21) (if (= a 0) (fail l "division by zero") (mk-flt l (/ 1.0 (as f64 a)))))
                             (else (mk-int l a)))))
     (while (!= p NIL)
       (def b (int-val l (car l p)))
-      (cond ((= id 18) (+= a b)) ((= id 19) (-= a b)) ((= id 20) (*= a b))
+      (cond ((= id 18) (set! a (wrap+ a b))) ((= id 19) (set! a (wrap- a b))) ((= id 20) (set! a (wrap* a b)))
             ((= b 0) (return (fail l "division by zero")))
             ((= (% a b) 0) (set! a (/ a b)))
             (else (var x (/ (as f64 a) (as f64 b)))        ; inexact from here on

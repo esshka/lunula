@@ -24,7 +24,7 @@
   (place (at pl-pos (- p 1)) (at pl-fn (- p 1)) (if (= up 0) call (place-in up call))))
 
 (defn is-stop-fn [s str] -> bool                           ; the functions that print an error: a trace starts at their callers
-  (or (= s "core/bounds-fail") (= s "core/div-fail") (= s "core/assert-fail") (= s "core/panic-str") (= s "core/fail-exit")
+  (or (= s "core/bounds-fail") (= s "core/div-fail") (= s "core/overflow-fail") (= s "core/assert-fail") (= s "core/panic-str") (= s "core/fail-exit")
       (= s "core/library-function") (= s "core/library-fail")))
 (defn trace-last [order (Vec i64)] -> (Vec i64)            ; the code of a trace runs once, so it must not push the other functions apart
   (def out (new (Vec i64)))

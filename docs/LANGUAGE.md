@@ -23,7 +23,7 @@ A function without `->` returns nothing. The last expression is the result.
 `i64` `f64` `bool` `str` `Ptr`, `(Vec T)` `Bytes` `(Map K V)` `(Heap T)` `StringBuilder`
 `Arena` `(Option T)` `(Result T E)` `(Weak T)`, structs, enums, and `(fn [A B] R)`.
 Nothing converts implicitly: use `(as f64 n)`. `u8`, `i32` and `u32` in `as` truncate to that width.
-Integer arithmetic wraps. Struct values are references.
+Integer arithmetic wraps, or stops the program with [`--checked-arith`](#overflow). Struct values are references.
 
 ## Locals and control flow
 
@@ -196,6 +196,29 @@ f.lun:1:39: index 7 is out of bounds for length 3
 - Under `lunula watch`, the list ends where an older version of the program called the new one.
 - The list needs our own code generator. Programs that go through LLVM (always on x86-64) and wasm modules show only the first line.
 
+## Overflow
+
+A result of `+`, `-` or `*` that does not fit in `i64` wraps: the largest number plus 1 is the smallest one. In most programs this is a mistake.
+With `--checked-arith` (on `run`, `watch`, `build`, `test`, `check` and `verify`), the program stops there and says where:
+
+```
+f.lun:1:43: the result of 9223372036854775807 + 1 does not fit in i64
+```
+
+- In front of the file name, the option belongs to `lunula`; `lunula run f.lun --checked-arith` gives it to your program.
+- The prover removes a check if the result surely fits, as for an index. `lunula verify --checked-arith` adds the count: `overflow_elided=8/11`.
+  `--strict` does not ask for these proofs: a sum of unknown numbers has none.
+- Native programs, wasm32 modules and new versions under `lunula watch` stop at the same operation, with the same text.
+- Macros and `comptime` code calculate while the compiler runs. There, such a result is a `macro_error`, and `wrap+`, `wrap-` and `wrap*` work too.
+- `(- x)` is checked too. Not checked: `/` (the smallest number divided by -1 wraps), shifts, `as`, and addresses.
+
+If you want to wrap, for example in a hash function, say it: `(wrap+ a b)`, `(wrap- a b)`, `(wrap- a)` and `(wrap* a b)` take `i64` and never stop.
+Without the option they are the same as `+`, `-` and `*`. In the library, hashes, `str/to-i64`, whole numbers in `std/json` and the integers of `std/lisp` wrap, with and
+without the option.
+
+A check costs time (see the changelog for the programs in `bench/`), and a loop with a check that stays does one trip at a time. A function that calls itself
+and then adds to the result, such as `(+ n (total (- n 1)))`, becomes a loop only without a check: use `wrap+`, or `become` and a parameter for the sum.
+
 ## Capabilities
 
 `:with [pure]` or any of `fs/Read fs/Write sys/Exec sys/Args sys/Random net/Connect net/Listen ffi/Raw` limits what a
@@ -312,7 +335,7 @@ In a body, a macro can expand to a `def` or a `var`, and the name is there until
 Templates nest as in Scheme: inside an inner quasiquote, `~~x` reaches the outer level.
 
 Compile-time code has `list cons first second last rest nth count concat map filter reduce reverse
-range partition take-n drop symbol gensym str name = < + - * / % not error read-file fields` and the usual
+range partition take-n drop symbol gensym str name = < + - * / % wrap+ wrap- wrap* not error read-file fields` and the usual
 `if cond let do fn and or`. `(error "...")` reports at the call site. `lunula expand` shows results.
 
 `(fields T)` tells a macro what the compiler knows about a type: a list of the type, its fields or variants, and its methods.

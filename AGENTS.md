@@ -28,7 +28,7 @@ the tests use `bin/lunula`, not the sources.
 3. **Native and wasm must print the same.** A change in `lower*.lun` usually needs its twin in `wasm.lun`.
    Our own backend and LLVM must also agree: after a change in the optimizer, `regs.lun` or `arm64*.lun`, run
    `python3 tests/backends.py 300`, `python3 tests/loops.py 300` and `python3 tests/names.py 300`.
-4. **A wrong proof is the worst bug.** After a change in `oct.lun`, `verify.lun` or `own.lun`, run
+4. **A wrong proof is the worst bug.** After a change in `oct.lun`, `verify.lun`, `overflow.lun` or `own.lun`, run
    `make fuzz N=10000`. If the verifier is not sure, it must answer "unknown".
 5. **If ownership is not sure, count.** One more owner costs time. A value that is released too early is the worst bug after a wrong
    proof. After a change in `keep.lun`, `release.lun`, `wasm-release.lun` or a container in `std/core.lun`, run `python3 tests/memory.py 300`.

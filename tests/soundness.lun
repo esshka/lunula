@@ -433,6 +433,11 @@
     (def f33 (fs/read-text (str T "m33b.lun.err")))
     (check! (str/contains f33 "= known:   people <= 8\n  = missing: (> people 0)\n") (str "m33b: " f33)))
 
+  (audit "the negative of i64::MIN is no number"
+    (traps "m34a" "(defn f [v (Vec i64), b i64] -> i64 (if (< b 0) (do (def y (- 0 b)) (if (< y (.len v)) (at v y) 0)) 0)) (defn main [] (println (f [1 2 3] -9223372036854775808)))")
+    (def G34 "(defn f [v (Vec i64), lo i64] -> i64 (when (> lo 0) (return 0)) (var z -172036854775807) (var x 172036854775806) ; x + z = -1\n (while (> z (+ lo 900000000000000)) (-= z 900000000000000) (+= x 900000000000000)) (while (> z lo) (-= z 1) (+= x 1))\n ")
+    (traps "m34b" (str G34 "(def y (+ x 1)) (if (and (>= x -5) (< y (.len v))) (at v y) 0)) (defn main [] (println (f [1 2 3] -9223372036854775808)))")))
+
   (sh (str "rm -f " T "*"))
   (println g-count " checks, " g-failed " failed")
   (if (= g-failed 0) 0 1))

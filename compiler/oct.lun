@@ -213,16 +213,17 @@
      (def t (+ (.c f) c))
      (def j (f-idx f))
      (def safe
-       (cond ((> c 0) (or (<= t 0) (< (f-hi f) OINF) (below-some j t)))
-             (else (or (>= t 0) (> (f-lo f) (- OINF)) (below-some (bit-xor j 1) (- t))))))
+       (cond ((> c 0) (or (<= t 0) (< (f-hi f) OINF) (below-some j t 1)))
+             (else (or (>= t 0) (> (f-lo f) (- OINF)) (below-some (bit-xor j 1) (- t) 0)))))
      (if (and safe (< t OMAX) (> t (- OMAX)))
          (Form :v (.v f) :s (.s f) :c t :lo 0 :hi 0)
          (f-top)))))
 
-;; is V_j + t <= V_i for some i? Then V_j + t cannot exceed i64::MAX.
-(defn below-some [j i64, t i64] -> bool
+;; is V_j + t <= V_i for some i? Then V_j + t cannot exceed i64::MAX. But V_i can be -x with x = i64::MIN, which is one
+;; more than i64::MAX: `spare` is 1 if that is too much.
+(defn below-some [j i64, t i64, spare i64] -> bool
   (for [i 0 od]
-    (when (and (!= (>> i 1) (>> j 1)) (<= (oget i j) (- t))) (return true)))
+    (when (and (!= (>> i 1) (>> j 1)) (<= (oget i j) (- (- t) (* spare (bit-and i 1))))) (return true)))
   false)
 
 (defn range-add [alo i64, ahi i64, blo i64, bhi i64] -> Form
@@ -249,7 +250,8 @@
   (when (and (is-const a) (>= (.v b) 0) (finite b) (< (oabs (- (.lo a) (.c b))) OMAX))
     (return (Form :v (.v b) :s (- (.s b)) :c (- (.lo a) (.c b)) :lo 0 :hi 0)))
   (def nb (omin OINF (- (f-lo b))))
-  (def r (range-add (f-lo a) (f-hi a) (- (f-hi b)) nb))
+  (def wraps (and (= (f-hi a) 0) (>= nb OINF)))            ; 0 - i64::MIN
+  (def r (if wraps (f-top) (range-add (f-lo a) (f-hi a) (- (f-hi b)) nb)))
   (def h (diff-hi a b)) (def l (- (diff-hi b a)))
   (def nonneg (and (>= (f-lo a) 0) (>= (f-lo b) 0)))
   (if (or nonneg (and (< h OINF) (> l (- OINF))))

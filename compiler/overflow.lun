@@ -1,0 +1,68 @@
+;; overflow.lun — --checked-arith: `+`, `-` and `*` of integers stop the program if the result does not fit in i64.
+;; Here: which operations have a check, and when the prover removes it. checked.lun has the code of a check.
+
+(var g-checked false)                                      ; --checked-arith
+(var g-arith-total 0) (var g-arith-proved 0)
+
+(defn is-arith [n Node] -> bool                            ; is this an operation with a check?
+  (and g-checked (= (.ty n) TY-I64) (not (has-flag n F-WRAP))
+       (or (= (.k n) N-NEG) (and (= (.k n) N-BIN) (<= (.x n) O-MUL)))))
+(defn arith-op [n Node] -> i64 (if (= (.k n) N-NEG) O-SUB (.x n))) ; (- x) is 0 - x
+
+(defn i64-min [] -> i64 (<< 1 63))
+(defn i64-max [] -> i64 (- -1 (i64-min)))
+(defn overflows [op i64, a i64, b i64] -> bool             ; for O-ADD, O-SUB and O-MUL
+  (cond ((= op O-ADD) (def r (+ a b)) (< (bit-and (bit-xor a r) (bit-xor b r)) 0))
+        ((= op O-SUB) (def r (- a b)) (< (bit-and (bit-xor a b) (bit-xor a r)) 0))
+        ((= a 0) false)
+        ((= a -1) (= b (i64-min)))                         ; i64::MIN / -1 stops some processors
+        (else (!= (/ (* a b) a) b))))
+
+;; --- the proof ---------------------------------------------------------------------------------------
+
+(def LEN-MAX 144115188075855872)                           ; 2^57: no address space has room for a longer container
+(var oct-size (new (Vec bool)))                            ; octagon variable -> is it the length of a container?
+(defn note-sizes []
+  (.clear oct-size)
+  (for [x 0 (/ od 2)] (.push oct-size false))
+  (for [e 0 (ent-count)] (when (and (>= (ent-oct e) 0) (has-len (ent-ty e))) (set! (at oct-size (ent-oct e)) true))))
+
+(defn sure-lo [f Form] -> i64 (def l (f-lo f)) (if (> l (- OINF)) l (i64-min))) ; limits that are always true
+(defn sure-hi [f Form] -> i64
+  (def h (f-hi f))
+  (when (< h OINF) (return h))
+  (var best (i64-max))
+  (when (>= (.v f) 0)
+    (def j (f-idx f))
+    (for [x 0 (/ od 2)]                                    ; a value at most m above a length
+      (when (at oct-size x)
+        (def m (if (= j (* x 2)) 0 (oget (* x 2) j)))
+        (when (< m OINF) (set! best (omin best (+ LEN-MAX (+ m (.c f)))))))))
+  best)
+
+(defn below-value [f Form, c i64] -> bool                  ; is f + c, for c > 0, at most the value of a variable?
+  (def t (+ (.c f) c))
+  (and (>= (.v f) 0) (or (and (> (.s f) 0) (<= t 0)) (below-some (f-idx f) t 1))))
+(defn above-value [f Form, c i64] -> bool                  ; the same for c < 0 and "at least"
+  (def t (+ (.c f) c))
+  (and (>= (.v f) 0) (or (>= t 0) (below-some (bit-xor (f-idx f) 1) (- t) 0))))
+(defn f-minus [f Form] -> Form                             ; -f as a number without limits
+  (if (>= (.v f) 0) (Form :v (.v f) :s (- (.s f)) :c (- (.c f)) :lo 0 :hi 0) (f-range (- (.hi f)) (- (.lo f)))))
+
+(defn never-over [op i64, a Form, b Form] -> bool                ; does the result surely fit, in the state `om`?
+  (when (is-bot om) (return true))
+  (def al (sure-lo a)) (def ah (sure-hi a)) (def bl (sure-lo b)) (def bh (sure-hi b))
+  (when (= op O-MUL)
+    (return (not (or (overflows op al bl) (overflows op al bh) (overflows op ah bl) (overflows op ah bh)))))
+  (def sum (= op O-ADD))
+  (def m (if sum (f-minus b) b))                           ; now it is a - m
+  (def ka (and sum (is-const a)))
+  (def k (cond ((is-const m) (- (.lo m))) (ka (.lo a)) (else 0)))
+  (def v (if ka b a))
+  (and (or (not (overflows op ah (if sum bh bl))) (< (diff-hi a m) OINF) (and (> k 0) (below-value v k)))
+       (or (not (overflows op al (if sum bl bh))) (< (diff-hi m a) OINF) (and (< k 0) (above-value v k)))))
+
+(defn note-arith [n Node, a Form, b Form]
+  (when (and orec (is-arith n))
+    (when oc-first (inc! g-arith-total))
+    (when (and (not (has-flag n F-PROVED)) (never-over (arith-op n) a b)) (inc! g-arith-proved) (add-flag n F-PROVED))))

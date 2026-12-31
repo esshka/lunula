@@ -2,7 +2,7 @@
 """Random programs built by our own code generator and by LLVM must print the same.
 
 A third build replaces some calls with an effect whose handler makes the same call: the output
-must not change. Every second program comes from fuzz.py: containers with several names, which test
+must not change. Half of the programs use --checked-arith. Every second program comes from fuzz.py: containers with several names, which test
 what the optimizer knows about memory. If LLVM with and without optimization does not agree with
 itself, LLVM without optimization is right: program 246 of seed 22 shows such an error of LLVM 21 and 23. Usage: python3 tests/backends.py [count] [seed]
 """
@@ -94,12 +94,13 @@ def program(i, effects):
     head = '(use std/effect [defeffect handle resume])\n(def vv [1 2 3 4 5 6 7 8])\n'
     real = '(defn real-i [a i64, b i64] -> i64 (- (* a 3) b))\n(defn real-f [a f64, n i64] -> f64 (+ a (* 0.5 (as f64 (% n 1000)))))\n'
     if effects:
-        return head + real + f'(defeffect Ask {" ".join(ops)})\n' + src + f'({work})\n(defn main [] (handle (work) (ask-i [a b] k (resume k (real-i a b))) (ask-f [a n] k (def r (real-f a n)) (resume k r))))\n'
+        return head + real + f'(defeffect Ask {" ".join(ops)})\n\n' + src + f'({work})\n(defn main [] (handle (work) (ask-i [a b] k (resume k (real-i a b))) (ask-f [a n] k (def r (real-f a n)) (resume k r))))\n'
     return head + real + '(defn ask-i [a i64, b i64] -> i64 (real-i a b))\n(defn ask-f [a f64, n i64] -> f64 (real-f a n))\n' + src + f'({work})\n(defn main [] (work))\n'
 
 def run(d, i, backend, effects, mode='--release'):
     src = program(i, effects); b = f'{d}/p{i}{backend}{effects}'; open(b + '.lun', 'w').write(src)
-    c = subprocess.run(['bin/lunula', 'build', mode, b + '.lun', '-o', b], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': backend, 'LUNULA_CHECK': '1'})
+    opt = ['--checked-arith'] if i // 2 % 2 else []
+    c = subprocess.run(['bin/lunula', 'build', *opt, mode, b + '.lun', '-o', b], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': backend, 'LUNULA_CHECK': '1'})
     if c.returncode: raise SystemExit(f'build failed ({backend}): {c.stderr[:1500]}\n{src}')
     q = subprocess.run([b], capture_output=True, text=True, timeout=60)
     os.remove(b); os.remove(b + '.lun')

@@ -3,16 +3,17 @@
 
 A paranoid build keeps the checks the verifier claims are unnecessary. If one
 of those ever fires, the verifier is unsound. Programs may trap at checks that
-were NOT proved; that is expected. Usage: python3 tests/fuzz.py [count] [seed]
+were NOT proved; that is expected. Every second program is built with
+--checked-arith, so that its proofs about overflow are tested too. Usage: python3 tests/fuzz.py [count] [seed]
 """
-import os, random, subprocess, sys, tempfile
+import os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 200
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 BIG = [9223372036854775807, -9223372036854775808, 4611686018427387904, 1 << 40, -(1 << 40), 1000000]
 
 class G:
-    def __init__(s, r): s.r = r; s.n = 0; s.depth = 0; s.ro = set(); s.ps = []; s.mp = set(); s.mv = set(); s.drops = r.random() < .2
+    def __init__(s, r, arith=False): s.arith = arith; s.r = r; s.n = 0; s.depth = 0; s.ro = set(); s.ps = []; s.mp = set(); s.mv = set(); s.drops = r.random() < .2
     def name(s): s.n += 1; return f'v{s.n}'
     def lit(s): return str(s.r.choice(BIG) if s.r.random() < .06 else s.r.randint(-4, 12))
     def ex(s, iv, vs, d=0):
@@ -118,7 +119,20 @@ class G:
         w = r.choice(ms); v = r.choice(vs); i = r.choice(iv)
         if r.random() < .4: return f'(set! {w} {v})'
         return f'(when (and (>= {i} 0) (< {i} (.len {v}))) (+= acc (at {w} (do (set! {w} {v}) {i}))))'
+    def edge(s, iv, vs):
+        """numbers near the limits of i64, tests that say something about them, then operations that can overflow"""
+        r = s.r; n, m = s.name(), s.name()
+        val = lambda: r.choice([r.choice(iv), f'(big {max(-2**63, min(2**63 - 1, r.choice([2**63 - 1, -2**63, 2**62, -2**62, 2**31, 3037000500, 0]) + r.randint(-3, 3)))})'])
+        k = lambda: str(r.choice([1, 1, 2, 3, -1, -2, 8, 1000000007, 10**15, -10**15, 2**62]))
+        size = f'(.len {r.choice(vs)})' if vs else '4'
+        test = lambda: r.choice([f'({r.choice(["<", "<=", ">", ">=", "=", "!="])} {n} {r.choice([m, m, "0", size, k()])})', f'({r.choice(["<", ">="])} {m} {r.choice(["0", size, k()])})', f'(<= {m} {n})', f'(< (- 0 {m}) {n})', f'(> {n} (- 0 {m}))'])
+        op = lambda: r.choice([f'(+ {n} {k()})', f'(- {n} {k()})', f'(- {k()} {n})', f'(* {n} {k()})', f'(+ {n} {m})', f'(- {n} {m})', f'(- {m} {n})', f'(* {n} {m})', f'(- {n})', f'(+ (- {n} {k()}) {k()})', f'(* {size} 8)', f'(+ {size} {n})'])
+        use = lambda: f'(set! acc (bit-and {op()} 255))'
+        guard = f'(and {" ".join(test() for _ in range(r.randint(1, 3)))})'
+        body = r.choice([f'(when {guard} {use()} {use()})', f'(when {guard} {use()} {r.choice([f"(+= {n} {k()})", f"(-= {n} {k()})", f"(set! {n} (- 0 {m}))"])} {use()})', f'(while {guard} (tick) (+= {n} {k()}) (-= {m} {k()}) {use()})', f'(unless {guard} {use()})'])
+        return f'(do (var {n} {val()}) (var {m} {val()}) {body})'
     def stmt(s, iv, vs):
+        if s.arith and s.r.random() < .3: return s.edge(iv, vs)
         if s.ps and vs and s.r.random() < .30: return s.probe(iv, vs) if s.r.random() < .35 else s.fields(iv, vs)
         if vs and s.r.random() < .05: return s.vecs(iv, vs)
         if vs and s.r.random() < .12: return s.sneaky(iv, vs)
@@ -172,8 +186,8 @@ PRE = '''(var fuel 3000)
 (defn wipe-global [] (.clear gv))
 (defn pick [a i64, b i64] -> i64 :ensures (and (<= result a) (<= result b)) (if (< a b) a b))
 '''
-def source(r):
-    g = G(r)
+def source(r, arith=False):
+    g = G(r, arith)
     two = r.random() < .3; ps = r.random() < .6; many = ps and r.random() < .15
     g.ro |= {'a', 'b'}; iv, vs = ['a', 'b'], ['v'] + (['w'] if two else [])
     if ps: g.struct('p', iv, vs); g.struct('q', iv, vs)
@@ -182,23 +196,24 @@ def source(r):
     body += g.block(iv, vs, r.randint(3, 9))
     same = r.random() < .5
     call = '(def v [1 2 3 4 5]) (def p (P :n 3 :m 4 :v v :in (Q :k 1 :w [1 2 3 4]))) ' + f'(println (f {g.lit()} {g.lit()} v{" v" if two else ""}{(" p p" if same else " p (make-p 4)") if ps else ""}))'
-    src = PRE + f'(defn f [a i64, b i64, v (Vec i64){", w (Vec i64)" if two else ""}{", p P, q P" if ps else ""}] -> i64 (var acc 0) {body} acc)\n(defn main [] {call})\n'
+    src = PRE + '(defn big [x i64] -> i64 x)\n' * arith + f'(defn f [a i64, b i64, v (Vec i64){", w (Vec i64)" if two else ""}{", p P, q P" if ps else ""}] -> i64 (var acc 0) {body} acc)\n(defn main [] {call})\n'
     return src
 
 def one(d, i):
     """build and run program i; returns checks proved, checks in total, stopped at an unproved check"""
-    src = source(random.Random(SEED * 1000003 + i))
+    src = source(random.Random(SEED * 1000003 + i), i % 2 == 1)
     b = f'{d}/p{i}'; p = b + '.lun'; open(p, 'w').write(src)
-    v = subprocess.run(['bin/lunula', 'verify', p], capture_output=True, text=True)
+    opt = ['--checked-arith'] if i % 2 else []
+    v = subprocess.run(['bin/lunula', 'verify', *opt, p], capture_output=True, text=True)
     if v.returncode: sys.exit(f'did not compile: {v.stderr[:400]} {src}')
-    x = v.stdout.split('bounds_elided=')[1].split()[0].split('/')
-    c = subprocess.run(['bin/lunula', 'build', p, '--paranoid', '--dev', '-o', b], capture_output=True, text=True)
+    x = [sum(map(int, c)) for c in zip(*re.findall(r'(?:bounds|overflow)_elided=(\d+)/(\d+)', v.stdout))]
+    c = subprocess.run(['bin/lunula', 'build', p, *opt, '--paranoid', '--dev', '-o', b], capture_output=True, text=True)
     if c.returncode: sys.exit(f'build failed: {c.stderr[:400]} {src}')
     q = subprocess.run([b], capture_output=True, text=True, timeout=20)
     if 'VERIFIER BUG' in q.stderr: sys.exit(f'UNSOUND:\n{q.stderr}\n{src}')
     if q.returncode < 0: sys.exit(f'crashed with signal {-q.returncode}\n{src}')
     os.remove(b); os.remove(p)
-    return int(x[0]), int(x[1]), q.returncode != 0
+    return x[0], x[1], q.returncode != 0
 
 def main():
     print(f'fuzz: {N} programs, seed {SEED}', flush=True)

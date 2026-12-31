@@ -568,7 +568,7 @@ The names are `pure`, `fs/Read`, `fs/Write`, `sys/Exec`, `sys/Args`, `sys/Random
 ### `macro_error`
 
 A macro failed while the compiler ran it: it used an unknown name, got the wrong number of arguments, did not stop, or
-called `error`. In a template, `~x` needs a parameter `x`.
+called `error`. With `--checked-arith`, also if a number does not fit in `i64`. In a template, `~x` needs a parameter `x`.
 
 ```lisp
 (defmacro twice [e] `(* 2 ~x))
