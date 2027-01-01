@@ -26,7 +26,7 @@ t_calls() { python3 tests/calls.py; ok $? "the calls that a program shows when i
 t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
 t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }
 t_wasm() {  # the same program must print the same thing natively and as wasm
-  for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership; do
+  for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership tests/numbers; do
     $L run $p.lun > "$T/n" 2>&1 && $L build --target wasm32 $p.lun -o "$T/w.wasm" &&
       node tests/run-wasm.mjs "$T/w.wasm" > "$T/w" && cmp -s "$T/n" "$T/w"; ok $? "native == wasm: $p"
   done

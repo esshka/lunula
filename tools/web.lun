@@ -6,9 +6,9 @@
   `(do ~@(map (fn [n] `(fs/write-text ~(str "/std/" n) ~(read-file (str "std/" n)))) names)))
 (defn unpack []                                            ; the standard library travels inside the module
   (write-std "core.lun" "core/heap.lun" "core/library.lun" "core/trace.lun" "crypto.lun" "crypto/old.lun" "defer.lun"
-             "derive.lun" "derive/number.lun" "effect.lun" "enc.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
+             "derive.lun" "effect.lun" "enc.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
              "lisp.lun" "lisp/machine.lun" "lisp/prims.lun" "math.lun" "net.lun" "os.lun" "proc.lun" "sort.lun"
-             "str.lun" "sys.lun" "term.lun" "time.lun" "ui.lun" "url.lun"))
+             "str.lun" "str/number.lun" "sys.lun" "term.lun" "time.lun" "ui.lun" "url.lun"))
 
 (defn compile [test bool] -> bool                          ; main.lun -> main.wasm
   (set! lunula/g-target "wasm32")

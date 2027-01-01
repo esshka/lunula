@@ -11,8 +11,6 @@
 ;; `derive` runs before the compiler knows all types. So it writes methods whose body is one more macro: that one runs
 ;; when the method is checked, and `(fields T)` knows everything then, also the type arguments of a generic type.
 
-(include "derive/number.lun")
-
 (comptime
   (defn derive-leaf? [t] (or (= t 'i64) (= t 'f64) (= t 'bool) (= t 'str)))
   (defn derive-short [t]                                   ; main/Shape/Circle -> "Circle"
@@ -248,7 +246,7 @@
       ("-Infinity" (return (Ok (/ -1.0 0.0))))
       (_ (do))))
   (unless (json/num? src i) (return (Err (wrong src i "a number"))))
-  (def x (text->f64 (str/slice src i (json/skip src i))))
+  (def x (str/to-f64 (str/slice src i (json/skip src i))))
   (if (= (- x x) 0.0) (Ok x) (Err (wrong src i "a number that fits in f64"))))
 (defn read-bool [src str, i i64] -> (Result bool str)
   (def c (str/byte-at src i))
@@ -256,7 +254,7 @@
 (defn read-str [src str, i i64] -> (Result str str)
   (if (= (str/byte-at src i) \") (Ok (json/decode src i)) (Err (wrong src i "a string"))))
 (defn f64->json [x f64] -> str
-  (cond ((!= x x) "\"NaN\"") ((= (- x x) 0.0) (f64->text x)) ((> x 0.0) "\"Infinity\"") (else "\"-Infinity\"")))
+  (cond ((!= x x) "\"NaN\"") ((= (- x x) 0.0) (str/f64->text x)) ((> x 0.0) "\"Infinity\"") (else "\"-Infinity\"")))
 
 ;; ============================================================================
 ;; Containers

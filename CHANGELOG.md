@@ -21,6 +21,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `the name has a byte 0`, and not `No such file or directory`; in an `os/Error` its `code` is 22 and not 2.
 - `std/json` does not find a key that is not in the document. Before, a key with a quote in it, such as `a":2,`, could match the text after the key `a` in
   `{"a":2,"b":3}`, and `.has` and the `.get-...` methods gave a wrong answer. If a program takes keys from outside, build it again with this version.
+- On wasm32, `str/to-f64`, `str/f64-bits`, `std/json` and the compiler in the browser read each decimal number exactly as a native program does. Before, the last bit
+  could be wrong, very small numbers such as `5e-324` became 0, and a short text such as `1e99999999999` in JSON could block a page for minutes.
+  `inf` and `nan` are read there too. A module that reads `f64` from text is 2 to 3 KB larger; others do not change.
+  Numbers with more than 15 digits or an exponent above 22 need more time there than before, for example 30 times more for `1e-300`.
 
 ## [0.7.0] - 2027-01-01
 

@@ -188,7 +188,7 @@
     ((Err e) (println e) (assert false)))
   (each [s ["1.7976931348623158e308" "1.7976931348623159e308" "4.9e-324" "2.4e-324" "2.5e-324"
             "0.000000000000000000000000000000000000000000001e45" "1.00000000000000011102230246251565404236316680908203125" "1.000000000000000111022302462515654042363166809082031250001" "1e-400" "-1E+2" "0e999999999999999999999"]]
-    (print (.to-json (Numbers [(derive/text->f64 s) (derive/text->f64-exact s)])) " "))
+    (print (.to-json (Numbers [(str/to-f64 s) (str/to-f64-exact s)])) " "))
   (println "")
   (if-target wasm32 (do)                                   ; the exact version, against the C library
     (do
@@ -197,12 +197,12 @@
         (set! x (bit-xor x (<< x 13))) (set! x (bit-xor x (>>> x 7))) (set! x (bit-xor x (<< x 17)))
         (def v (if (= (% i 3) 0) (/ (as f64 (>> x 30)) 1024.0) (raw/bits-f64 (if (= (% i 7) 1) (bit-and x 1125899906842623) x))))
         (when (= (- v v) 0.0)
-          (def s (derive/f64->text-exact v))
+          (def s (str/f64->text-exact v))
           (same s (core/f64->str v))
-          (assert= (raw/f64-bits (derive/text->f64-exact s)) (raw/f64-bits v))
+          (assert= (raw/f64-bits (str/to-f64-exact s)) (raw/f64-bits v))
           (def short (str/slice s 0 9))                    ; most of these are between two f64
           (unless (or (str/contains short "e") (= short "-"))
-            (assert= (raw/f64-bits (derive/text->f64-exact short)) (raw/f64-bits (str/to-f64 short)))))))))
+            (assert= (raw/f64-bits (str/to-f64-exact short)) (raw/f64-bits (str/to-f64 short)))))))))
 
 (defn pure-test [u User] -> bool :with [pure] (and (.= u (.copy u)) (= u (.copy u))))
 

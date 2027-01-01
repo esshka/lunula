@@ -415,6 +415,11 @@ net ui lisp hot effect url derive`. Each file in `std/` is short and is its own 
 A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
 object or an array inside it, `(json/parse (.get-json doc "tags"))` makes a document of its own. [Derive](#derive) reads JSON into a struct.
 
+`(str/to-f64 s)` gives the `f64` that is closest to the decimal number at the start of `s`, natively and on wasm32. So do `std/json` and the numbers in a program.
+White space in front, a sign, `.5`, `5.` and `1e3` are allowed, and the text after the number is ignored: `"1.5 kg"` is 1.5, and `"1e"` is 1.0. `inf`, `infinity`
+and `nan` are numbers too, in any case of the letters. Without a number the result is 0.0. A number that is too large gives `inf`. Do not use hexadecimal
+numbers such as `0x10` or `nan(7)`: native programs read them as C does, and wasm32 does not.
+
 ### URLs
 
 `url` follows RFC 3986 strictly. All of it is `:with [pure]` and works on wasm32.

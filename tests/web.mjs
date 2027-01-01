@@ -43,10 +43,13 @@ for (const f of lun('std')) same(new TextDecoder().decode(web.files.get(`/${f}`)
 
 // the same bytes as from the native compiler, if it finds std/ at the same place
 symlinkSync(resolve('std'), join(dir, 'std'));
-for (const f of ['hello', 'inventory', 'structs', 'counter', 'embed_lisp']) {
-  writeFileSync(join(dir, 'main.lun'), read(`examples/${f}.lun`));
+const literals = ['123456789.123456789', '5e-324', '1e-310', '2.2250738585072011e-308', '1.7976931348623157e308', '1e99999999999', '9007199254740993.0', '-0.0', '1_000.1'];
+const sources = Object.fromEntries(['hello', 'inventory', 'structs', 'counter', 'embed_lisp'].map(f => [f, read(`examples/${f}.lun`)]));
+sources['f64 literals'] = `(defn main [] ${literals.map(x => `(println (raw/f64-bits ${x}))`).join(' ')})`;
+for (const [f, src] of Object.entries(sources)) {
+  writeFileSync(join(dir, 'main.lun'), src);
   spawnSync(L, ['build', '--target', 'wasm32', 'main.lun'], { cwd: dir, env: { ...process.env, LUNULA_HOME: '.' } });
-  same(Buffer.compare(readFileSync(join(dir, 'main.wasm')), web.compile(read(`examples/${f}.lun`), () => {}) ?? Buffer.alloc(0)), 0, `the same module for ${f}`);
+  same(Buffer.compare(readFileSync(join(dir, 'main.wasm')), web.compile(src, () => {}) ?? Buffer.alloc(0)), 0, `the same module for ${f}`);
 }
 
 // a program that stops says why, as the native one does

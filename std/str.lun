@@ -24,30 +24,7 @@
     (set! v (wrap+ (wrap* v 10) (- (at s i) \0)))
     (inc! i))
   (if neg (wrap- v) v))
-(defn to-f64 [s str] -> f64
-  (if-target wasm32 (to-f64-soft s) (core/strtod (core/cstr s) (raw/null))))
-(defn to-f64-soft [s str] -> f64
-  (var i 0) (var neg false) (var v 0.0) (var e 0)
-  (def n (.len s))
-  (while (and (< i n) (<= (at s i) 32)) (inc! i))
-  (when (and (< i n) (or (= (at s i) \-) (= (at s i) \+))) (set! neg (= (at s i) \-)) (inc! i))
-  (var dot false)
-  (while (< i n)
-    (def c (at s i))
-    (cond ((and (>= c \0) (<= c \9))
-           (set! v (+ (* v 10.0) (as f64 (- c \0))))
-           (when dot (dec! e)))
-          ((and (= c \.) (not dot)) (set! dot true))
-          (else (break)))
-    (inc! i))
-  (when (and (< i n) (or (= (at s i) \e) (= (at s i) \E)))
-    (+= e (to-i64 (slice s (+ i 1) n))))
-  (while (> e 0) (*= v 10.0) (dec! e))
-  (var div 1.0)
-  (while (< e 0) (*= div 10.0) (inc! e))
-  (set! v (/ v div))
-  (if neg (- v) v))
-(defn f64-bits [s str] -> i64 (raw/f64-bits (to-f64 s)))
+(include "str/number.lun")                                 ; to-f64 and f64-bits
 (defn starts-with [s str, p str] -> bool
   (and (>= (.len s) (.len p)) (core/mem= (core/cstr s) (core/cstr p) (.len p))))
 (defn ends-with [s str, p str] -> bool
