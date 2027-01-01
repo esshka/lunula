@@ -473,6 +473,7 @@ program that uses one does not compile.
 |---|---|---|
 | `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
 | `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
+| `(fs/same-file a b)` | a `bool`: do two paths lead to one file? For example through a link, a hard link, or other letters on macOS. `false` if a file is missing. Also on wasm32, but there it does not find hard links | `fs/Read` |
 | `(fs/cwd)`, `(fs/read-link path)` | the current folder; the target of a link | `fs/Read` |
 | `(fs/make-folder path)`, `(fs/remove path)`, `(fs/rename from to)` | `remove` takes a file, a link or an empty folder; `rename` replaces a file `to` | `fs/Write` |
 | `(fs/link target path)`, `(fs/set-cwd path)` | makes a symbolic link; changes the current folder | `fs/Write` |

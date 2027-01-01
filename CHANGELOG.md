@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   So `(use main [name])` in a module that `main.lun` loads is an error from each folder now, and not only from some: write `(use main)` and `main/name`.
 - A build through LLVM, the normal way on x86-64, wrote over your file `<out>.ll` and then removed it. Now its temporary file has a name of its own in `TMPDIR`
   (or `/tmp`), so two builds with the same `-o` do not mix their files. `LUNULA_KEEP=1` keeps this file and prints its path.
+- `lunula build` and `lunula emit-llvm` stop with an error if the output would replace a file that the program is made from: its source, a module, a file
+  for `include` or `read-file`, or a library for `extern`. Before, they wrote over it with no message. For a source without an extension, such as `mine`,
+  this was the default: use `-o`. Other names of the same file, such as a link, are found too. In a program, `(fs/same-file a b)` asks this.
 
 ## [0.7.0] - 2027-01-01
 

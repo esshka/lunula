@@ -26,6 +26,7 @@
 (include "release.lun")
 (include "lower.lun")
 (include "libraries.lun")
+(include "output.lun")
 (include "checked.lun")
 (include "lower-program.lun")
 (include "owncheck.lun")
@@ -118,7 +119,7 @@
   (order-globals)
   (analyze-caps)
   (analyze-octagon (not full))
-  (= g-errors 0))
+  (and (= g-errors 0) (output-free)))
 
 (defn has-main [] -> bool
   (when (.has g-defkey "main/main") (return true))
@@ -331,6 +332,7 @@
     (def b (base-of in))
     (def dot (str/last-index b 46))
     (set! out (str (if (> dot 0) (str/slice b 0 dot) b) (if wasm ".wasm" ir))))
+  (set! g-output out)
   (cond (wasm (unless (front in true) (return 1))
               (set! g-check (= (sys/env "LUNULA_HEAP") "check"))
               (def m (emit-wasm false))
@@ -494,5 +496,5 @@
     ((= cmd "verify") (cmd-verify a))
     ((= cmd "audit") (cmd-audit a))
     ((= cmd "expand") (cmd-expand a))
-    ((and (= cmd "emit-llvm") (= argc 4)) (emit-ir-to a (sys/arg 3) false))
+    ((and (= cmd "emit-llvm") (= argc 4)) (set! g-output (sys/arg 3)) (emit-ir-to a (sys/arg 3) false))
     (else (eprintln "lunula: unknown command `" cmd "` (see lunula help)") 1)))

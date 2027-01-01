@@ -1,0 +1,17 @@
+;; output.lun — a build never writes over a file that it read.
+
+(var g-output "")                                             ; where the command writes; "" if it makes no output
+(defn is-output [path str] -> bool
+  (def same (fs/same-file path g-output))
+  (when same (eprintln "lunula: the output " g-output " would replace " path ", a file of this program. Give the output a different name (with `build`: -o name)"))
+  same)
+(defn output-free [] -> bool                               ; asked when all files are read and nothing is written
+  (unless (fs/exists g-output) (return true))
+  (for [i 0 (.len g-files)] (when (is-output (at g-files i)) (return false)))
+  (for [i 0 (.len ct-files)] (when (is-output (at ct-files i)) (return false)))
+  (for [i 0 (.len g-defs)]
+    (def e (.sx (at g-defs i)))
+    (when (= (.kind (at g-defs i)) D-EXTERN)               ; a library is at the end of the form, also if nobody calls the function
+      (def lib (kid e (- (nkids e) 1)))
+      (when (and (= (.tag lib) S-STR) (is-output (library-file (.s lib)))) (return false))))
+  true)

@@ -12,6 +12,7 @@
 (var ct-depth 0)
 (var ct-steps 0)
 (var ct-open false)               ; `fields` met a type parameter without a type: only `lunula expand` does that
+(var ct-files (new (Vec str)))    ; what `read-file` read
 (var ct-builtins (new (Map str i64)))
 (var g-macros (new (Map str Sexp)))
 
@@ -295,6 +296,7 @@
     ((= id 40) (mk-str site (.s a)))
     ((= id 41)
      (unless (fs/exists (.s a)) (err site "macro_error" (str "cannot read " (.s a))) (return nil))
+     (.push ct-files (.s a))
      (mk-str site (fs/read-text (.s a))))
     ((= id 42)
      (def k (ct-int args 0 site))

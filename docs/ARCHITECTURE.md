@@ -23,6 +23,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 10 | `oct.lun`, `verify.lun`, `contracts.lun` | the octagon domain; the prover that runs functions over it; calls and their contracts |
 | 10 | `overflow.lun` | `--checked-arith`: which operations have a check, and the proof that a result fits |
 | 10 | `places.lun`, `packs.lun`, `explain.lun` | the fields that the prover can follow, and who changes them; which variables each run gets; the text of a failed proof |
+| 10 | `output.lun` | after the last check: is the output of the command a file that the compiler read? |
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |
 | 12 | `lower.lun`, `lower-program.lun` | typed AST to MIR: expressions and checks; whole programs and hot builds |
 | 12 | `libraries.lun` | `extern` with `:from`: the lookup at the first call, and the list for `lunula audit` |
@@ -161,6 +162,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 |---|---|
 | `examples` | the examples run; the benchmarks compile; a build through LLVM leaves the files of the user alone |
 | `fmt` | all files of the repository are formatted and keep their tokens; random spaces come back; a file with errors does not change |
+| `runner` | `lunula test` with folders and failures; a build never writes over a file that it reads |
 | `calls` | the calls that a program shows when it stops: closures, handlers, tests, hot builds, deep recursion |
 | `errors` | each code has a section in `ERRORS.md`, and the programs there do what the page says |
 | `wasm` | native and wasm print the same; exports work |

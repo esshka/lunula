@@ -20,7 +20,8 @@ t_examples() {
   $L check examples/hot.lun > /dev/null; ok $? "check examples/hot.lun"
   for f in bench/*.lun; do $L check --strict "$f" > /dev/null; ok $? "check --strict $f"; done
 }
-t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures and crashes"; }
+t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures and crashes"
+  python3 tests/output.py; ok $? "a build never writes over a file that it reads"; }
 t_calls() { python3 tests/calls.py; ok $? "the calls that a program shows when it stops"; }
 t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
 t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }

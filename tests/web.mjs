@@ -140,7 +140,7 @@ const proofs = lun('bench').flatMap(f => [...spawnSync(L, ['verify', f], { encod
 same([1, 2].map(k => proofs.reduce((n, m) => n + Number(m[k]), 0)), [numbers.proved, numbers.proved], 'home page: the proved checks of bench/');
 same((readFileSync(process.argv[2]).length / 1e6).toFixed(1), String(numbers.megabytes), 'home page: the size of the compiler');
 same(web.compile('(defn main [] (println "Hello!"))', () => {}).length, numbers.hello, 'home page: the size of a small program');
-same(lun('compiler').reduce((n, f) => n + read(f).split('\n').length - 1, 0) < 15000, true, 'home page: the compiler has less than 15,000 lines');
+same(lun('compiler').reduce((n, f) => n + read(f).split('\n').length - 1, 0) < 16000, true, 'home page: the compiler has less than 16,000 lines');
 same([...read('web/index.html').matchAll(/tutorial\.html#([\w-]+)/g)].map(m => m[1]).filter(id => !all.some(l => l.id === id)), [], 'home page: links to lessons');
 rmSync(dir, { recursive: true });
 console.log(`web: ${count} checks, ${failed} failed`);

@@ -89,13 +89,14 @@
   (sort/natural out)
   (Ok out))
 
+(defn- look [path str, follow bool, p Ptr] -> i64
+  (if-target darwin
+    (if follow (stat (os/path path) p) (lstat (os/path path) p))
+    (statx -100 (os/path path) (if follow 0 256) 835 p)))  ; unlike stat, the same layout on each processor
 (defn- facts [path str, follow bool] -> (Result Info os/Error)
   (def b (Bytes/zeroed 256))
   (def p (.data b))
-  (def r (if-target darwin
-           (if follow (stat (os/path path) p) (lstat (os/path path) p))
-           (statx -100 (os/path path) (if follow 0 256) 579 p))) ; unlike stat, the same layout on each processor
-  (when (< r 0) (return (Err (os/error (os/errno) (str "cannot look at " path)))))
+  (when (< (look path follow p) 0) (return (Err (os/error (os/errno) (str "cannot look at " path)))))
   (def mode (bit-and (raw/load32 p (if-target darwin 4 28)) 61440))
   (def time (if-target darwin 48 112))
   (Ok (Info :kind (cond ((= mode 32768) File) ((= mode 16384) Folder) ((= mode 40960) Link) (else Other))
@@ -103,6 +104,15 @@
             :modified (+ (* (max -9223372036 (min (raw/load i64 p time) 9223372035)) 1000000000) (raw/load32 p (+ time 8))))))
 (defn info [path str] -> (Result Info os/Error) :performs [fs/Read] (facts path true)) ; of what a link leads to
 (defn link-info [path str] -> (Result Info os/Error) :performs [fs/Read] (facts path false)) ; of the link itself
+(defn same-file [a str, b str] -> bool :performs [fs/Read] ; two names of one file: links, also hard links, or other letters
+  (if-target wasm32
+    (and (exists a) (= (real-path a) (real-path b)))       ; a host has no `stat`
+    (do
+      (def x (Bytes/zeroed 256)) (def y (Bytes/zeroed 256))
+      (def id (if-target darwin 8 32)) (def device (if-target darwin 0 136)) ; on macOS with the mode and the number of links, which are equal too
+      (and (>= (look a true (.data x)) 0) (>= (look b true (.data y)) 0)
+           (= (raw/load i64 (.data x) id) (raw/load i64 (.data y) id))
+           (= (raw/load i64 (.data x) device) (raw/load i64 (.data y) device))))))
 
 (defn make-folder [path str] -> (Result bool os/Error) :performs [fs/Write]
   (done (mkdir (os/path path) 511) "cannot make the folder" path))
