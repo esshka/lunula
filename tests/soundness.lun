@@ -258,6 +258,46 @@
     (traps "m17r" (str sh "(defn f [v (Vec i64)] (def s (S v)) (println (.len s.v))) (defn main [] (def v [1 2 3]) (when (= (.len v) 3) (f v) (println (at v 2))))"))
     (rejects "m17s" (str sh "(defn f [v (Vec i64)] -> (Vec i64) :requires (= (.len v) 3) :ensures (= (.len result) 3) (def s (S v)) v) (defn main [] (println (at (f [1 2 3]) 2)))") "octagon_ensures_violation"))
 
+  (audit "a container gets a second name from set!, in a call or in an expression"
+    (def H "(defstruct Box [v (Vec i64)]) (defstruct D [x i64]) (impl D (defn drop [self] (.clear gv))) (var gv [1 2]) (defn id [v (Vec i64)] -> (Vec i64) v) (defn wipe [v (Vec i64)] (.clear v))\n")
+    (def issue "(defn main [] (var v [1]) (def w [1 2]) (set! v w) (when (= (.len v) 2) (.clear w) (println (at v 1))))")
+    (def text "(defn main [] (var v [(str \"a\" 1)]) (def w [(str \"b\" 1) (str \"c\" 2) (str \"d\" 3)]) (set! v w) (when (= (.len v) 3) (.clear w) (def other (str \"e\" 9)) (println (at v 2))))")
+    (traps "m35a" issue) (strict "m35a" issue "unproved_check")
+    (traps "m35b" text) (strict "m35b" text "unproved_check")
+    (traps "m35c" "(defn main [] (var v (new Bytes)) (def w (new Bytes)) (.push w 1) (.push w 2) (set! v w) (when (= (.len v) 2) (.clear w) (println (at v 1))))")
+    (rejects "m35d" "(defn g [v (Vec i64)] -> i64 :requires (> (.len v) 1) (at v 1)) (defn main [] (var v [1]) (def w [1 2]) (set! v w) (when (= (.len v) 2) (.clear w) (println (g v))))" "octagon_contract_violation")
+    (each [i x ["(set! v w) (when (= (.len w) 2) (.clear v) (println (at w 1)))"
+                "(when (> (.len w) 1) (set! v w)) (when (= (.len v) 2) (wipe w) (println (at v 1)))"
+                "(.push v 2) (for [i 0 2] (when (= (.len v) 2) (.clear w) (println (at v 1))) (set! v w) (.push w 1) (.push w 2))"
+                "(set! v gv) (when (= (.len v) 2) (.clear gv) (println (at v 1)))"
+                "(set! v gv) (when (= (.len v) 2) (let [d (D 1)] (do)) (println (at v 1)))"
+                "(def b (Box w)) (set! v b.v) (when (= (.len v) 2) (.clear b.v) (println (at v 1)))"
+                "(set! v (at [w] 0)) (when (= (.len v) 2) (.clear w) (println (at v 1)))"
+                "(set! v (id w)) (when (= (.len v) 2) (.pop w) (println (at v 1)))"
+                "(set! v (if (> (.len w) 1) w [1])) (when (= (.len v) 2) (.clear w) (println (at v 1)))"
+                "(match (Some w) ((Some x) (set! v x)) (None (do))) (when (= (.len v) 2) (.clear w) (println (at v 1)))"
+                "(def f (fn [] (.clear w))) (set! v w) (when (= (.len v) 2) (f) (println (at v 1)))"
+                "(set! v w) (def t (take v)) (when (= (.len t) 2) (.clear w) (println (at t 1)))"
+                "(when (= (.len w) 2) (.clear (id w)) (println (at w 1)))"
+                "(when (= (.len w) 2) (wipe (if (> (.len v) 0) w v)) (println (at w 1)))"
+                "(def f (fn [x (Vec i64)] (.clear x))) (when (= (.len w) 2) (f (id w)) (println (at w 1)))"]]
+      (traps (str "m35e" i) (str H "(defn main [] (var v [1]) (def w [1 2]) " x ")")))
+    (each [i x ["(def x v) (.clear x)"
+                "(var x [1]) (set! x v) (.clear x)"
+                "(def x v) (def y (take x)) (wipe y)"
+                "(.clear (if (> (.len v) 0) (id v) gv))"
+                "(set! gv (do (def x v) x)) (.clear gv)"]]
+      (traps (str "m35f" i) (str H "(defn f [v (Vec i64)] " x ") (defn main [] (def w [1 2]) (when (= (.len w) 2) (f w) (println (at w 1))))")))
+    (traps "m35g" (str H "(defn f [w (Vec i64)] -> (Vec i64) (var v [1]) (set! v w) (take v)) (defn main [] (def w [1 2]) (def t (f w)) (when (= (.len t) 2) (.clear w) (println (at t 1))))"))
+    (traps "m35h" (str H "(defn g [] -> (Vec i64) gv) (defn f [] (.clear (g))) (defn main [] (def w gv) (when (= (.len w) 2) (f) (println (at w 1))))"))
+    (each [i x ["[1 2]" "(if (> (.len u) 0) [1 2] [3 4])" "(do (def t [1 2]) (take t))" "(do (def t [1]) (.push t 2) t)" "(.map w (fn [x] (+ x 1)))"]] ; a new value: the proof stays
+      (strict (str "m35i" i) (str H "(defn main [] (var v [1]) (def w [1 2]) (def u [1]) (for [i 0 1] (set! v " x ") (when (= (.len v) 2) (wipe u) (.clear (id u)) (println (at v 1)))))") ""))
+    (var names "(def x0 v)")                               ; each name has two sources: 2^40 ways to the parameter
+    (for [i 1 41] (set! names (str names " (def x" i " (if (> k " i ") x" (- i 1) " x" (- i 1) "))")))
+    (each [i x ["(set! gv (do " "(.clear (do "]]
+      (def p (src (str "m35j" i) (str H "(defn f [v (Vec i64), k i64] " x names " x40))) (defn main [] (f [1 2] 3))")))
+      (check! (= (sh (str "ulimit -t 60; " CC " check " p " >/dev/null")) 0) (str "m35j" i ": the check of many names takes too long"))))
+
   (audit "capabilities count through everything that a function calls"
     (rejects "cap1" "(defn f [] -> i64 :with [pure] (sys/exec \"true\")) (defn main [] (println (f)))" "capability_violation")
     (rejects "cap2" "(defn log [s str] (fs/write-text \"/tmp/lunula-never\" s) (do)) (defn f [n i64] -> i64 :with [fs/Read] (log \"x\") n) (defn main [] (println (f 1)))" "capability_violation")

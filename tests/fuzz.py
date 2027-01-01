@@ -13,7 +13,7 @@ SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 BIG = [9223372036854775807, -9223372036854775808, 4611686018427387904, 1 << 40, -(1 << 40), 1000000]
 
 class G:
-    def __init__(s, r, arith=False): s.arith = arith; s.r = r; s.n = 0; s.depth = 0; s.ro = set(); s.ps = []; s.mp = set(); s.mv = set(); s.drops = r.random() < .2
+    def __init__(s, r, arith=False): s.arith = arith; s.r = r; s.n = 0; s.depth = 0; s.ro = set(); s.ps = []; s.mp = set(); s.mv = set(); s.drops = r.random() < .2; s.q = random.Random(r.getstate()[1][0]); s.zs = 0  # q: for `second`, so that the rest of a program stays what it was
     def name(s): s.n += 1; return f'v{s.n}'
     def lit(s): return str(s.r.choice(BIG) if s.r.random() < .06 else s.r.randint(-4, 12))
     def ex(s, iv, vs, d=0):
@@ -36,7 +36,7 @@ class G:
     def block(s, iv, vs, n):
         iv, vs, out = list(iv), list(vs), []
         s.depth += 1
-        for _ in range(n): out.append(s.stmt(iv, vs))
+        for _ in range(n): out += [s.second(iv)] * (s.q.random() < .06) + [s.stmt(iv, vs)]
         s.depth -= 1
         return ' '.join(out)
     def near(s, iv, vs):
@@ -119,6 +119,23 @@ class G:
         w = r.choice(ms); v = r.choice(vs); i = r.choice(iv)
         if r.random() < .4: return f'(set! {w} {v})'
         return f'(when (and (>= {i} 0) (< {i} (.len {v}))) (+= acc (at {w} (do (set! {w} {v}) {i}))))'
+    def second(s, iv):
+        """a container gets a second name from `set!`, in a call or in an expression; one name changes what the other one proved"""
+        q = s.q; z = s.zs = s.zs + 1; n, w, t = f'z{z}', f'w{z}', f't{z}'; by = q.random() < .25; b = '-b' * by; i = q.choice(iv)
+        new = lambda: f'(bytes {q.randint(0, 4)})' if by else f'[{" ".join("1234"[:q.randint(1, 4)])}]'
+        co = lambda: f'({q.choice("<>")} {i} {q.randint(-1, 4)})'
+        give = q.choice([w, w, w, f'(same{b} {w})', f'(if {co()} {w} {new()})', f'(do (.push {w} 1) {w})', f'(do (def {t} {w}) {t})', f'(at [{w}] 0)', new(), f'(do (def {t} {new()}) (.push {t} 1) {t})'])
+        put = q.choice([f'(set! {n} {give})'] * 3 + [f'(when {co()} (set! {n} {give}))', f'(match (Some {w}) ((Some {t}) (set! {n} {t})) (None (do)))'] + [f'(set! gv {w}) (set! {n} gv)'] * (not by))
+        own = q.random() < .25  # the second name ends inside of the change
+        x, y = (w, w) if own else q.choice([(n, w), (w, n)])
+        end = lambda c: q.choice([f'(.clear {c})', f'(.push {c} 1)', f'(wipe{b} {c})'])
+        ways = [f'(wipe-def{b} {y})', f'(wipe-set{b} {y})', f'(wipe-if{b} {y})', f'(wipe-kept{b} {y})', end(f'(same{b} {y})'), end(f'(if {co()} {y} {new()})'), end(f'(do (def {t} {y}) {t})'), f'(let [{t} (fn [] (.clear {y}))] ({t}))']
+        way = q.choice(ways if own else ways + [end(y), f'(.clear {y})' if by else f'(when (> (.len {y}) 0) (+= acc (.pop {y})))'] * 3)
+        k = q.randint(0, 2)
+        test = lambda x: q.choice([(f'(and (>= {i} 0) (< {i} (.len {x})))', f'(+= acc (at {x} {i}))'), (f'(> (.len {x}) {k})', f'(+= acc (at {x} {k}))')])
+        use = lambda x: '(when {} {way} {})'.format(*test(x), way=way)
+        body = q.choice([f'{put} {use(x)}'] * 3 + [f'(for [{t}i 0 2] (tick) {use(x)} {put})'] + [f'{put} (let [{t}n (take {n})] {use(f"{t}n")})'] * (x == n))
+        return f'(do (var {n} {new()}) (def {w} {new()}) {body})'
     def edge(s, iv, vs):
         """numbers near the limits of i64, tests that say something about them, then operations that can overflow"""
         r = s.r; n, m = s.name(), s.name()
@@ -186,6 +203,14 @@ PRE = '''(var fuel 3000)
 (defn wipe-global [] (.clear gv))
 (defn pick [a i64, b i64] -> i64 :ensures (and (<= result a) (<= result b)) (if (< a b) a b))
 '''
+PRE += ''.join(f'''(defn same{b} [x {t}] -> {t} x)
+(defn wipe{b} [x {t}] (.clear x))
+(defn wipe-def{b} [x {t}] (def y x) (.clear y))
+(defn wipe-set{b} [x {t}] (var y {new}) (set! y x) (wipe{b} y))
+(defn wipe-if{b} [x {t}] (.clear (if (> (.len x) 0) (same{b} x) {new})))
+(var kept{b} {new})
+(defn wipe-kept{b} [x {t}] (set! kept{b} (do (def y x) y)) (.clear kept{b}))
+''' for b, t, new in [('', '(Vec i64)', '[1]'), ('-b', 'Bytes', '(new Bytes)')]) + '(defn bytes [n i64] -> Bytes (def b (new Bytes)) (for [i 0 n] (.push b i)) b)\n'
 def source(r, arith=False):
     g = G(r, arith)
     two = r.random() < .3; ps = r.random() < .6; many = ps and r.random() < .15

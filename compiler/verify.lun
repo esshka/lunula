@@ -74,7 +74,8 @@
      (forget-fields g-noints true -1)
      (for [i 1 nn]                                         ; the callee may resize what it is given
        (def x (oct-of (nk n i)))
-       (when (and (>= x 0) (or (is-vec (.ty (nk n i))) (is-bytes (.ty (nk n i))))) (forget-len x)))
+       (when (and (>= x 0) (or (is-vec (.ty (nk n i))) (is-bytes (.ty (nk n i))))) (forget-len x))
+       (change-names (nk n i) 2))
      (f-top))
     ((= k N-FSET) (ev-field-set n) (f-top))
     ((= k N-ASSERT)

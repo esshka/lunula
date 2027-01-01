@@ -25,6 +25,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   could be wrong, very small numbers such as `5e-324` became 0, and a short text such as `1e99999999999` in JSON could block a page for minutes.
   `inf` and `nan` are read there too. A module that reads `f64` from text is 2 to 3 KB larger; others do not change.
   Numbers with more than 15 digits or an exponent above 22 need more time there than before, for example 30 times more for `1e-300`.
+- An index check could go away when it was necessary, so a program could read memory outside of a `Vec` or a `Bytes`, and `--strict` said `ok`. It occurred
+  when a container had two names, and one name changed what a test of the other name proved. After `(set! v w)`, the compiler did not know that `v` is a second
+  name of `w`. It also did not see the change in `(.clear (if a v w))` and `(.clear (f v))`, and in a function that first gives its parameter a second name, such as
+  `(defn wipe [v (Vec i64)] (def x v) (.clear x))`. Now these programs stop at the check, and `--strict` refuses them. Build your programs again with this version.
 
 ## [0.7.0] - 2027-01-01
 

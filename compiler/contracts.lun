@@ -130,11 +130,21 @@
      (for [i 0 nn]
        (when (at (.mutp g) i) (mutate-len (nk n i) (ent-oct (at (.ents a) i)) 2))))))
 
+;; c is changed but is no plain name, such as (if a v w) or (f v): each local that it can be may have changed
+(defn change-names [c Node, how i64]
+  (when (and (!= (.k c) N-LOCAL) (can-resize (.ty c)))
+    (def ids (new (Vec i64)))
+    (ow-names c ids)
+    (for [i 0 (.len ids)]
+      (def l (ofn-local (at ids i)))
+      (when (and (>= (.oct l) 0) (not (.alias l))) (change-len (.oct l) how))))) ; the others: see forget-aliased
+
 ;; how: 0 becomes empty, 1 grows by one, -1 shrinks by one, 2 unknown
 (defn mutate-len [c Node, x i64, how i64]
   (def step (or (= how 1) (= how -1)))
   (when (or (!= (.k c) N-LOCAL) (.alias (ofn-local (.x c))))
     (forget-aliased (if step x -1) (if step how 2)))                     ; every other shared container may be this one
+  (change-names c (if step how 2))
   (when (and (>= x 0) (can-resize (.ty c)))
     (cond (step (oshift x how))
           ((= how 0) (assign-form x (f-const 0)))
