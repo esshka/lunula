@@ -38,6 +38,18 @@ SRC = '''(use std/effect [defeffect handle resume])
 (defn kept []
   (def b (Box [1 2]))
   (println (.len b.v)))
+(defn seek [v (Vec i64), b (Vec i64), from i64] -> i64     ; several elements at once, but never one after the end
+  (var k from)
+  (set! (at b 0) (at v from))
+  (if (> from 3) (set! (at b 1) 4) (set! (at b 2) 5))
+  (while (< (at v k) 500) (inc! k))
+  k)
+(defn search [n i64] -> i64
+  (def v (new (Vec i64)))
+  (for [i 0 n] (.push v i))
+  (.push v 1000) (.clear v)
+  (for [i 0 n] (.push v i))
+  (seek v [1 2 3] (- n 12)))
 (var wrong (fn [a i64, b i64] -> bool (> (div a 0) b)))
 (defn main []
   (def w (sys/arg 1))
@@ -51,6 +63,7 @@ SRC = '''(use std/effect [defeffect handle resume])
     ((= w "std") (def v [3 1 2]) (sort/by v wrong))
     ((= w "pop") (println (.pop (new (Vec i64)))))
     ((= w "deep") (println (deep 60000)))
+    ((= w "search") (println (search (+ (sys/argc) 13))))
     ((= w "become") (println (skip 0)))
     ((= w "fiber") (echo))
     ((= w "nest") (nest))
@@ -75,6 +88,7 @@ CASES = {
     'std': DIV + [at('(div a 0)', 'init:main/wrong:fn'), 'STD/sort.lun in sort/by<i64>', at('(sort/by', 'main')],
     'pop': ['panic: pop from an empty Vec', 'STD/core.lun in core/Vec.pop<i64>', at('(.pop', 'main')],
     'deep': DIV + [at('(div 1 n) (+', 'deep')] + [at('(deep (- n 1))', 'deep')] * 28 + ['...'],
+    'search': stop(at('(at v k)', 'seek'), 'index 15 is out of bounds for length 15') + [at('(seek v', 'search'), at('(search (+', 'main')],
     'become': DIV + [at('(skip 0)', 'main')],
     'fiber': ECHO + [at('(echo))\n    ((= w "nest")', 'main')],
     'nest': ECHO + [at('(echo) (yield', 'nest:fn'), START, RUN, at('(handle (echo)', 'nest'), at('(nest)', 'main')],

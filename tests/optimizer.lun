@@ -75,6 +75,38 @@
   (for [z 0 43] (+= one (steps (- (* (as f64 z) 0.05) 1.0) z)) (when (= trail -7) (println "never")))
   (assert= all one))
 
+;; A block that ends the program is a rare one, and it can need the values of the last trip, also after a loop that
+;; did several trips at the same time. `same` ends the test before the panic, and it is not copied.
+(defn same [got str, want str, n i64] (when (> n 100) (same got want (- n 100))) (assert= got want) (sys/exit 0))
+(defn rows-then-stop [c (Vec f64), b (Vec f64), w i64]
+  (var n -1) (var x -1.0)
+  (for [k 0 100] (set! n (+ (* k 7) 1)) (set! x (at b k)) (for [j 0 w] (+= (at c j) (* x (at b (+ (* k w) j))))))
+  (when (> (at c 0) 3.0) (same (str n " " x) "694 1.0" 1) (panic "never")))
+(deftest "rows, and then a rare block" (rows-then-stop (floats 100) (floats 10000) 100) (assert false))
+(deftest "rows, and then the end of the program"
+  (def b (floats 10000)) (def c (floats 100))
+  (var n -1) (var x -1.0)
+  (for [k 0 100] (set! n (+ (* k 7) 1)) (set! x (* (as f64 k) 0.5)) (for [j 0 100] (+= (at c j) (* x (at b (+ (* k 100) j))))))
+  (def show (fn [s str] -> str (str s n " " x)))
+  (same (show "last ") "last 694 49.5" 1) (panic "never"))
+(defn rows-then-two-steps [c (Vec f64), b (Vec f64), w i64]
+  (var n -1)
+  (for [k 0 100] (set! n (+ (* k 7) 1)) (def x (at b k)) (for [j 0 w] (+= (at c j) (* x (at b (+ (* k w) j))))))
+  (when (> (at c 0) 3.0)
+    (when (> (at c 1) 1.0) (println "a block between"))
+    (same (str n) "694" 1) (panic "never")))
+(deftest "rows, and then two rare blocks" (rows-then-two-steps (floats 100) (floats 10000) 100) (assert false))
+(defn sum-then-stop [v (Vec i64)]
+  (var n -1) (var s 0)
+  (for [i 0 100] (set! n (* i 7)) (+= s (at v i)))
+  (same (str n " " s) "693 -14" 1) (panic "never"))
+(deftest "a sum, and then the end of the program" (sum-then-stop (numbers 100)))
+(deftest "a sum over a part, and then the end of the program" (sum-then-stop (numbers 120)))
+(deftest "points, and then the end of the program"
+  (var n -1) (var s 0)
+  (for [z 0 48] (set! n (* z 3)) (+= s (steps (- (* (as f64 z) 0.05) 1.0) z)))
+  (same (str n " " s) "141 1532" 1) (panic "never"))
+
 (defn from-left [v (Vec i64), x i64] -> i64 (var i 0) (while (< (at v i) x) (inc! i)) i)
 (defn from-right [v (Vec i64), x i64] -> i64 (var i (- v.len 1)) (while (> (at v i) x) (dec! i)) i)
 (defn up-to [v (Vec i64), from i64, hi i64, x i64] -> i64
@@ -114,6 +146,28 @@
     (for [k 0 n]
       (assert= (from-left v (* k 10)) k)
       (assert= (from-right v (* k 10)) k))))
+
+;; the step in front of a search has no trips, so it does not calculate what a trip sets
+(defn last-below [v (Vec i64), from i64, x i64] -> str
+  (var i from) (var last -5) (var any false) (while (< (at v i) x) (set! last (* i 2)) (set! any true) (inc! i)) (str i " " last " " any))
+(defn first-and-last [v (Vec i64), from i64, x i64] -> str
+  (var i from) (def first (at v i)) (while (< (at v i) x) (inc! i)) (str i " " first " " (at v i)))
+(deftest "searches, and then a value of the last trip or of the start"
+  (def v (new (Vec i64)))
+  (for [i 0 100] (.push v (* i 10)))
+  (for [from 0 12]
+    (assert= (last-below v from 555) "56 110 true")
+    (assert= (last-below v from 0) (str from " -5 false"))
+    (assert= (first-and-last v from 555) (str "56 " (* from 10) " 560"))))
+
+;; the index test in front of the loop can be for another array: then the step must not continue there
+(defn look-and-search [v (Vec i64), b (Vec i64), from i64, x i64] -> i64
+  (var i from) (set! (at b 0) (at v i)) (def unused (at b i)) (while (< (at v i) x) (inc! i)) i)
+(deftest "a search after a look at a short array"
+  (def v (new (Vec i64)))
+  (for [i 0 100] (.push v (* i 10)))
+  (def b [1 2 3 4])
+  (each [from b] (assert= (look-and-search v b (- from 1) 555) 56)))
 
 (defstruct Count [n i64, v (Vec i64)])
 (defn grow-both [a Count, b Count, n i64] (for [i 0 n] (+= a.n 1) (.push a.v a.n) (+= b.n 2) (.push b.v b.n)))

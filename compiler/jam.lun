@@ -75,6 +75,7 @@
   (def olatch iv-latch)
   (def h (at lo-seq (at lp-head jo)))
   (when (= (.op (at (.code (bk f h)) 1)) M-PHI) (return false)) ; only the counter goes from trip to trip
+  (when (or (not (find-phis f jo)) (not (only-ends-leave f jo))) (return false))
   (def way (new (Vec i64)))
   (unless (outer-chain f l p way) (return false))
   (def chain (new (Vec i64)))
@@ -91,13 +92,6 @@
       (for [k 0 (- (.len code) 1)]
         (def i (at code k))
         (unless (or (= (.op i) M-PHI) (is-pure i) (is-load i)) (return false)))))
-  (for [i 0 (.len lo-seq)]                                 ; nobody needs a value of the last trip, except the counter
-    (def b (at lo-seq i))
-    (unless (or (in-loop jo b) (.cold (bk f b)))
-      (def code (.code (bk f b)))
-      (for [k 0 (.len code)]
-        (reads (at code k))
-        (for [j 0 (.len ra-read)] (unless (or (stays jo (at ra-read j)) (= (at ra-read j) jm-knext)) (return false))))))
   ;; one store, and its place does not depend on the outer loop
   (set! vc-w 8)
   (.clear ma-base) (.clear ma-i) (.clear ma-s) (.clear ma-k) (.clear ma-ins)

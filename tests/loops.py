@@ -3,7 +3,8 @@
 
 Arrays have random lengths and sometimes two names; indexes can leave them, and then both programs must stop with the
 same message. Every second program uses --checked-arith, so sums can stop them too. The shapes are the ones that the passes look for: sums, conditions, stores, searches, rows of a matrix,
-points that iterate until they escape, structs of f64, fields with two names, small functions as arguments, and counters that go past the end of i64. Usage: python3 tests/loops.py [count] [seed]
+points that iterate until they escape, structs of f64, fields with two names, small functions as arguments, counters that go past the end of i64,
+and a stop after the loop that shows values of its last trip. Usage: python3 tests/loops.py [count] [seed]
 """
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -158,11 +159,35 @@ class G:
                              f'(for [t i e] (var v 0.25) (for [j 0 9] (when (> (* v v) 4.0) (break)) (set! v (- (+ (* v v) (* g 0.3)) (/ (as f64 (+ t d)) 8.0))) (inc! s)))'])
         return (f'(var i {num(lo)}) (var e {num(end)}) (def c {num(mid())}) (def d {off}) (var s 0) (var z 0) (var q 0) (var u 0.0) {loop} '
                 + r.choice(['', '(println "i " i) ']) + '(println "u " u) (+ s (* z 1000003))')
+    def ends(s, seed):                                     # a loop, and then a panic that needs values of the last trip
+        old, s.r = s.r, random.Random(seed); r = s.r; kind = r.choice(['rows', 'rows', 'rows', 'sum', 'store', 'points', 'search', 'search'])
+        vs = [(f'l{q}', *r.choice([('-1', f'(+ (* t {r.randint(1, 9)}) k)'), ('0.5', f'(* (as f64 t) {r.choice(["1.5", "g"])})'), ('false', '(< t 1000)'), ('k', 't'), ('-7', '(at o t)'),
+              ('"none"', '(at ["a" "bc" "d"] (bit-and t 1))')])) for q in range(r.randint(1, 3))]
+        sets = ' '.join(f'(set! {v} {e})' for v, _, e in vs); many = r.choice([str(r.randint(1, 20)), f'(+ {r.randint(0, 18)} (sys/argc))'])
+        out = '(def o (new (Vec i64))) (for [i 0 200] (.push o (* i 3))) (def q (flts 40 5)) (def big (flts 500 7)) (def w (+ 9 (sys/argc))) (var s 0) '  # argc: nobody knows it before the program runs
+        out += ''.join(f'(var {v} {e}) ' for v, e, _ in vs)
+        if kind == 'rows': out += f'(for [t 0 {many}] {sets} (def z (at big (+ t 3))) (for [j 0 w] (set! (at q j) ({r.choice("+-")} (at q j) (* z (at big (+ (* t w) j)))))))'
+        if kind == 'sum': out += f'(for [t 0 {r.choice([many, "100", "(* w 7)"])}] {sets} (+= s (at o t)))'
+        if kind == 'store': out += f'(for [t 0 {r.choice([many, "100", "(* w 7)"])}] {sets} (set! (at o t) (+ t k)))'
+        if kind == 'points':
+            s.extra.append(f'(defn out{{i}} [c f64] -> i64 (var u 0.0) (for [e 0 {r.randint(20, 90)}] (set! u (+ (* u u) c (* u 0.125))) (when (> (* u u) 4.0) (return e))) 60)\n')
+            out += f'(for [t 0 {r.choice([many, "100", "(* w 7)"])}] {sets} (+= s (out{{i}} (- (* (as f64 t) 0.05) 1.0))))'
+        if kind == 'search':
+            up = r.random() < .6; end = r.choice(['', '', f'({"<" if up else ">="} t {"o.len" if up else 0})']); go = f'({"<" if up else ">"} (at o t) {r.randint(40, 620)})'
+            look = r.choice(['', '', '(def z [1 2 3]) (set! (at z 0) l9) (if (> k 1) (set! (at z 1) 4) (set! (at z 2) 5))', '(set! (at a 0) l9) (def unused (at a t))'])
+            out += f'(var t (+ w {r.randint(-9, 9) if up else r.randint(99, 188)})) (def l9 (at o t)) {look} (while {f"(and {end} {go})" if end else go} {sets if r.random() < .7 else ""} ({"inc!" if up else "dec!"} t))'
+            vs += [('l9',), ('t',)]
+        show = ' " " '.join([v[0] for v in vs] + ['s', '(at q 1)', '(at o 1)'][:r.choice([1, 1, 3])])
+        stop = f'(println {show}) (panic "end")' if r.random() < .3 else f'(panic (str {show}))' if r.random() < .7 else f'(def see (fn [h str] -> str (str h {show}))) (panic (see "end "))'
+        if r.random() < .3: stop = f'(when {r.choice(["(> (at q 2) 0.5)", "(> s 40)"])} (println "between")) ' + stop
+        s.r = old
+        return out + (f' {stop} 0' if r.random() < .4 else f' (when {r.choice(["(> (at q 0) -1e9)", "(> s -5)", "(> (at q 0) 3.0)"])} {stop}) 1')
     def source(s):
         r = s.r; out = ['(defstruct Bod [px f64, py f64, pz f64, vx f64, vy f64, vz f64, m f64])\n(defstruct Acc [n i64, s i64, v (Vec i64), f f64])\n']; s.extra = []; calls = []
         for i in range(PER):
             b = r.choice([s.sums, s.sums, s.stores, s.stores, s.search, s.rows, s.points, s.bodies, s.split, s.pipes, s.pipes, s.fields, s.fields])()
-            if s.w.random() < .25: b = s.wraps()
+            if i % 4 == 3: b = s.ends(b)                   # with its own random numbers: the other functions of a seed stay the same
+            elif s.w.random() < .25: b = s.wraps()
             out += [e.replace('{i}', str(i)) for e in s.extra]; s.extra = []
             out.append(f'(defn f{i} [a (Vec i64), b (Vec i64), x (Vec f64), y (Vec f64), p Bytes, n i64, k i64, m i64, g f64] -> i64 {b.replace("{i}", str(i))})\n')
             la, lb, lx, ly, lp = (r.choice([0, 1, 2, 5, 8, 17, 33, 64, 100, 130]) for _ in range(5))

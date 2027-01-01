@@ -31,6 +31,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `(defn wipe [v (Vec i64)] (def x v) (.clear x))`. Now these programs stop at the check, and `--strict` refuses them. Build your programs again with this version.
 - On ARM64, a loop could give a wrong result if its counter went past the largest or the smallest `i64`, for example with `(!= i end)` as its test or with a
   very large step. With a very large step it could also read outside of a `Vec`. Now all backends give the same result, and the index check stops the program.
+- On ARM64, code after a loop could see an old value of a variable that each trip sets. This was possible after nested loops over rows, sums and other
+  loops that run several trips at once, if a `panic` comes next, and after a search such as `(while (< (at v i) x) (set! last i) (inc! i))`. After such
+  a search, a value that was read from the first place, `(def first (at v i))`, could also be wrong.
+  If the code in front of such a search reads the first element too, the search could read one element after the end of the array and not stop,
+  stop because of the length of another array, or show the wrong line.
 
 ## [0.7.0] - 2027-01-01
 

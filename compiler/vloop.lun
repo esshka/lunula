@@ -159,11 +159,12 @@
   true)
 
 (defn only-ends-leave [f MFn, l i64] -> bool               ; after the loop, does the function read only the last counters and sums?
+  (def ends (.args (block-end (bk f iv-latch))))           ; the fast loop goes there too, and it can be a rare block
   (for [i 0 (.len lo-seq)]
     (def b (at lo-seq i))
     (var out (not (in-loop l b)))
     (def ps (at lo-pre b))
-    (when (and out (.cold (bk f b)))                       ; an error in the loop
+    (when (and out (.cold (bk f b)) (not (has-i ends b)))  ; an error in the loop
       (set! out false)
       (for [j 0 (.len ps)] (unless (in-loop l (at ps j)) (set! out true))))
     (when out

@@ -70,6 +70,22 @@
                  (if (= y next) (= (phi-from i g) from) (= (phi-from i g) y))) (return false))
     (inc! k))
   true)
+(defn only-stop-leaves [f MFn, out i64, g i64, gx i64, x i64, next i64, from i64] -> bool
+  ;; a step has no trips: after the loop, does the function need only the counter and the element where the search stops?
+  (count-uses f)
+  (var uses 1)                                             ; the test
+  (def oc (.code (bk f out)))
+  (var k 0)
+  (while (= (.op (at oc k)) M-PHI)
+    (def y (phi-from (at oc k) iv-latch)) (def z (phi-from (at oc k) g))
+    (cond ((and (= y x) (= z gx)) (inc! uses))
+          ((not (if (= y next) (= z from) (= y z))) (return false)))
+    (inc! k))
+  (= (at cb-uses gx) uses))
+(defn same-stop [f MFn, a Ins, b Ins] -> bool              ; do two index tests stop the program in the same way?
+  (def x (at (.args a) (- (.w a) 1))) (def y (at (.args b) (- (.w b) 1)))
+  (and (= (.b a) (.b b)) (= (stop-place (bk f x)) (stop-place (bk f y)))))
+(defn stop-place [b Blk] -> i64 (for [k 0 (.len (.code b))] (def i (at (.code b) k)) (when (= (.op i) M-CALL) (return (.w i)))) -1)
 (defn pick-of [a i64, op i64, b i64] -> i64                ; a if a (op) b, else b
   (def i (new-ins M-PICK (vn-reg T-I) a op))
   (set! (.b i) b) (set! (.args i) (two a b))
@@ -119,10 +135,13 @@
   (def c (if (and (= (.len cs) 1) (or own (is-index-test pe from))) (at cs 0) g)) ; the block where the test starts
   (def he (block-end (bk f h)))
   (def out (other-way ge p))
+  ;; the step can stop at the length, or at -1: the test that runs after it must be the one of the loop
+  (when (and (not own) (or (= c g) (not (same-stop f pe (block-end (bk f h)))))) (return false))
   (when own
     (when (or (= c g) (!= (.op pe) M-BRC) (!= (.a pe) from) (!= (.b pe) len) (!= (go-op pe g) (go-op he iv-latch))) (return false))
     (when (or (!= (other-way he iv-latch) out) (!= (other-way pe g) out) (!= (other-way e h) out) (not (same-ways f out h c g next from)))
       (return false)))
+  (when (or (!= (other-way e h) out) (not (only-stop-leaves f out g gx x next from))) (return false))
   (for [k 0 (.len (.code (bk f g)))]                       ; only the test itself reads the counter there
     (def i (at (.code (bk f g)) k))
     (reads i)
