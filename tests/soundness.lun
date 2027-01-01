@@ -203,6 +203,19 @@
     (src "leafmod" (str "(include \"" leaf "\")")) (do)
     (prints "two-leaves" (str "(include \"" leaf "\") (use " mod " :as m) (defn main [] (println (+ (leaf) (m/leaf))))") "8"))
 
+  (audit "a module that is reached through different paths"
+    (def name (str/slice T 5 (.len T))) (def up (str "../tmp/" name))
+    (src "turn-c" (str "(use " up "turn-b :as b) (defn two [] -> i64 (+ 1 (b/one)))")) (do)
+    (prints "turn-b" (str "(use " up "turn-c :as c) (defn main [] (println (c/two))) (defn one [] -> i64 1)") "2")
+    (prints "turn-a" (str "(use " up "turn-a :as a) (defn main [] (println (a/one))) (defn one [] -> i64 1)") "1")
+    (src "count" "(var n 0) (defn next [] -> i64 (inc! n) n)") (do)
+    (src "count-user" (str "(use " up "count :as c) (defn next [] -> i64 (c/next))")) (do)
+    (prints "count-main" (str "(use " name "count :as c) (use " name "count-user :as u) (defn main [] (println (c/next) (u/next)))") "12")
+    ;; the main file is the same module too, however its path is written
+    (src "main-user" (str "(use " name "main-file) (defn bump [] (set! (at " name "main-file/cell 0) 7))")) (do)
+    (prints "main-file" (str "(use " name "main-user :as u) (def cell [1]) (defn main [] (u/bump) (println (at cell 0)))") "7")
+    (check! (= (sh (str "L=$PWD/" CC "; cd /tmp && $L run " name "main-file.lun | grep -qx 7")) 0) "the main file by its name only"))
+
   (audit "programs of several files, and releases in the middle form"
     (check! (= (sh (str CC " run tests/modules/main.lun | grep -q 'modules: all ok'")) 0) "modules")
     (def p (src "pen" "(defstruct Pen [ink str]) (defn f [n i64] -> i64 (def p (Pen (str \"blue\" n))) (when (> n 3) (return 1)) (def sb (new StringBuilder)) (.push sb p.ink) (println (.finish sb)) 2) (defn main [] (assert= (+ (f 1) (f 9)) 3))"))

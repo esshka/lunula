@@ -52,9 +52,10 @@
   (set! c-lib lib)
   (types-init) (ct-init) (check-init)
   (when (< (load-module (str lib "/std/core.lun") "core" true g-nosx) 0) (return -1))
-  (.push g-mods (Mod :name "main" :dir (dir-of path) :std false :alias (new (Map str i64)) :names (new (Map str str))))
+  (.push g-mods (Mod :name "main" :path path :dir (dir-of path) :std false :alias (new (Map str i64)) :names (new (Map str str))))
   (def m (- (.len g-mods) 1))
   (.put g-modkey path m)
+  (.put g-modkey (module-key path false) m)
   (declare-all (read-source path src) m)
   m)
 

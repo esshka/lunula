@@ -178,6 +178,13 @@ def test_names(e):
     want('no completion in a string', e.complete('app.lun', '"|a"'), {})
     e.change('app.lun', MAIN)
 
+def test_paths(e):
+    BACK = '(use ../lib/turn)\n(defn two [] -> i64 (+ 1 (turn/one)))'
+    for f, t in (('turn', '(use ../lib/back)\n(defn one [] -> i64 1)'), ('back', BACK)): open(f'{e.dir}/lib/{f}.lun', 'w').write(t)
+    e.open('round.lun', '(use lib/../lib/back :as b)\n(defn main [] (println (b/two)))'); e.errors('modules that load each other through ..', 'round.lun', [])
+    want('a module behind ..', (e.definition('round.lun', 'use lib/../lib/ba|ck'), e.definition('round.lun', 'b/tw|o')), (('lib/back.lun:1', ''), ('lib/back.lun:2', 'two')))
+    e.close('round.lun')
+
 def test_bad_messages(e):
     e.raw(b'Content-Length: 5\r\n\r\n{"a":'); want('not JSON', e.next_error(), -32700)
     for junk in (b'hello\r\n\r\n', b'Content-Length: -4\r\n\r\n', b'Content-Length: 99999999999999\r\n\r\n', b'\r\n\r\n', b'Content-Length: x\r\n\r\n'): e.raw(junk)
@@ -213,7 +220,7 @@ def main():
         for f, t in (('lib/shapes.lun', SHAPES), ('part.lun', PART), ('app.lun', MAIN.replace('main', 'old'))): open(f'{d}/{f}', 'w').write(t)
         open(f'{d}/latin.lun', 'wb').write(b'(defn f [] (println n\xe9))\n')
         e = Editor(d)
-        for t in (test_errors, test_other_files, test_definitions, test_types, test_names, test_bad_messages, test_bad_programs): t(e)
+        for t in (test_errors, test_other_files, test_definitions, test_types, test_names, test_paths, test_bad_messages, test_bad_programs): t(e)
         want('shutdown', e.ask('shutdown', None), None); e.tell('exit', None); want('the status after shutdown', e.p.wait(WAIT), 0)
         e = Editor(d, 'bin/lunula', '.'); e.open('app.lun', MAIN); e.errors('started with a relative path', 'app.lun', []); e.p.stdin.close(); want('the editor is gone', e.p.wait(WAIT), 1)
 main()

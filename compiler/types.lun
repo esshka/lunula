@@ -38,9 +38,9 @@
 
 ;; --- modules -----------------------------------------------------------------
 
-(defstruct Mod [name str, dir str, std bool, alias (Map str i64), names (Map str str)])
+(defstruct Mod [name str, path str, dir str, std bool, alias (Map str i64), names (Map str str)])
 (var g-mods (new (Vec Mod)))
-(var g-modkey (new (Map str i64)))
+(var g-modkey (new (Map str i64)))  ; the path of a module as it was asked for, and its `module-key`
 
 ;; --- declarations ------------------------------------------------------------
 

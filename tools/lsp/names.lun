@@ -117,8 +117,7 @@
   (def name (lunula/base-of key))
   (found-at m name (macro-text name m) (str (short key) ", a macro")))
 (defn module-found [m i64] -> Found                        ; the start of its file
-  (var path "")
-  (each [i k lunula/g-modkey.keys] (when (= (at lunula/g-modkey.vals i) m) (set! path k)))
+  (def path (.path (at lunula/g-mods m)))
   (each [i f lunula/g-files] (when (= f path) (return (Found i 1 1 "" "" (str "the module " (.name (at lunula/g-mods m)))))))
   (nowhere "" "" ""))
 

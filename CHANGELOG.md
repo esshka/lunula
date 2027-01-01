@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- A file is one module, also if other files load it through different paths, such as `(use ../lib/a)` and `(use a)`. Before, it was loaded one time for
+  each path, with its own globals, and modules that load each other through `..` did not compile. This is also true for the file that you run.
+  So `(use main [name])` in a module that `main.lun` loads is an error from each folder now, and not only from some: write `(use main)` and `main/name`.
+
 ## [0.7.0] - 2027-01-01
 
 Capabilities are stricter, and `=` compares structs. In all versions up to 0.6.1, a function `:with [pure]` could reach files and programs in five
