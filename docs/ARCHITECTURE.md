@@ -61,8 +61,9 @@ must keep a value need a given one. `keep.lun` looks at the whole program and re
 - **Counts.** Only a struct type with an `F-KEEP` somewhere has a count, one word at its end. Strings, enums and closures keep it in
   the unused half of their first number. The count of constant data is 0, and it never changes.
 
-- **`defer`** is a macro: a hidden local whose `drop` calls a closure. The compiler knows only its type (`is-defer`), because a local that the
-  closure uses is used at the end of the scope: `own.lun` refuses `take`, and `keep.lun` does not move it (`later`).
+- **`defer`** is a macro: a hidden local whose `drop` calls a closure. The compiler knows its type (`is-defer`). A local that the closure uses is
+  used at the end of the scope: `own.lun` refuses `take`, and `keep.lun` does not move it (`later`). No program can name this type: its
+  release needs no capability, because what the closure does counts where the `defer` is.
 - **Weak references.** `weak` is code in `std/core.lun`. Only two things are in the compiler: `raw/side`, the address of one more word
   that each value of such a type has, and the release, which writes 0 into the `Weak` that this word leads to.
 

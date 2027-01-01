@@ -66,7 +66,21 @@ rejects('use_after_move', V + '(defn main [] (def v [1]) (defer (use v)) (when (
 rejects('use_after_move', V + '(defn main [] (def v [1]) (defer (println (.len ((fn [] (Vec i64) v))))) (use (take v)))'.replace('(fn [] (Vec i64) v)', '(fn [] -> (Vec i64) v)'))
 passes(V + '(defn main [] (def v [1]) (do (defer (use v))) (use (take v)))')
 passes(V + '(defn main [] (for [i 0 3] (def v [1]) (when (= i 1) (take v) (continue)) (defer (use v))))')
-passes('(defn main [] (def a (new defer/Defer (fn [] (println 1)))) (def b a))')
+# only the macro can make the hidden value: another one could run any function in a pure one
+for s in ('(defn f [g (fn [] void)] :with [pure] (def d (new defer/Defer g)) (println 1)) (defn main [] (f (fn [] (println 2))))',
+          '(use std/defer [Defer]) (defn f [d Defer] :with [pure] (def x d) (println 1)) (defn main [])', '(use std/defer :as z) (defn main [] (def d (new z/Defer (fn [] (println 1)))))',
+          '(impl defer/Defer (defn again [self] self)) (defn main [])', '(defstruct Box [d defer/Defer]) (defn main [])'): rejects('undefined_type', s)
+for s in ('(defn f [g (fn [] void)] :with [pure] (def d (defer/Defer.new g)) (println 1)) (defn main [] (f (fn [] (println 2))))',
+          '(use std/defer [Defer.new]) (defn f [g (fn [] void)] :with [pure] (ignore (Defer.new g))) (defn main [] (f (fn [] (println 2))))',
+          '(use std/defer :as z) (defn f [g (fn [] void)] :with [pure] (ignore ((inst z/Defer.new) g))) (defn main [])'): rejects('undefined_function', s)
+for use in ('(def v (do (defer (println 1)) [(hid)]))', '(defer (println 1)) (def a (take (hid)))', '(defer (println 1)) ((.run (hid)))', '(defer (println 1)) (set! (hid) (hid))'):
+    rejects('undefined_variable', '(defmacro hid [] (symbol "")) (defn main [] ' + use + ' (println 2))')
+rejects('undefined_variable', '(defn main [] (defer (println 1)) ' + ' '.join(f'(def x{i} end__{i})' for i in range(1, 9)) + ')')
+# a module and a type of the program can have these names
+open(f'{T}/defer.lun', 'w').write('(defstruct Defer [n i64])\n(defn hi [] -> str "mine")\n')
+prints('(use defer) (def G (defer/Defer 3)) (defn main [] (defer (println "end")) (println G.n (defer/hi)))', '3mine end')
+os.remove(f'{T}/defer.lun')
+prints('(defstruct Defer [n i64]) (defn main [] (def d (Defer 4)) (defer (println "end")) (println d.n))', '4 end')
 rejects('syntax', '(defer (println 1)) (defn main [])', 'defer')
 rejects('syntax', '(defn main [] (if true (defer (println 1)) (println 2)))')
 rejects('syntax', '(defn main [] (while true (defer (break))))')
@@ -78,6 +92,10 @@ rejects('undefined_variable', '(defn main [] (defer (println x)) (def x 1))')
 NET = '(defn f [fd i64] :with [%s] (defer (net/close fd)) (println fd))\n(defn main [] (f 1))'
 rejects('capability_violation', NET % 'pure', 'net/Connect'); passes(NET % 'net/Connect')
 rejects('capability_violation', '(defn f [g (fn [] void)] :with [pure] (defer (g))) (defn main [] (f (fn [] (println 1))))', 'indirect')
+# a release counts what this code holds, and not what the code of another `defer` holds
+DROPS = '(defstruct File [n i64]) (impl File (defn drop [self] (ignore (fs/write-text "/dev/null" "")))) (defn g [] (def f (File 1)) (defer (println f.n)) (println 0)) '
+passes(DROPS + '(defn f [] :with [pure] (defer (println 1)) (println 2)) (defn main [] (g) (f))')
+rejects('capability_violation', DROPS + '(defn f [x File] :with [pure] (defer (println x.n)) (println 2)) (defn main [] (g) (f (File 2)))', 'fs/Write')
 passes('(defn f [v (Vec i64)] :with [pure] (defer (.push v 1)) (println 1)) (defn main [] (f [1]))')
 EFF = '(use std/effect [defeffect handle resume]) (defeffect Gen (yield [x i64])) (defn f [] %s (defer (yield 2)) (yield 1)) '
 rejects('capability_violation', EFF % ':with [pure]' + '(defn main [] (handle (f) (yield [x] k (println x) (resume k))))')

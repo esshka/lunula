@@ -103,7 +103,7 @@
 (var g-nosx (Sexp :tag S-SYM :line 0 :col 0 :file -1 :n 0 :s "nil" :kids g-nokids))
 
 (defn is-defer [t i64] -> bool                             ; the hidden local of a `defer`: see std/defer.lun
-  (and (= (ty-kind t) K-STRUCT) (= (.name (at g-defs (.decl (at g-tys t)))) "defer/Defer")))
+  (and (= (ty-kind t) K-STRUCT) (is-defer-def (.decl (at g-tys t)))))
 
 ;; --- functions ------------------------------------------------------------------
 

@@ -112,6 +112,8 @@ def test_other_files(e):
     e.change('lib/shapes.lun', SHAPES.replace('(Rect n n)', '(Rect n nope)')); e.errors('one error in a file of two programs', 'lib/shapes.lun', [('undefined_variable', 'nope')])
     e.change('lib/shapes.lun', '(\n' * 10 ** 6); e.errors('a module that crashes the compiler', 'app.lun', [('', '(use')])
     e.change('lib/shapes.lun', SHAPES); e.errors('a program is checked again after its module is repaired', 'app.lun', [])
+    e.open('never-saved.lun', '(defn go [n i64] -> i64 n)\n'); e.open('fresh.lun', '(use never-saved [go])\n(defn main [] (println (go 3)))\n')
+    e.errors('a module that is only in the editor', 'fresh.lun', []); e.close('fresh.lun'); e.close('never-saved.lun')
     e.close('lib/shapes.lun'); e.errors('after close, the disk counts', 'lib/shapes.lun', [])
     e.open('part.lun', PART); e.errors('a part is checked with its program', 'part.lun', [])
     e.change('part.lun', PART.replace('LIMIT', 'LIMITS')); e.errors('an error in a part', 'part.lun', [('undefined_variable', 'LIMITS')])

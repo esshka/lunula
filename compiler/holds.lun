@@ -99,7 +99,14 @@
   (.clear rel-ty)
   (when (and (or (has-flag n F-FRESH) (has-flag n F-LATE)) (managed (.ty n))) (.push rel-ty (.ty n)))
   (when (has-flag n F-FREEOLD) (.push rel-ty (.ty (nk n (- (.len (.kids n)) 1)))))
-  (when (and (= (.k n) N-LET) (.own (at (.locals f) (.x n)))) (.push rel-ty (.ty (at (.locals f) (.x n))))))
+  (when (and (= (.k n) N-LET) (.own (at (.locals f) (.x n))))
+    (def t (.ty (at (.locals f) (.x n))))
+    (if (is-defer t) (captured-types (nk (nk n 0) 0)) (.push rel-ty t))))
+(defn captured-types [clos Node]                           ; exact, because this closure goes nowhere else
+  (def g (at g-fns (.x clos)))
+  (for [i 0 (.len (.capi g))]
+    (def t (.ty (at (.locals g) (at (.capi g) i))))
+    (when (managed t) (.push rel-ty t))))
 (defn end-releases [f Fn]                                  ; and the end of f: its parameters that belong to it
   (.clear rel-ty)
   (for [i 0 (.len (.locals f))]

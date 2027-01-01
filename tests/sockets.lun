@@ -30,6 +30,19 @@
   (assert (and (> (port-of a) 0) (< (port-of a) 65536) (!= (port-of a) (port-of b))))
   (net/close a) (net/close b))
 
+(deftest "a program that we start does not keep our sockets"
+  (def server (local)) (def port (port-of server))
+  (def client (net/connect "127.0.0.1" port)) (def peer (ok (net/accept server)))
+  (match (proc/start ["sleep" "20"])
+    ((Err e) (panic e.text))
+    ((Ok p)
+     (net/close peer) (net/close server)
+     (match (os/poll [client] (new (Vec i64)) 5000)
+       ((Ok r) (assert= (.len r.read) 1))                 ; the end of the connection comes at once
+       ((Err e) (panic e.text)))
+     (net/close client)
+     (net/close (ok (net/listen "127.0.0.1" port))))))
+
 (deftest "a client and a server"
   (def server (local))
   (def client (net/connect "127.0.0.1" (port-of server)))

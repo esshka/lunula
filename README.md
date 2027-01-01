@@ -83,7 +83,7 @@ sudo ln -s "$PWD/bin/lunula" /usr/local/bin/lunula
 ## Learn it in your browser
 
 Open **[esshka.github.io/lunula](https://esshka.github.io/lunula/)**. Its [tutorial](https://esshka.github.io/lunula/tutorial.html) has an editor
-and a console. The compiler runs in the page, as 410 KB of WebAssembly that it made itself, so there is no server behind it. To have the
+and a console. The compiler runs in the page, as 510 KB of WebAssembly that it made itself, so there is no server behind it. To have the
 same pages on your computer:
 
 ```sh

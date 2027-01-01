@@ -29,7 +29,7 @@
   (def h (kid e 0))
   (when (or (!= (.tag h) S-SYM) (>= (scope-find (.s h)) 0) (> (.get-or g-special (.s h) 0) 0)) (return e))
   (def mac (find-macro h c-mod))
-  (if (= (.len mac) 0) e (unfold (expand-macro (.get-or g-macros mac g-nosx) e))))
+  (if (= (.len mac) 0) e (unfold (expand-named mac e))))
 
 (defn check-body [e Sexp, from i64, want i64] -> Node
   (def mark (.len c-sn))
@@ -48,7 +48,7 @@
               (err f "syntax" "expected (def name value)")
               (do (def init (check-val (kid f 2) -1))
                   (when (= (.ty init) TY-NEVER) (set! dead true))
-                  (def id (add-local (.s (kid f 1)) (.ty init) (head-is f "var") (kid f 1)))
+                  (def id (add-local (if (is-defer (.ty init)) "" (.s (kid f 1))) (.ty init) (head-is f "var") (kid f 1)))
                   (.push (.kids out) (mk-let id init f))))
           (when (and last (> want TY-VOID) (not dead))
             (err f "type_mismatch" (str "expected a value of type " (ty-name want) " here"))))

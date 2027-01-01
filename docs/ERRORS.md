@@ -537,17 +537,17 @@ directly to that function.
 
 ### `too_many_effects`
 
-All `defcap` and `defeffect` forms of a program together can have 55 operations.
+All `defcap` and `defeffect` forms of a program together can have 54 operations.
 
 ```lisp
 (defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str "op" i))) (range n))))
-(many 56)
+(many 55)
 (defn main [])
 ```
 
 ```lisp
 (defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str "op" i))) (range n))))
-(many 55)
+(many 54)
 (defn main [])
 ```
 

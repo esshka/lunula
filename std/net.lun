@@ -16,15 +16,20 @@
 (extern __error [] -> Ptr)                                 ; the place of errno on macOS
 (extern __errno_location [] -> Ptr)                        ; and on Linux
 (extern strerror [i32] -> Ptr)
+(extern fcntl [i32 i32 &] -> i32)
 
 (def MAC (if-target darwin true false))                    ; macOS and Linux have different constants and socket addresses
 
 (defn- errno [] -> i64 :performs [] (raw/load32 (if-target darwin (__error) (__errno_location)) 0))
 (defn- reason [] -> str :performs [] (sys/from-c (strerror (errno))))
 
+(defn- ours [fd i64] -> i64                                ; no program that we start gets it: it would keep the port and the connection open
+  (if-target wasm32 (do) (when (>= fd 0) (fcntl fd 2 (as i32 1)) (do))) ; F_SETFD, FD_CLOEXEC
+  fd)
+
 ;; a socket that listens at this address, or that is connected to it
 (defn- open-at [family i64, addr Ptr, size i64, serve bool] -> (Result i64 str)
-  (def fd (socket family 1 0))
+  (def fd (ours (socket family 1 0)))
   (when (< fd 0) (return (Err (reason))))
   (def yes (Bytes/zeroed 4))
   (set! (at yes 0) 1)
@@ -79,7 +84,7 @@
   (if (= (at b (if MAC 1 0)) 1) None (Some (+ (* (at b 2) 256) (at b 3)))))
 (defn accept [fd i64] -> (Result i64 str) :performs [net/Listen] ; waits for the next client
   (while true
-    (def c (c-accept fd (raw/null) (raw/null)))
+    (def c (ours (c-accept fd (raw/null) (raw/null))))
     (when (>= c 0) (return (Ok c)))
     (when (!= (errno) (if MAC 53 103))                     ; ECONNABORTED: this client is gone already, so wait for the next one
       (return (Err (str "cannot accept: " (reason)))))))

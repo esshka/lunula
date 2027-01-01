@@ -37,4 +37,4 @@
     (.push b (at c 0))
     (when (= (at c 0) 10) (break)))
   (.to-str b))
-(defn std-read [fd i64, p Ptr, n i64] -> i64 (fs/read fd p n))
+(defn std-read [fd i64, p Ptr, n i64] -> i64 :performs [fs/Read] (fs/read fd p n))

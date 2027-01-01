@@ -13,7 +13,8 @@ make a correct program do wrong things: a wrong proof, and a value that was rele
 
 - The prover is more careful with the smallest number, so with `--strict` a program can need one more test.
 - An `extern` with text after its types does not compile now. Only `:from "library"` can be there.
-- `defer`, `wrap+`, `wrap-` and `wrap*` are names of the language now. Rename a function of yours that has one of these names.
+- `defer`, `wrap+`, `wrap-` and `wrap*` are names of the language now. Rename a function or a macro of yours that has one of these names. For the three
+  `wrap` names the compiler gives no error: it uses its own.
 - After an error, there are more lines on stderr: the calls. Look at this if a script compares the full text.
 - A wasm module that uses `net` imports more C functions. If your own page gives them, look at the list of imports.
 
@@ -55,7 +56,7 @@ make a correct program do wrong things: a wrong proof, and a value that was rele
 ### Changed
 
 - An `extern` that the program uses can have only `:from "library"` after its types. Other text there is the error `syntax`; before, it was ignored.
-- A program can have 55 capabilities and operations of effects of its own. Before, it was 56.
+- A program can have 54 capabilities and operations of effects of its own. Before, it was 56, and the last one was never checked.
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
 
 ### Fixed
@@ -64,6 +65,8 @@ make a correct program do wrong things: a wrong proof, and a value that was rele
   as no overflow because it was not more than `-y`. The negative of the smallest number does not exist: it wraps to itself.
 - A value was released too early if `break`, `continue`, `return` or `become` left a scope, or the middle of an expression, with a value whose
   `drop` releases other values.
+- `sys/std-read` needs the capability `fs/Read`. Before, a function `:with [pure]` could call it.
+- A program that you start with `sys/exec` does not get the sockets of `std/net`. Before, it kept a connection open after `net/close`.
 - `net/send` to a peer that is gone returns `false`. Before, it could stop the program with SIGPIPE.
 - On Linux, `net/connect` with a port above 65535 connected to a different port. Now it returns -1.
 

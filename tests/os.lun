@@ -106,7 +106,9 @@
   (assert= (code (.write p "x")) os/EBADF)
   (def q (must (proc/start ["sh" "-c" "exec <&-; echo x; exec sleep 9"])))
   (assert= (must (.read q)) "x\n")
-  (assert= (code (.write q "x")) proc/EPIPE)
+  (var end 0)                                              ; under load, macOS closes the pipe a moment after `exec`
+  (while (and (< end 200) (!= (code (.write q "x")) proc/EPIPE)) (sys/sleep-ms 10) (inc! end))
+  (assert (< end 200))
   (must (.kill q)) (assert= (must (.wait q)) 137))
 
 (defn lose [] -> i64 (def p (must (proc/start ["sleep" "60"]))) p.pid)

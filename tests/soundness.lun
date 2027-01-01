@@ -233,6 +233,15 @@
     (check! (= (sh (str CC " check " (src "cap7" "(defn save [s str] -> bool :with [fs/Write] (fs/write-text \"/tmp/lunula-never\" s)) (defn both [] -> bool :with [fs/Read fs/Write] (save (fs/read-text \"/etc/hosts\"))) (defn main [] (println (both)))") " >/dev/null")) 0) "cap7: what a function declares, it may do")
     (rejects "cap8" "(defn key [] -> Bytes :with [pure] (crypto/random-bytes 32)) (defn main [] (println (.len (key))))" "capability_violation")
     (prints "cap9" "(defn key [] -> Bytes :with [sys/Random] (crypto/random-bytes 32)) (defn main [] (println (.len (key))))" "32")
+    (rejects "cap11" "(defn f [] :with [pure] (ignore (core/library-function \"./x\" \"y\" \"z\"))) (defn main [] (f))" "capability_violation")
+    (each [i c ["(ignore (.signal p 9))" "(ignore (.step p false 0))"]]
+      (rejects (str "proc" i) (str "(defn f [p proc/Proc] :with [pure] " c ") (defn main [] (match (proc/start [\"true\"]) ((Ok p) (f p)) ((Err _) (do))))") "capability_violation"))
+    (rejects "cap12" "(defn f [b Bytes] :with [pure] (ignore (sys/std-read 0 (.data b) 1))) (defn main [] (f (new Bytes 1)))" "capability_violation")
+    ;; the last one that is permitted must have a bit of its own, and not the sign
+    (def MANY "(defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str \"op\" i))) (range n)))) ")
+    (rejects "cap-last-a" (str MANY "(many 54) (defn f [] -> bool :with [Many/op53] (fs/write-text \"/tmp/lunula-never\" \"x\")) (defn main [] (ignore (f)))") "capability_violation")
+    (rejects "cap-last-b" (str MANY "(many 54) (defn f [] :performs [Many/op53] (do)) (defn g [] :with [pure] (f)) (defn main [])") "capability_violation")
+    (rejects "cap-more" (str MANY "(many 55) (defn main [])") "too_many_effects")
     (rejects "cap10" "(defcap Mine) (defn ask [] :performs [Mine] (do)) (defn f [] :with [sys/Random] (ask)) (defn main [])" "capability_violation")
     (def fx "(defstruct S [x i64]) (impl S (defn drop [self] (fs/write-text \"/tmp/lunula-never\" \"x\") (do))) ")
     (rejects "m18h" (str fx "(defn p [] -> i64 :with [pure] (def s (S 1)) s.x) (defn main [] (println (p)))") "capability_violation")

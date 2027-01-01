@@ -106,7 +106,7 @@
 
 (impl Proc
   ;; Waits until something can happen, and takes what the program printed. more: also wait until it can get input
-  (defn- step [self, more bool, ms i64] -> i64             ; how many pipes were ready, or -1
+  (defn- step [self, more bool, ms i64] -> i64 :performs [sys/Exec] ; how many pipes were ready, or -1
     (def set (Bytes/zeroed 24))
     (os/watch set 0 self.out os/READ)
     (os/watch set 1 self.err os/READ)
@@ -159,7 +159,7 @@
       (when (< (.step self false (if (= s -1) 20 0)) 0) (return (Err (os/error (os/errno) what)))))
     (for [i 0 16] (when (<= (.step self false 0) 0) (break))) ; what is left in the pipes, but not the output of others for ever
     (Ok self.status))
-  (defn- signal [self, n i64] -> (Result bool os/Error)
+  (defn- signal [self, n i64] -> (Result bool os/Error) :performs [sys/Exec]
     (if (and (= self.status -1) (< (c-kill self.pid n) 0)) (Err (os/error (os/errno) "cannot stop the program")) (Ok true)))
   (defn stop [self] -> (Result bool os/Error) :performs [sys/Exec] (.signal self 15)) ; asks it to stop: SIGTERM. Then `wait`
   (defn kill [self] -> (Result bool os/Error) :performs [sys/Exec] (.signal self 9))

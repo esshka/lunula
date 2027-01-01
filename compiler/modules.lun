@@ -46,7 +46,7 @@
 
 (defn load-module [path str, name str, std bool, site Sexp] -> i64
   (when (.has g-modkey path) (return (.get-or g-modkey path 0)))
-  (unless (fs/exists path)
+  (unless (or (in-editor path) (fs/exists path))
     (err site "module_not_found" (str "cannot find module `" name "` (looked for " path ")"))
     (return -1))
   (var uniq name)
@@ -90,6 +90,18 @@
       (else (err k "syntax" "expected :as name or [names]")))
     (inc! i)))
 
+(defn is-defer-def [d i64] -> bool                         ; the type in std/defer.lun and its methods, not one of the program with this name
+  (def df (at g-defs d))
+  (def b (base-of (.name df)))
+  (and (or (= b "Defer") (str/starts-with b "Defer.")) (.std (at g-mods (.mod df)))))
+(defn expand-named [mac str, e Sexp] -> Sexp               ; only `defer` can name the type of its hidden value: see `resolve`
+  (def x (expand-macro (.get-or g-macros mac g-nosx) e))
+  (when (and (= mac "core/defer") (= (nkids x) 3))
+    (def new-call (kid x 2))
+    (def t (std-module "defer"))
+    (set! (at (.kids new-call) 1) (def-sym (.get-or g-defkey (str (.name (at g-mods t)) "/Defer") 0) e)))
+  x)
+
 (defn declare-all [forms (Vec Sexp), m i64]
   (def sv (save-ctx)) (def top c-top)                      ; a module can load while another one is checked
   (enter-ctx m (new (Vec str)) (new (Vec i64)) -1)
@@ -104,8 +116,8 @@
   (var bits 0)
   (for [i (if (= (nkids e) 2) 1 2) (nkids e)]
     (def part (.s (kid e i)))
-    (when (>= (.len g-capnames) 55) (err e "too_many_effects" "a program can have 55 capabilities of its own") (return))
-    (def bit (<< 1 (+ (.len g-capnames) 9)))
+    (when (>= (.len g-capnames) 54) (err e "too_many_effects" "a program can have 54 capabilities of its own") (return))
+    (def bit (<< 1 (+ (.len g-capnames) 9)))               ; never bit 63: a set below 0 means that nothing is declared
     (.push g-capnames (if (= i 1) part (str (.s (kid e 1)) "/" part)))
     (set! bits (bit-or bits bit))
     (when (> i 1) (add-def D-CAP (str nm "/" part) m e true tps g-nosx bit 0) (do)))
@@ -128,7 +140,7 @@
     ((= h "use") (do-use e m))
     ((= h "include")
      (def p (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))))
-     (if (fs/exists p)
+     (if (or (in-editor p) (fs/exists p))
          (declare-all (read-source p (file-text p)) m)
          (err e "module_not_found" (str "cannot find " p))))
     ((= h "defmacro")
@@ -186,7 +198,7 @@
      (def mac (find-macro (kid e 0) m))
      (if (>= (.len mac) 0)
          (if (> (.len mac) 0)
-             (declare (expand-macro (.get-or g-macros mac g-nosx) e) m)
+             (declare (expand-named mac e) m)
              (err e "syntax" (str "unknown top-level form `" h "`")))
          (do)))))
 
@@ -212,7 +224,10 @@
 
 ;; definition index for a name, or -1
 (defn resolve [s str, m i64, site Sexp] -> i64
-  (when (and (= (.tag site) S-SYM) (> (.n site) 0)) (return (- (.n site) 1))) ; a name from `ct-fields` has its definition with it
+  (when (and (= (.tag site) S-SYM) (> (.n site) 0)) (return (- (.n site) 1))) ; a name from `def-sym` has its definition with it
+  (def d (find-name s m site))
+  (if (and (>= d 0) (not (.std (at g-mods m))) (is-defer-def d)) -1 d)) ; its release runs a function, and no capability counts for that
+(defn find-name [s str, m i64, site Sexp] -> i64
   (def md (at g-mods m))
   (def sl (str/last-index s 47))
   (when (and (> sl 0) (> (str/len s) (+ sl 1)))

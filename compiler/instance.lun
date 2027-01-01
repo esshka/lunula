@@ -330,6 +330,7 @@
 (defn scope-pop [mark i64] (.truncate c-sn mark) (.truncate c-si mark) (.truncate c-sf mark))
 
 (defn scope-find [name str] -> i64
+  (when (= name "") (return -1))                           ; the hidden local of a `defer`; a macro can make this name
   (var i (- (.len c-sn) 1))
   (while (>= i 0)
     (when (= (at c-sn i) name) (return i))
