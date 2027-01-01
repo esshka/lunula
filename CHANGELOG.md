@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The home page tells the language in eight short chapters, and each one has a program to look at or to change. In three of them the compiler runs in the page:
+  proofs, capabilities, and the moment when a value is released.
+
 ## [0.6.1] - 2027-01-01
 
 An editor server, a larger library, `defer`, `derive`, and a program that stops shows its calls. This version also fixes two errors that can

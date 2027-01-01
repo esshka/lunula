@@ -12,7 +12,7 @@
 <header id="top">
   <nav aria-label="Main">
     <a class="logo" href="#top"><img src="home/logo.svg" alt="Lunula" width="216" height="48"></a>
-    <a href="#try">Try it</a>
+    <a href="#proved">Try it</a>
     <a href="#speed">Speed</a>
     <a href="tutorial.html">Tutorial</a>
     <a href="https://github.com/esshka/lunula">Source</a>
@@ -20,16 +20,36 @@
   <div id="hero">
     <h1>The Lisp that proves its checks before it runs</h1>
     <p>Lunula is a compiled, statically typed Lisp with no garbage collector. It makes native programs and WebAssembly, and its compiler is written in Lunula.</p>
-    <p class="actions"><a class="button" href="#install">Install Lunula</a> <a href="#try">Break a program first</a></p>
+    <p class="actions"><a class="button" href="#proved">Break a program</a> <a href="tutorial.html">Start the tutorial</a></p>
   </div>
 </header>
 
 <main>
-  <section id="try">
-    <p class="folio"><b>02</b>Signal</p>
-    <h2>A proof is a closing parenthesis</h2>
-    <p class="lead">Here are three programs that Lunula refuses. The compiler runs in this page. Change the code, and it looks for the proof again.</p>
-    <div id="tabs" role="tablist" aria-label="Programs"></div>
+  <section id="start" aria-label="Commands and numbers">
+    <div id="commands">
+      <div class="tabs" role="tablist" aria-label="Commands"></div>
+      <div class="line view" role="tabpanel"><pre tabindex="0"><b>$</b> <span class="cmd"></span></pre><button id="copy">Copy</button></div>
+    </div>
+    <dl id="numbers">
+      <div><dt>12 of 12</dt><dd>small programs need less CPU time than their Rust twins. <a href="#speed">See each one</a></dd></div>
+      <div><dt><span id="proved-count"></span> of <span id="proved-all"></span></dt><dd>index and zero checks in these programs are proved, so the finished programs have none</dd></div>
+      <div><dt><span id="megabytes"></span> MB</dt><dd>of WebAssembly is the full compiler with its library. It runs in this page</dd></div>
+      <div><dt><span id="hello"></span> bytes</dt><dd>of WebAssembly is a program that prints &ldquo;Hello!&rdquo;</dd></div>
+    </dl>
+  </section>
+
+  <section id="proved">
+    <div class="head">
+      <div>
+        <p class="folio"><b>01</b>Proof</p>
+        <h2>Proved</h2>
+      </div>
+      <div>
+        <p class="lead">A proof is a closing parenthesis. Without it, the program does not compile.</p>
+        <p class="hint">Lunula refuses these three programs. Change the code: the compiler runs in this page and looks for the proof again.</p>
+      </div>
+    </div>
+    <div id="tabs" class="tabs" role="tablist" aria-label="Programs"></div>
     <div id="bench" role="tabpanel" aria-labelledby="tab-0">
       <div>
         <p id="say"></p>
@@ -60,66 +80,181 @@
       </div>
       <pre id="output" aria-label="Output of the compiler and the program" tabindex="0"></pre>
     </div>
-  </section>
-
-  <section id="ship" class="paper">
-    <div class="over">
-      <p class="folio"><b>03</b>The ship</p>
-      <h2>What is inside</h2>
-    </div>
-    <img src="home/needle.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a narrow one-seat ship with an open hull, a view from above, and one of its engines.">
-    <div class="points">
-      <div>
-        <h3>Checks that cost nothing</h3>
-        <p>When Lunula can prove that an index is inside the list, the finished program has no check there. Other checks stay, and stop the program with a line number. With <code>--strict</code>, a missing proof is an error.</p>
-      </div>
-      <div>
-        <h3>Memory that comes back by itself</h3>
-        <p>The compiler finds who owns each value and releases it when the last owner goes away. You write no <code>free</code>, and nothing stops your program to look for garbage.</p>
-      </div>
-      <div>
-        <h3>One tool</h3>
-        <p>On ARM64, Lunula writes the program file itself, with no C compiler, assembler or linker. The compiler in this page is one WebAssembly file of about 500 KB.</p>
-      </div>
-      <div>
-        <h3>New code in a running program</h3>
-        <p>With <code>lunula watch</code>, each save puts the new code into the program while it runs. Its state stays.</p>
-      </div>
-      <div>
-        <h3>Macros that you can read</h3>
-        <p>A macro is a function from code to code. <code>lunula expand</code> shows what it made, and larger features, such as effects with handlers, are macros in the library.</p>
-      </div>
-    </div>
+    <p class="more"><a href="tutorial.html#contracts">The tutorial about contracts</a> <a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#contracts">How the prover works</a></p>
   </section>
 
   <section id="speed">
     <img src="home/storm.webp" width="1536" height="1024" loading="lazy" alt="The ship flies over the red storms of a planet.">
     <div class="page">
-      <p class="folio"><b>04</b>Speed</p>
-      <h2>Next to Rust</h2>
-      <p class="lead">CPU time of twelve small programs and their Rust twins, which do the same work and print the same text. The line is Rust, and a shorter bar is a faster Lunula program.</p>
+    <div class="head">
+      <div>
+        <p class="folio"><b>02</b>Speed</p>
+        <h2>Next to Rust</h2>
+      </div>
+      <div>
+        <p class="lead">Twelve small programs and their Rust twins do the same work and print the same text.</p>
+        <p class="hint">The line is Rust. A shorter bar is a faster Lunula program.</p>
+      </div>
+    </div>
       <table>
-        <thead><tr><th scope="col">Program</th><th scope="col">Lunula compared with Rust</th><th scope="col">Lunula</th><th scope="col">Rust</th></tr></thead>
+        <thead><tr><th scope="col">Program</th><th scope="col">CPU time compared with Rust</th><th scope="col">Speed</th><th scope="col">Lunula</th><th scope="col">Rust</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
       <p class="note">Apple M1 Max, one core, rustc 1.101 with opt-level 3. These programs are small, and a large program can give a different result. The default map of Rust also protects against keys that an attacker selects; ours does not. Run <code>make bench-rust</code> to repeat the test.</p>
     </div>
   </section>
 
-  <section id="self" class="paper">
-    <div class="over">
-      <p class="folio"><b>05</b>Specimen</p>
-      <h2>It grows from itself</h2>
-      <p>The compiler is less than 15,000 lines of Lunula. A short Python script translates it to C one time. That first compiler builds the real one, and the real one builds itself again.</p>
-      <p>If the two results differ by one byte, the build fails. So you can build everything from text that you can read, with no binary to trust.</p>
+  <section id="promised">
+    <div class="head">
+      <div>
+        <p class="folio"><b>03</b>Capabilities</p>
+        <h2>Promised</h2>
+      </div>
+      <div>
+        <p class="lead">A function says what it can reach. The compiler follows each call and holds it to its word.</p>
+        <p class="hint">Give these five functions more or fewer capabilities. The answers come from the compiler in this page.</p>
+      </div>
     </div>
-    <img src="home/crystal.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a crystal tree. Each branch splits into two smaller branches of the same shape.">
+    <div id="caps" role="group" aria-label="Capabilities"></div>
+    <p id="clause" aria-live="polite"></p>
+    <ul id="promises"></ul>
+    <p class="more"><a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#capabilities">All capabilities</a> <a href="https://github.com/esshka/lunula/blob/main/examples/server.lun">A web server with limits</a></p>
+  </section>
+
+  <section id="memory">
+    <div class="head">
+      <div>
+        <p class="folio"><b>04</b>Memory</p>
+        <h2>Let go</h2>
+      </div>
+      <div>
+        <p class="lead">You write no <code>free</code>, and no collector stops your program. A value goes away with its last owner.</p>
+        <p class="hint">Each button adds a line to <code>main</code> and runs the program again. <code>friend</code> still looks at bob, so bob stays.</p>
+      </div>
+    </div>
+    <div id="acts" role="group" aria-label="Add a line"></div>
+    <div class="view">
+      <pre class="code" id="memory-code" aria-label="Code" tabindex="0"></pre>
+      <div>
+        <ul id="cells"></ul>
+        <pre class="out" id="memory-out" aria-label="Output" tabindex="0"></pre>
+      </div>
+    </div>
+    <p class="more"><a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#memory">Who owns what</a> <a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#weak-references">Weak references</a></p>
+  </section>
+
+  <section id="effects">
+    <div class="head">
+      <div>
+        <p class="folio"><b>05</b>Effects</p>
+        <h2>Answered</h2>
+      </div>
+      <div>
+        <p class="lead">A function asks, and its caller decides: answer, continue it later, or stop it.</p>
+        <p class="hint">Generators, tasks and early exit are programs in Lunula, not keywords. Effects work in native programs, not yet in WebAssembly.</p>
+      </div>
+    </div>
+    <div id="answered" class="split">
+      <div class="tabs" role="tablist" aria-label="Effects"></div>
+      <div class="view" role="tabpanel">
+        <p class="say"></p>
+        <pre class="code" aria-label="Code" tabindex="0"></pre>
+        <div class="answer">
+          <p><b>$</b> <span class="cmd">lunula run app.lun</span></p>
+          <pre class="out" aria-label="Output" tabindex="0"></pre>
+        </div>
+      </div>
+    </div>
+    <p class="more"><a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#effects">How effects work</a> <a href="https://github.com/esshka/lunula/blob/main/examples/effects.lun">The full example</a></p>
+  </section>
+
+  <section id="macros">
+    <div class="head">
+      <div>
+        <p class="folio"><b>06</b>Macros</p>
+        <h2>Unfolded</h2>
+      </div>
+      <div>
+        <p class="lead">A macro is a function from code to code. You can always read what it made.</p>
+        <p class="hint">First the code that you write, then the code that the compiler gets.</p>
+      </div>
+    </div>
+    <div id="unfolded" class="split">
+      <div class="tabs" role="tablist" aria-label="Macros"></div>
+      <div class="view" role="tabpanel">
+        <p class="say"></p>
+        <pre class="code" aria-label="Code" tabindex="0"></pre>
+        <div class="answer">
+          <p><b>$</b> <span class="cmd">lunula expand app.lun</span></p>
+          <pre class="out" aria-label="Output" tabindex="0"></pre>
+        </div>
+      </div>
+    </div>
+    <p class="more"><a href="tutorial.html#your-own-forms">Your own forms</a> <a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md#macros">Macros in the language</a></p>
+  </section>
+
+  <section id="ship" class="paper">
+    <img src="home/needle.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a narrow one-seat ship with an open hull, a view from above, and one of its engines.">
+    <div class="head">
+      <div>
+        <p class="folio"><b>07</b>The ship</p>
+        <h2>One tool</h2>
+      </div>
+      <div>
+        <p class="lead">Build, test, format, inspect and change a program while it runs. It is all one command.</p>
+        <p class="hint">On ARM64, Lunula writes the program file itself: no C compiler, assembler or linker. On x86&#8209;64, it needs clang. WebAssembly needs nothing else.</p>
+      </div>
+    </div>
+    <div id="inside" class="split">
+      <div class="tabs" role="tablist" aria-label="Commands of lunula"></div>
+      <div class="view" role="tabpanel">
+        <p class="say"></p>
+        <pre class="code" aria-label="Code" tabindex="0"></pre>
+        <div class="answer">
+          <p><b>$</b> <span class="cmd">lunula run app.lun</span></p>
+          <pre class="out" aria-label="Output" tabindex="0"></pre>
+        </div>
+      </div>
+    </div>
+    <p class="more"><a href="https://github.com/esshka/lunula#commands">All commands</a> <a href="https://github.com/esshka/lunula/blob/main/docs/EDITORS.md">Errors and types in your editor</a></p>
+  </section>
+
+  <section id="self" class="paper">
+    <div class="head">
+      <div>
+        <p class="folio"><b>08</b>Specimen</p>
+        <h2>From itself</h2>
+      </div>
+      <div>
+        <p class="lead">The compiler is less than 15,000 lines of Lunula, and it builds itself from text that you can read.</p>
+        <p class="hint">If the last two steps differ by one byte, the build fails. There is no binary that you must trust.</p>
+      </div>
+    </div>
+    <ol id="stages">
+      <li><b>Seed</b>About 300 lines of Python translate the compiler to C, one time.</li>
+      <li><b>Stage 0</b>A C compiler builds that. The result is used only for the next step.</li>
+      <li><b>Stage 1</b>Stage 0 builds the real compiler.</li>
+      <li><b>Stage 2</b>The real compiler builds itself. Each byte is the same as in stage 1.</li>
+    </ol>
+    <div id="doubt">
+      <img src="home/crystal.webp" width="1536" height="1024" loading="lazy" alt="A drawing of a crystal tree. Each branch splits into two smaller branches of the same shape.">
+      <div>
+        <h3>And we try to break it</h3>
+        <dl>
+          <div><dt>Wrong proofs</dt><dd>Random programs keep the checks that the prover wanted to remove. If one of them stops a program, the proof was wrong.</dd></div>
+          <div><dt>Wrong code</dt><dd>Our code generator and LLVM build the same random programs. Both must print the same text.</dd></div>
+          <div><dt>Wrong releases</dt><dd>Random programs share, move and drop values. Released memory gets new contents, so a release that is too early shows.</dd></div>
+          <div><dt>Wrong pages</dt><dd>The tests compile each program of this page and of the tutorial. They run almost all of them and compare the output.</dd></div>
+        </dl>
+        <p class="note">This finds errors, but it does not show that there are none. Version 0.6.1 corrects a wrong proof about the smallest number.</p>
+      </div>
+    </div>
   </section>
 
   <section id="install">
     <img src="home/console.webp" width="1100" height="1100" loading="lazy" alt="The pilot pushes a red lever. A galaxy is behind the window.">
     <div>
-      <p class="folio"><b>06</b>Transmitter</p>
+      <p class="folio"><b>09</b>Transmitter</p>
       <h2>Install</h2>
       <ol>
         <li><a href="https://github.com/esshka/lunula/releases/latest">Download the archive</a> for macOS on Apple silicon, or for Linux on ARM64 or x86&#8209;64.</li>
@@ -134,11 +269,24 @@ bin/lunula run examples/hello.lun</pre></li>
       <ul>
         <li>The language can still change between versions.</li>
         <li>Programs use one thread.</li>
-        <li>There is no package manager, editor server or debugger information yet.</li>
+        <li>There is no package manager or debugger information yet.</li>
         <li>The network library has plain TCP and no TLS.</li>
         <li>Values that own each other in a circle stay in memory, unless one of the links is weak.</li>
       </ul>
     </div>
+  </section>
+
+  <section id="read">
+    <h2>Read on</h2>
+    <ul>
+      <li><a href="tutorial.html"><b>Tutorial</b><span>From the first line to a small program with a proved contract, with an editor in the page</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/blob/main/docs/LANGUAGE.md"><b>Language</b><span>Each form, type, contract and module</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/tree/main/examples"><b>Examples</b><span>A web server, a tiny machine, a browser app, a Lisp inside a program</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/blob/main/docs/ERRORS.md"><b>Error codes</b><span>What each error means, and how to fix it</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/blob/main/docs/EDITORS.md"><b>Editors</b><span>Errors, types and definitions in Neovim, VS Code and others</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/blob/main/docs/ARCHITECTURE.md"><b>Architecture</b><span>How the compiler works, and how to extend it</span></a></li>
+      <li><a href="https://github.com/esshka/lunula/blob/main/docs/ROADMAP.md"><b>Roadmap</b><span>What comes next, and why</span></a></li>
+    </ul>
   </section>
 </main>
 

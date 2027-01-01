@@ -57,31 +57,32 @@ export const demos = [
     out: 'cell 0 is 10\ncell 1 is 20\ncell 2 is 30\n',
   },
   {
-    name: 'A hidden file write', word: 'It keeps its promise, so it runs', button: 'Remove the write', code: 'capability_violation',
-    say: '`total` promises to be pure: it only computes. The compiler follows every call that it makes, and finds one that writes a file.',
-    bad: `(defn total [prices (Vec i64)] -> i64 :with [pure]
-  (ignore (fs/write-text "log.txt" "total was here"))
-  (var sum 0)
-  (each [p prices] (+= sum p))
-  sum)
+    name: 'A false promise', word: 'Proved, so it runs', button: 'Add the missing case', code: 'octagon_ensures_violation',
+    say: '`clamp` promises a result from `lo` to `hi`. Its code forgets the upper end, so here the function itself is wrong.',
+    bad: `(defn clamp [x i64, lo i64, hi i64] -> i64
+  :requires (<= lo hi)
+  :ensures (and (>= result lo) (<= result hi))
+  (if (< x lo) lo x))
 
 (defn main []
-  (println "total " (total [5 10 20])))
+  (println (clamp -5 0 10) " " (clamp 99 0 10)))
 `,
-    good: `(defn total [prices (Vec i64)] -> i64 :with [pure]
-  (var sum 0)
-  (each [p prices] (+= sum p))
-  sum)
+    good: `(defn clamp [x i64, lo i64, hi i64] -> i64
+  :requires (<= lo hi)
+  :ensures (and (>= result lo) (<= result hi))
+  (cond ((< x lo) lo)
+        ((> x hi) hi)
+        (else x)))
 
 (defn main []
-  (println "total " (total [5 10 20])))
+  (println (clamp -5 0 10) " " (clamp 99 0 10)))
 `,
-    out: 'total 35\n',
+    out: '0 10\n',
   },
 ];
 
-// Milliseconds for Lunula and for Rust, from the table in README.md.
+// Milliseconds for Lunula and for Rust, and Lunula / Rust, from the table in README.md.
 export const speed = {
-  closures: [72, 77], fib: [240, 326], hashmap: [133, 173], mandelbrot: [18, 64], matmul: [11, 13], nbody: [137, 141],
-  quicksort: [279, 374], sieve: [126, 184], strings: [85, 256], tailcall: [4, 9], trees: [68, 95], words: [45, 56],
+  closures: [72, 77, 0.94], fib: [240, 326, 0.74], hashmap: [133, 173, 0.77], mandelbrot: [18, 64, 0.28], matmul: [11, 13, 0.84], nbody: [137, 141, 0.97],
+  quicksort: [279, 374, 0.74], sieve: [126, 184, 0.68], strings: [85, 256, 0.33], tailcall: [4, 9, 0.39], trees: [68, 95, 0.71], words: [45, 56, 0.82],
 };
