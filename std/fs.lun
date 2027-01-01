@@ -9,6 +9,7 @@
 (extern realpath [Ptr Ptr] -> Ptr)
 (extern unlink [Ptr] -> i32)
 (extern chmod [Ptr i32] -> i32)
+(extern mkstemps [Ptr i32] -> i32)
 
 (defn exists [path str] -> bool :performs [fs/Read] (= (access (core/cstr path) 0) 0))
 (defn real-path [path str] -> str :performs [fs/Read]      ; absolute, with symlinks followed; "" if missing
@@ -38,6 +39,15 @@
 (defn write-program [path str, b Bytes] -> bool :performs [fs/Write] ; a new file that can be run
   (unlink (core/cstr path))                                ; macOS stops a program whose signed file is changed in place
   (and (write-ptr path (.data b) (.len b)) (= (chmod (core/cstr path) 493) 0)))
+(defn write-temp [pre str, end str, s str] -> str :performs [fs/Write] ; a new private file `pre??????end`: its path, or "" after an error
+  (def b (Bytes/from-str (str pre "XXXXXX" end "\0")))
+  (def fd (mkstemps (.data b) (.len end)))
+  (when (< fd 0) (return ""))
+  (close fd)
+  (def path (sys/from-c (.data b)))
+  (when (write-text path s) (return path))
+  (unlink (core/cstr path))
+  "")
 
 ;; ============================================================================
 ;; Folders, links, and facts about files. Not on wasm32

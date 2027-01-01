@@ -55,7 +55,7 @@ def ty(x):
 BUILTIN = {
  'str/len': 'i64', 'str/slice': 'str', 'str/byte-at': 'i64', 'str/from-i64': 'str', 'str/to-i64': 'i64',
  'str/concat': 'str', 'str/trim': 'str', 'str/starts-with': 'bool', 'str/contains': 'bool', 'str/last-index': 'i64',
- 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/exists': 'bool', 'fs/real-path': 'str',
+ 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/write-temp': 'str', 'fs/exists': 'bool', 'fs/real-path': 'str',
  'sys/arg': 'str', 'sys/argc': 'i64', 'sys/exec': 'i64', 'sys/env': 'str', 'sys/exit': 'never', 'sys/pid': 'i64', 'sys/host': 'str',
  'sys/read-line': 'str', 'panic': 'never', 'print-raw': 'void', 'eprint-raw': 'void',
 }
@@ -252,6 +252,7 @@ static I f_fs_2f_read_2d_text(I p) { FILE* f = fopen(cs(p), "rb"); if (!f) retur
 static I f_fs_2f_write_2d_text(I p, I s) { FILE* f = fopen(cs(p), "wb"); if (!f) return 0; I r = fwrite(cs(s), 1, *P(s), f) == (size_t)*P(s); return fclose(f) == 0 && r; }
 static I f_fs_2f_write_2d_bytes(I p, I b) { FILE* f = fopen(cs(p), "wb"); if (!f) return 0; fwrite((void*)P(b)[0], 1, P(b)[1], f); return fclose(f) == 0; }
 static I f_fs_2f_write_2d_program(I p, I b) { unlink(cs(p)); return f_fs_2f_write_2d_bytes(p, b) && chmod(cs(p), 0755) == 0; }
+static I f_fs_2f_write_2d_temp(I p, I e, I s) { I t = f_str_2f_concat(f_str_2f_concat(p, mkstr("XXXXXX", 6)), e); int fd = mkstemps(cs(t), *P(e)); if (fd < 0) return mkstr("", 0); close(fd); if (f_fs_2f_write_2d_text(t, s)) return t; unlink(cs(t)); return mkstr("", 0); }
 static I f_sys_2f_argc(void) { return g_argc; }
 static I f_sys_2f_arg(I i) { return i < g_argc ? mkstr(g_argv[i], strlen(g_argv[i])) : mkstr("", 0); }
 static I f_sys_2f_env(I n) { char* v = getenv(cs(n)); return v ? mkstr(v, strlen(v)) : mkstr("", 0); }

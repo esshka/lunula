@@ -159,7 +159,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 
 | Group | Checks |
 |---|---|
-| `examples` | the examples run; the benchmarks compile |
+| `examples` | the examples run; the benchmarks compile; a build through LLVM leaves the files of the user alone |
 | `fmt` | all files of the repository are formatted and keep their tokens; random spaces come back; a file with errors does not change |
 | `calls` | the calls that a program shows when it stops: closures, handlers, tests, hot builds, deep recursion |
 | `errors` | each code has a section in `ERRORS.md`, and the programs there do what the page says |
@@ -253,7 +253,8 @@ fills the register lists of `regs.lun`, and leaves words and relocations for `ma
 ## How to debug
 
 - `lunula expand f.lun` shows the code after macros.
-- `lunula build --emit-mir f.lun` writes the MIR, and `--emit-ir` the LLVM IR. `LUNULA_KEEP=1` keeps the `.ll` file of a normal build.
+- `lunula build --emit-mir f.lun` writes the MIR, and `--emit-ir` the LLVM IR. A build through LLVM has its `.ll` file
+  in `TMPDIR` (or `/tmp`) and removes it. `LUNULA_KEEP=1` keeps it, and prints its path on stderr.
 - A wrong result: build with `LUNULA_BACKEND=own` and with `llvm`. If only one is wrong, the error is after MIR.
 - `LUNULA_CHECK=1` checks the MIR after each pass of the optimizer and names the first bad one.
 - `python3 tests/backends.py 300 SEED`, `python3 tests/loops.py 300 SEED` and `python3 tests/names.py 300 SEED` compare both on random programs. `objdump -d` shows our functions with their names on macOS.

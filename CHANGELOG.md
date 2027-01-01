@@ -11,6 +11,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A file is one module, also if other files load it through different paths, such as `(use ../lib/a)` and `(use a)`. Before, it was loaded one time for
   each path, with its own globals, and modules that load each other through `..` did not compile. This is also true for the file that you run.
   So `(use main [name])` in a module that `main.lun` loads is an error from each folder now, and not only from some: write `(use main)` and `main/name`.
+- A build through LLVM, the normal way on x86-64, wrote over your file `<out>.ll` and then removed it. Now its temporary file has a name of its own in `TMPDIR`
+  (or `/tmp`), so two builds with the same `-o` do not mix their files. `LUNULA_KEEP=1` keeps this file and prints its path.
 
 ## [0.7.0] - 2027-01-01
 

@@ -177,10 +177,13 @@
   (lower-program test)
   (unless (owners-ok) (return 1))
   (when own (return (native-own path out)))
-  (def ll (str out ".ll"))
-  (unless (fs/write-text ll (emit-llvm)) (eprintln "lunula: cannot write " ll) (return 1))
+  (def source "source_filename = \"lunula.ll\"\n")          ; an ELF program has this name, so the random one would change it in each build
+  (def ll (fs/write-temp (temp-path "") ".ll" (str source (emit-llvm))))
+  (when (= ll "") (eprintln "lunula: cannot write " (temp-path "*.ll") ". TMPDIR names the folder for temporary files") (return 1))
+  (def keep (!= (sys/env "LUNULA_KEEP") ""))
+  (when keep (eprintln "lunula: kept " ll))
   (def ok (link-ir ll out flags))
-  (when (= (sys/env "LUNULA_KEEP") "") (sys/exec (str "rm -f " (quote-arg ll))) (do))
+  (unless keep (sys/exec (str "rm -f " (quote-arg ll))) (do))
   (if ok 0 1))
 
 (defn temp-path [tag str] -> str

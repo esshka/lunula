@@ -16,6 +16,7 @@ t_examples() {
   ln -s "$PWD/$L" "$T/lc" && ln -s lc "$T/lc2" && "$T/lc2" run examples/hello.lun > /dev/null &&
     PATH="$T:$PATH" lc run examples/hello.lun > /dev/null; ok $? "lunula through a symlink"
   ! $L build examples/hello.lun -o 2> /dev/null; ok $? "-o without a name is refused"
+  python3 tests/temp.py; ok $? "a build through LLVM leaves the files of the user alone"
   $L check examples/hot.lun > /dev/null; ok $? "check examples/hot.lun"
   for f in bench/*.lun; do $L check --strict "$f" > /dev/null; ok $? "check --strict $f"; done
 }
