@@ -118,12 +118,13 @@
 
 (defstruct Fn [name str, def i64, mod i64, sx Sexp, bstart i64, ptys (Vec i64), nparam i64, ret i64,
                locals (Vec Local), body Node, reqs (Vec Node), enss (Vec Node), resl i64,
-               caps i64, perf i64, eff i64, done bool, parent i64, capo (Vec i64), capi (Vec i64),
+               caps i64, perf i64, eff i64, runs i64, loose i64, clause bool, done bool, parent i64, capo (Vec i64), capi (Vec i64),
                fresh bool, gives i64, lm (Vec i64), pesc (Vec bool), pret (Vec bool), mutp (Vec bool), muto bool,
                pown (Vec bool), pder (Vec bool), ppin (Vec bool), rown bool, fixed bool, kills (Vec i64), ; see keep.lun
                vty i64, ; its type, if it is used as a value
                tpn (Vec str), tpt (Vec i64), self i64, std bool, reach bool, inferret bool])
 
+;; runs: a bit for each parameter that it runs, without saying so in `perf`. loose, clause: see caps.lun
 (var g-fns (new (Vec Fn)))
 (var g-fnkey (new (Map str i64)))
 

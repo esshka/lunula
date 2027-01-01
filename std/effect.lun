@@ -14,6 +14,9 @@
 ;; Memory: a continuation that nobody resumes frees its stack when it goes out of scope, but not
 ;; the values that the stopped code owns. The arguments and the answer of an operation go through a box:
 ;; `raw/store` gives them to the box, and `raw/take` gives them to the code on the other side.
+;;
+;; Capabilities: `:runs` names the closures that a function runs: see caps.lun. `finish` releases closures of any type, perhaps long
+;; after their `handle`. So what calls it, `handle`, `resume` and the release of a `Cont`, needs what these releases need.
 
 (extern mprotect [Ptr i64 i32] -> i32)
 
@@ -115,18 +118,18 @@
       (raw/take R g.box 0)
       (become ((as (fn [Ptr Ptr i64] R) call) fun g.box k))))
 
-(defn (handler T) [body (fn [] T)] -> (Handler T) :performs []
+(defn (handler T) [body (fn [] T)] -> (Handler T) :performs [] :runs [body]
   (Handler (make (any body) (as Ptr (inst start T)) nothing (raw/null))))
 (defn- (end-call T R) [f (fn [T] R), box Ptr, k i64] -> R (become (f (raw/take T box 0))))
 (defn- (end-call0 R) [f (fn [] R), box Ptr, k i64] -> R (become (f)))
-(defn (handler1 T R) [body (fn [] T), end (fn [T] R)] -> (Handler R) :performs []
+(defn (handler1 T R) [body (fn [] T), end (fn [T] R)] -> (Handler R) :performs [] :runs [body end]
   (Handler (make (any body) (as Ptr (inst start T)) (any end) (as Ptr (inst end-call T R)))))
-(defn (handler0 R) [body (fn [] void), end (fn [] R)] -> (Handler R) :performs []
+(defn (handler0 R) [body (fn [] void), end (fn [] R)] -> (Handler R) :performs [] :runs [body end]
   (Handler (make (any body) (as Ptr (inst start void)) (any end) (as Ptr (inst end-call0 R)))))
-(defn (on F R) [h (Handler R), key i64, f F, call Ptr] :performs []
+(defn (on F R) [h (Handler R), key i64, f F, call Ptr] :performs [] :runs [f]
   (def x (at fibers h.fiber))
   (.push x.keys key) (.push x.fns (any f)) (.push x.calls call))
-(defn (run R) [h (Handler R)] -> R :performs []
+(defn (run R) [h (Handler R)] -> R :runs [h]
   (def b h.fiber)
   (when (= b 0) (panic "this handler has already run"))
   (set! h.fiber 0)
@@ -166,10 +169,10 @@
   (when (!= f.gen (>> k 20)) (panic "this continuation was already used"))
   (+= f.gen 1)
   t)
-(defn (resume0 R) [k (Cont void R)] -> R :performs []
+(defn (resume0 R) [k (Cont void R)] -> R :runs [k]
   (def t (claim k.id))
   (become ((inst enter R) (.base (at fibers t)) t)))
-(defn (resume1 A R) [k (Cont A R), v A] -> R :performs []
+(defn (resume1 A R) [k (Cont A R), v A] -> R :runs [k]
   (def t (claim k.id))
   (raw/store (.box (at fibers t)) 0 v)
   (become ((inst enter R) (.base (at fibers t)) t)))
@@ -183,7 +186,7 @@
     (finish b)))
 (impl (Cont A R)
   (defn new [id i64] -> (Cont A R) :performs [] (Cont id))
-  (defn drop [self] :performs [] (cancel self.id)))
+  (defn drop [self] (cancel self.id)))
 
 ;; --- the forms -----------------------------------------------------------------------------------------------------
 
@@ -212,7 +215,7 @@
                  (else `(raw/take ~res ~box 0))))
         (defn (~(sub "call") R) [~f ~clause ~box Ptr ~k i64] -> R :performs []
           (become (~f ~@loads (new (effect/Cont ~ans R) ~k))))
-        (defn (~(sub "on") R) [~h (effect/Handler R) ~f ~clause] :performs []
+        (defn (~(sub "on") R) [~h (effect/Handler R) ~f ~clause] :performs [] :runs [~f]
           (effect/on ~h ~(sub "key") ~f (as Ptr (inst ~(sub "call") R))))
         (defn (~(sub "in") T) [~f (fn [] T)] -> (fn [] T) :performs [] :gives [~part] ~f))))
 

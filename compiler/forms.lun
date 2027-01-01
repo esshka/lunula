@@ -400,6 +400,15 @@
     ((and eq (= (ty-kind t) K-ENUM) (= (.len (.fields (at g-tys t))) 0))
      (def c (node2 N-TAGEQ TY-BOOL e a b))
      (if (= op O-EQ) c (node1 N-NOT TY-BOOL e c)))
+    ((and eq (>= (method-def t "=") 0))
+     (def plain (= (.len (.tps (at g-defs (method-def t "=")))) (.len (.args (at g-tys t)))))
+     (def fi (if plain (method-inst t "=") -1))
+     (when (or (not plain) (!= (.nparam (at g-fns fi)) 2) (!= (at (.ptys (at g-fns fi)) 1) t) (!= (.ret (at g-fns fi)) TY-BOOL))
+       (return (fail e "type_mismatch" (str "the method `=` of " (ty-name t) " must be (defn = [self, other Self] -> bool ...), so that `" (.s (kid e 0)) "` can use it"))))
+     (def c (call2 fi a b e))
+     (if (= op O-EQ) c (node1 N-NOT TY-BOOL e c)))
+    ((and eq (or (= (ty-kind t) K-STRUCT) (= (ty-kind t) K-ENUM)))
+     (fail e "type_mismatch" (str "cannot compare values of type " (ty-name t) ": it has no method `=`. `derive` of std/derive can write it")))
     (else (fail e "type_mismatch" (str "cannot compare values of type " (ty-name t))))))
 
 (defn check-cmp [e Sexp] -> Node

@@ -99,6 +99,20 @@ The module does not have the name in the list of `use`.
 (defn root [] -> f64 (math/sqrt 2.0))
 ```
 
+### `circular_include`
+
+A file includes itself, directly or through other files. `include` puts the text of a file in place, so this has no end.
+Two modules can `use` each other.
+
+```lisp
+(include "p.lun")
+(defn main [] (println "this file is p.lun"))
+```
+
+```lisp
+(defn main [] (println "this file is p.lun"))
+```
+
 ### `duplicate_definition`
 
 A module can define a name only one time.
@@ -143,7 +157,8 @@ The value of a global needs the global itself.
 
 ### `type_mismatch`
 
-A value has a different type than its place needs. Nothing converts implicitly: use `as`.
+A value has a different type than its place needs. Nothing converts implicitly: use `as`. To compare two structs, give the type
+the method `=`, for example with [`derive`](LANGUAGE.md#derive).
 
 ```lisp
 (defn half [n i64] -> f64 (* n 0.5))
@@ -521,7 +536,7 @@ The function reaches more than its `:with` allows, directly or through a functio
 
 `main`, a test or the first value of a global uses an operation of an effect, and no `handle` around it answers.
 A closure counts where it is made. If a function calls the closure only inside a `handle`, give the closure
-directly to that function.
+directly to that function. A closure that the body of a `handle` gives back runs without this `handle`.
 
 ```lisp
 (use std/effect [defeffect handle resume])

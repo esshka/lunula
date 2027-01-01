@@ -5,7 +5,9 @@
 (var ct-name (new (Vec str)))     ; environments: linked entries, -1 is empty
 (var ct-val (new (Vec Sexp)))
 (var ct-up (new (Vec i64)))
-(var ct-global (new (Map str Sexp)))
+(var ct-global (new (Map str Sexp)))                       ; the program's own
+(var ct-library (new (Map str Sexp)))                      ; those of std/: a program must not replace them, because what they write gets the trust of std/
+(var ct-std false)                                         ; the code that runs now is from std/
 (var ct-gensym 0)
 (var ct-depth 0)
 (var ct-steps 0)
@@ -91,6 +93,7 @@
         (set! r (ct-eval f env2 site))))
   r)
 
+(defn ct-fn [e Sexp, env i64, k (Vec Sexp)] -> Sexp (mk S-FN e env (if ct-std "std" "") k)) ; it keeps where it comes from
 (defn ct-apply [f Sexp, args (Vec Sexp), site Sexp] -> Sexp
   (cond
     ((= (.tag f) S-BFN) (ct-builtin (.n f) args site))
@@ -118,7 +121,10 @@
      (when (> ct-depth 2000)
        (err site "macro_error" "compile-time recursion is too deep")
        (sys/exit 1))
+     (def outer ct-std)
+     (set! ct-std (= (.s f) "std"))
      (def r (ct-body f 1 env site))
+     (set! ct-std outer)
      (dec! ct-depth)
      r)
     (else (err site "macro_error" (str "not a compile-time function: " (show f)))
@@ -129,7 +135,8 @@
   (while (>= i 0)
     (when (= (at ct-name i) (.s e)) (return (at ct-val i)))
     (set! i (at ct-up i)))
-  (when (.has ct-global (.s e)) (return (.get-or ct-global (.s e) e)))
+  (def own (if ct-std ct-library ct-global))
+  (when (.has own (.s e)) (return (.get-or own (.s e) e)))
   (def b (.get-or ct-builtins (.s e) -1))
   (when (>= b 0) (return (mk S-BFN e b (.s e) g-nokids)))
   (err e "macro_error" (str "`" (.s e) "` is not defined at compile time"))
@@ -175,7 +182,7 @@
       ((= s "fn")
        (def k (new (Vec Sexp)))
        (for [i 1 (nkids e)] (.push k (kid e i)))
-       (return (mk S-FN e env "" k)))
+       (return (ct-fn e env k)))
       ((= s "and")
        (var r (mk-sym site "true"))
        (for [i 1 (nkids e)]
@@ -310,12 +317,16 @@
   (ct-apply m args e))
 
 ;; (comptime (def ...) (defn ...)) adds helpers that macros can call
-(defn ct-toplevel [e Sexp]
+(defn ct-toplevel [e Sexp, std bool]
+  (def outer ct-std)
+  (set! ct-std std)
+  (def own (if std ct-library ct-global))
   (for [i 1 (nkids e)]
     (def f (kid e i))
-    (cond ((head-is f "def") (.put ct-global (.s (kid f 1)) (ct-eval (kid f 2) -1 f)))
+    (cond ((head-is f "def") (.put own (.s (kid f 1)) (ct-eval (kid f 2) -1 f)))
           ((head-is f "defn")
            (def k (new (Vec Sexp)))
            (for [j 2 (nkids f)] (.push k (kid f j)))
-           (.put ct-global (.s (kid f 1)) (mk S-FN f -1 "" k)))
-          (else (ct-eval f -1 f)))))
+           (.put own (.s (kid f 1)) (ct-fn f -1 k)))
+          (else (ct-eval f -1 f) (do))))
+  (set! ct-std outer))

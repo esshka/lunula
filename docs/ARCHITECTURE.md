@@ -118,12 +118,13 @@ does it at the same place, with the same message. If a pass is not sure, it chan
 
 ## Effects
 
-The compiler has four small parts for effects, and [`std/effect.lun`](../std/effect.lun) has the rest: macros and a library.
+The compiler has five small parts for effects, and [`std/effect.lun`](../std/effect.lun) has the rest: macros and a library.
 
 | Part | Where | Job |
 |---|---|---|
 | `raw/switch` | `M-SWITCH` in each native generator | save the stack pointer, continue on a different stack |
 | `defcap`, `:gives` | `caps.lun` | an operation is a capability; a handler gives it; `main` must not need one |
+| `:runs [f]` | `caps.lun` | a function runs its argument `f` and does not say so; if `f` is not made in the same place, this is an indirect call |
 | closures without types | `check-generic` in `check.lun` | the macro `handle` does not know the types of an operation |
 | `become` for function values | `forms.lun`, `lower.lun` | a loop of operations needs no stack |
 

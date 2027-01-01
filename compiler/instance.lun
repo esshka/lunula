@@ -210,7 +210,7 @@
 (defn new-fn [name str, d i64, m i64, sx Sexp] -> i64
   (.push g-fns (Fn :name name :def d :mod m :sx sx :bstart 0 :ptys (new (Vec i64)) :nparam 0 :ret TY-VOID
                    :locals (new (Vec Local)) :body g-dummy :reqs (new (Vec Node)) :enss (new (Vec Node)) :resl -1
-                   :caps -1 :perf -1 :eff 0 :done false :parent -1 :capo (new (Vec i64)) :capi (new (Vec i64))
+                   :caps -1 :perf -1 :eff 0 :runs 0 :loose 0 :clause false :done false :parent -1 :capo (new (Vec i64)) :capi (new (Vec i64))
                    :fresh true :gives 0 :lm (new (Vec i64)) :pesc (new (Vec bool)) :pret (new (Vec bool)) :mutp (new (Vec bool)) :muto false
                    :pown (new (Vec bool)) :pder (new (Vec bool)) :ppin (new (Vec bool)) :rown false :fixed false :kills (new (Vec i64)) :vty -1
                    :tpn (new (Vec str)) :tpt (new (Vec i64)) :self -1 :std (.std (at g-mods m)) :reach false :inferret false))
@@ -227,6 +227,15 @@
     (if (= b -1)
         (err (kid e i) "unknown_capability" (str "unknown capability `" (.s (kid e i)) "`"))
         (set! bits (bit-or bits b))))
+  bits)
+
+(defn param-set [f Fn, e Sexp] -> i64                      ; the parameters in [a b], as bits
+  (var bits 0)
+  (when (!= (.tag e) S-VEC) (err e "syntax" "expected [parameters]") (return 0))
+  (for [i 0 (nkids e)]
+    (def old bits)
+    (for [j 0 (.nparam f)] (when (and (< j 62) (= (.name (at (.locals f) j)) (.s (kid e i)))) (set! bits (bit-or bits (<< 1 j)))))
+    (when (= bits old) (err (kid e i) "syntax" (str "`" (.s (kid e i)) "` is not a parameter, or it is here twice"))))
   bits)
 
 (defn parse-ret [e Sexp] -> i64 (if (is-sym e "never") TY-NEVER (parse-type e)))
@@ -259,6 +268,7 @@
     (cond ((= k "with") (set! (.caps f) (cap-set (kid e (+ j 1)))))
           ((= k "performs") (set! (.perf f) (cap-set (kid e (+ j 1)))))
           ((= k "gives") (set! (.gives f) (bit-and (cap-set (kid e (+ j 1))) C-USER)))
+          ((= k "runs") (set! (.runs f) (param-set f (kid e (+ j 1)))))
           ((or (= k "requires") (= k "ensures") (= k "strict-requires")) (do))
           (else (err (kid e j) "syntax" (str "unknown clause :" k))))
     (+= j 2))

@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- `=` and `!=` compare structs and enums that have the method `=`, for example from `derive`. So `assert=` works for them too. Without the method,
+  the error says how to get it.
+
+### Fixed
+
+- A function `:with [pure]` could still do anything in some ways, and `lunula audit` did not show the first of them:
+  - with a `comptime` function that has the name of a helper of `std/`. Now the library uses only its own, and a program uses only its own;
+  - with `effect/run`, `effect/handler0` and the other parts of `handle`, and a function that it got from outside;
+  - with `resume`, for a computation that somebody else stopped;
+  - with the `drop` of a value that a stopped or finished computation holds. Now `handle`, `resume` and the release of a continuation need what these need.
+- A function that the body of a `handle` gives back counts for the effects that it needs. Before, the program compiled and stopped later.
+- A file that includes itself is the error `circular_include`. Before, the compiler crashed.
+
 ## [0.6.1] - 2027-01-01
 
 An editor server, a larger library, `defer`, `derive`, and a program that stops shows its calls. This version also fixes two errors that can

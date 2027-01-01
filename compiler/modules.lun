@@ -12,6 +12,7 @@
 (var c-top false)                   ; declaring: only the names above this place are known
 (var c-early false)                 ; `fields` asks while c-top
 (var g-early (new (Map str bool)))  ; the names that it did not find in their own module
+(var c-around (new (Vec str)))      ; open-keys of the files whose `include` is being read
 (var c-lib "")                      ; directory holding std/
 (var g-special (new (Map str i64)))
 
@@ -55,7 +56,10 @@
   (.push g-mods (Mod :name uniq :dir (dir-of path) :std std :alias (new (Map str i64)) :names (new (Map str str))))
   (def m (- (.len g-mods) 1))
   (.put g-modkey path m)
+  (def around c-around)
+  (set! c-around (new (Vec str)))
   (declare-all (read-source path (file-text path)) m)
+  (set! c-around around)
   m)
 
 (defn in-std [name str] -> bool (not (str/contains name ".."))) ; `std/../x` is a user file and gets no trust
@@ -134,20 +138,26 @@
   (def tps (new (Vec str)))
   (def n (nkids e))
   (cond
-    ((= h "comptime") (ct-toplevel e))
+    ((= h "comptime") (ct-toplevel e (.std (at g-mods m))))
     ((= h "do") (for [i 1 n] (declare (kid e i) m)))
     ((< n (if (= h "extern") 3 2)) (err e "syntax" (str "incomplete (" h ")")))
     ((= h "use") (do-use e m))
     ((= h "include")
-     (def p (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))))
-     (if (or (in-editor p) (fs/exists p))
-         (declare-all (read-source p (file-text p)) m)
-         (err e "module_not_found" (str "cannot find " p))))
+     (def from (at g-files (.file e)))
+     (def p (str (dir-of from) "/" (.s (kid e 1))))
+     (unless (or (in-editor p) (fs/exists p)) (err e "module_not_found" (str "cannot find " p)) (return))
+     (.push c-around (open-key from))
+     (var again (> (.len c-around) 200))                   ; a file that is only in the editor can have many names
+     (for [i 0 (.len c-around)] (when (= (at c-around i) (open-key p)) (set! again true)))
+     (if again
+         (err e "circular_include" (str "`" (.s (kid e 1)) "` is the file that this `include` is in, or one that includes it. To share names in both directions, make it a module and load it with `use`"))
+         (declare-all (read-source p (file-text p)) m))
+     (.pop c-around) (do))
     ((= h "defmacro")
      (when (< n 4) (err e "syntax" "expected (defmacro name [args] body)") (return))
      (def k (new (Vec Sexp)))
      (for [i 2 n] (.push k (kid e i)))
-     (.put g-macros (str pre (.s (kid e 1))) (mk S-FN e -1 "" k)))
+     (.put g-macros (str pre (.s (kid e 1))) (mk S-FN e -1 (if (.std (at g-mods m)) "std" "") k)))
     ((or (= h "defn") (= h "defn-"))
      (def nm (name-and-tps (kid e 1) tps))
      (add-def D-FN (str pre nm) m e (= h "defn") tps g-nosx 0 0) (do))

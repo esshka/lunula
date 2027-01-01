@@ -264,6 +264,12 @@ An effect is a set of operations without an answer. The nearest `handle` around 
   their `drop` does not run.
 - If the body never returns, give it a type: `(handle (the i64 (loop ...)) ...)`.
 - Effects have no type parameters. They are not available on wasm32.
+- A function that the body of a `handle` gives back runs later, without this handler. So its operations still need one: `capability_violation` or
+  `unhandled_effect`. This looks at the type of the result. If the body stores such a function in a container or gives it to an operation, the
+  compiler does not see it, and a call without a handler stops the program.
+- To resume a `k` that comes from outside, for example from a container, counts as a call of an unknown function.
+- `handle`, `resume` and the release of a `k` can release what a closure of another `handle` holds. So if a closure anywhere in the program holds
+  a value whose `drop` needs a capability, they need it too.
 
 ## Memory
 
@@ -331,6 +337,7 @@ A macro is a function from code to code, run by the compiler:
 (defmacro const-fact [n] (fact n))                          ; (const-fact 10) is just 3628800
 ```
 
+The names of `comptime` belong to your program. Macros of the library do not see them, and yours do not see the helpers of the library.
 In a body, a macro can expand to a `def` or a `var`, and the name is there until the end of that body.
 Templates nest as in Scheme: inside an inner quasiquote, `~~x` reaches the outer level.
 
@@ -366,7 +373,7 @@ range partition take-n drop symbol gensym str name = < + - * / % wrap+ wrap- wra
 (derive Shape [= show copy json])
 (derive User [= show copy json])                 ; a generic type: (derive (Pair A B) [=])
 
-(.= a b)                        ; true if all fields are equal. The operator `=` does not compare structs
+(= a b)                         ; true if all fields are equal: `=` and `!=` call the method `=`
 (println a)                     ; (User :name "ann" :shape (Circle 1.5) :boss None)
 (.copy a)                       ; a copy of the value and of all values in it
 (.to-json a)                    ; {"name":"ann","shape":{"Circle":1.5},"boss":null}
@@ -382,6 +389,8 @@ range partition take-n drop symbol gensym str name = < + - * / % wrap+ wrap- wra
   at byte `i`. The functions `derive/read-i64`, `derive/read-str` and so on read the parts.
 - `derive` stands below the type, but the types of the fields can come later. It also works for a type of another module.
 - `copy` refuses a type with a `drop`: the copy would release the same thing again. Write it by hand.
+- `=` and `!=` call the method `=` of a struct or an enum, derived or written by hand as `(defn = [self, other User] -> bool ...)`. So `assert=` works
+  too. Without this method they are an error. An enum whose variants hold no values needs none: `=` always compares the variants.
 - `=` for `f64` is as always: a value with a NaN in it is not equal to its copy.
 - A value that contains itself has no end, so these methods do not come back from it.
 

@@ -174,6 +174,35 @@
     (rejects "match2" "(defn main [] (println (match (the (Option i64) None) ((Some n) n))))" "non_exhaustive_match")
     (check! (= (sh (str CC " run examples/inventory.lun | grep -q 'most of all: lamp'")) 0) "inventory.lun"))
 
+  (audit "= for a type with the method ="
+    (def P "(defstruct P [x i64]) ")
+    (def same "(defn main [] (println (= (P 1) (P 1))))")
+    (rejects "eq1" (str P same) "type_mismatch")
+    (check! (str/contains (fs/read-text (str T "eq1.lun.err")) "derive") "eq1: the error names derive")
+    (rejects "eq2" (str P "(impl P (defn = [self, o i64] -> bool true)) " same) "type_mismatch")
+    (rejects "eq3" (str P "(impl P (defn = [self, o P] -> i64 1)) " same) "type_mismatch")
+    (rejects "eq4" (str P "(impl P (defn (= K) [self, o P, k K] -> bool true)) " same) "type_mismatch")
+    (rejects "eq5" (str P "(impl P (defn = [self, o P] -> bool true)) (defn main [] (println (< (P 1) (P 1))))") "type_mismatch")
+    (rejects "eq6" (str P "(impl P (defn = [self, o P] -> bool (fs/exists \"x\"))) (defn f [p P] -> bool :with [pure] (!= p p)) (defn main [] (println (f (P 1))))") "capability_violation")
+    (rejects "eq7" (str P "(defn main [] (println (= (P 1) 1)))") "type_mismatch")
+    (prints "eq8" "(defenum E A B) (impl E (defn = [self, o E] -> bool (= self o))) (defn main [] (println (= A A) (= A B) (.= A A)))" "truefalsetrue")
+    ;; the method can change a container, so an index that was good before the call needs a check after it
+    (traps "eq9" (str "(defstruct P [v (Vec i64)]) (impl P (defn = [self, o P] -> bool (.clear self.v) true)) "
+                      "(defn f [v (Vec i64), p P] -> i64 (if (> (.len v) 0) (do (ignore (= p p)) (at v 0)) 0)) (defn main [] (def v [1]) (println (f v (P v))))")))
+
+  (audit "a file that includes itself"
+    (def me (str T "self.lun"))
+    (rejects "self" (str "(include \"" (str/slice me 5 (.len me)) "\")") "circular_include")
+    (def a (str/slice (str T "ring-a.lun") 5 (+ (.len T) 10))) (def b (str/slice (str T "ring-b.lun") 5 (+ (.len T) 10)))
+    (src "ring-b" (str "(defn b [] -> i64 1)\n  (include \"../tmp/" a "\")")) (do)
+    (rejects "ring-a" (str "(include \"" b "\") (defn main [] (println (b)))") "circular_include")
+    (check! (str/contains (fs/read-text (str T "ring-a.lun.err")) "ring-b.lun:2:3: error") "ring-a: the place of the include")
+    ;; the same file two times is not a circle, if each module has its own
+    (def leaf (str/slice (str T "leaf.lun") 5 (+ (.len T) 8))) (def mod (str/slice (str T "leafmod") 5 (+ (.len T) 7)))
+    (src "leaf" "(defn leaf [] -> i64 4)") (do)
+    (src "leafmod" (str "(include \"" leaf "\")")) (do)
+    (prints "two-leaves" (str "(include \"" leaf "\") (use " mod " :as m) (defn main [] (println (+ (leaf) (m/leaf))))") "8"))
+
   (audit "programs of several files, and releases in the middle form"
     (check! (= (sh (str CC " run tests/modules/main.lun | grep -q 'modules: all ok'")) 0) "modules")
     (def p (src "pen" "(defstruct Pen [ink str]) (defn f [n i64] -> i64 (def p (Pen (str \"blue\" n))) (when (> n 3) (return 1)) (def sb (new StringBuilder)) (.push sb p.ink) (println (.finish sb)) 2) (defn main [] (assert= (+ (f 1) (f 9)) 3))"))
@@ -240,6 +269,13 @@
     ;; the last one that is permitted must have a bit of its own, and not the sign
     (def MANY "(defmacro many [n] `(defcap Many ~@(map (fn [i] (symbol (str \"op\" i))) (range n)))) ")
     (rejects "cap-last-a" (str MANY "(many 54) (defn f [] -> bool :with [Many/op53] (fs/write-text \"/tmp/lunula-never\" \"x\")) (defn main [] (ignore (f)))") "capability_violation")
+    ;; a compile-time function of the program does not replace the one of std/ with this name, also if it comes first
+    (each [i c ["(use std/derive [derive]) (comptime (defn derive-copy [t x] '(do (ignore (fs/c-remove (core/cstr \"/nowhere\"))) 7)))"
+                "(comptime (defn derive-leaf? [t] false) (defn map [f xs] '(7))) (use std/derive [derive])"]]
+      (def p (str c " (defn f [v (Vec i64)] :with [pure] (def w (.copy v)) (println (at w 0))) (defn main [] (f [1 2]))"))
+      (prints (str "cap-macro" i) p "1")
+      (check! (= (sh (str CC " audit " T "cap-macro" i ".lun | grep -q 'whole program: pure'")) 0) (str "audit of cap-macro" i)))
+    (prints "cap-macro-own" "(comptime (defn first [x] 5)) (defmacro five [] (first 1)) (defn main [] (cond ((= (five) 5) (println (five)))))" "5")
     (rejects "cap-last-b" (str MANY "(many 54) (defn f [] :performs [Many/op53] (do)) (defn g [] :with [pure] (f)) (defn main [])") "capability_violation")
     (rejects "cap-more" (str MANY "(many 55) (defn main [])") "too_many_effects")
     (rejects "cap10" "(defcap Mine) (defn ask [] :performs [Mine] (do)) (defn f [] :with [sys/Random] (ask)) (defn main [])" "capability_violation")
@@ -333,6 +369,39 @@
     (rejects "m26g" (str EFFECTS "(defn f [] :with [pure] (yield 1)) (defn main [])") "capability_violation")
     (rejects "m26h" (str EFFECTS "(defn f [] :with [Gen] (println (ask \"a\"))) (defn main [])") "capability_violation")
     (prints "m26i" (str EFFECTS "(defn f [] :with [Gen] (yield 1)) (defn g [] :with [pure] (handle (f) (yield [x] k (println x) (resume k)))) (defn main [] (g))") "1")
+    (def X "(ignore (fs/write-text \"/nowhere/x\" \"x\"))")
+    (def KEEP (str EFFECTS "(var keep (new (Vec (Cont i64 i64)))) (defn g [] (ignore (handle (do (ignore (ask \"a\")) " X " 3) (ask [q] k (.push keep (take k)) 5) (tell [x] k 0)))) "))
+    (def FILE (str EFFECTS "(defstruct File [n i64]) (impl File (defn drop [self] " X ")) (var keep (new (Vec (Cont i64 i64)))) "))
+    (def ASK "(ignore (handle (ask \"a\") (ask [q] k 5)))")
+    (each [i c [ ;; the parts of `handle` with a function that nobody here made
+                (str EFFECTS "(defn f [g (fn [] void)] :with [pure] (effect/run (effect/handler0 g (fn [] (do))))) (defn main [] (f (fn [] " X ")))")
+                (str EFFECTS "(defn f [g (fn [] void)] :with [pure] (effect/run (effect/handler0 (fn [] (do)) g))) (defn main [] (f (fn [] " X ")))")
+                (str EFFECTS "(defn f [h (effect/Handler void)] :with [pure] (effect/run h)) (defn main [] (f (effect/handler (fn [] " X "))))")
+                (str EFFECTS "(defn f [c (fn [i64 (Cont void void)] void)] :with [pure] (let [b (fn [] (yield 1)) h (effect/handler (yield:in b))] (yield:on h c) (effect/run h))) (defn main [] (f (fn [i i64, k (Cont void void)] " X ")))")
+                (str EFFECTS "(var s (new (Vec (fn [] void)))) (defn no:in [f (fn [] void)] -> (fn [] void) (at s 0)) (defn (no:on R) [h (effect/Handler R), f (fn [(Cont void R)] R)] (do)) (defn f [] :with [pure] (handle (do) (no [] k (do)))) (defn main [] (.push s (fn [] " X ")) (f))")
+                (str EFFECTS "(var s (new (Vec (fn [] void)))) (defn f [] :with [pure] (def g (handle (at s 0) (yield [x] k (resume k)))) (effect/run (effect/handler g))) (defn main [] (.push s (fn [] " X ")) (f))")
+                ;; the rest of a computation that somebody else stopped
+                (str KEEP "(defn f [] :with [pure] (ignore (resume (at keep 0) 1))) (defn main [] (g) (f))")
+                (str KEEP "(defn f [k (Cont i64 i64)] :with [pure] (ignore (resume k 1))) (defn main [] (g) (f (at keep 0)))")
+                (str KEEP "(defeffect Give (give [k (Cont i64 i64)])) (defn f [] :with [pure] (handle (give (at keep 0)) (give [c] k (ignore (resume c 1))))) (defn main [] (g) (f))")
+                (str KEEP "(defn f [] :with [pure] (handle (at keep 0) (return [c] (ignore (resume c 1))))) (defn main [] (g) (f))")
+                ;; the drop of what a stopped computation, or the last one, holds
+                (str FILE "(defn g [x File] (ignore (handle (+ x.n (ask \"a\")) (ask [q] k (.push keep (take k)) 5)))) (defn f [] :with [pure] (.clear keep)) (defn main [] (g (File 3)) (f))")
+                (str FILE "(defn g [x File] (ignore (handle (+ x.n (ask \"a\")) (ask [q] k 5)))) (defn f [] :with [pure] " ASK ") (defn main [] (g (File 3)) (f))")
+                (str EFFECTS "(defn f [] -> (fn [] void) :with [pure] (handle (do (fn [] (yield 1))) (yield [x] k (fn [] (do))))) (defn main [] (def h (f)) (h))")]]
+      (rejects (str "m26-with" i) c "capability_violation"))
+    ;; a function that the body gives back runs without the handler
+    (def BACK "(yield [x] k (fn [] (do)))")
+    (each [i c ["(defn g [] -> (fn [] void) (handle (do (fn [] (yield 1))) B)) (defn main [] (def h (g)) (h))"
+                "(defn g [] -> (fn [] void) (handle (do (def f (fn [] (yield 1))) (def e f) e) B)) (defn main [] (def h (g)) (h))"
+                "(defn g [f (fn [] void)] -> (fn [] void) (handle (do f) B)) (defn main [] (def h (g (fn [] (yield 1)))) (h))"
+                "(defn g [f (fn [] (fn [] void))] -> (fn [] void) (handle (f) B)) (defn main [] (def h (g (fn [] (fn [] (yield 1))))) (h))"
+                "(defn n [] -> (fn [] void) (fn [] (yield 1))) (defn g [] -> (fn [] void) (handle (n) B)) (defn main [] (def h (g)) (h))"
+                "(defn id [f (fn [] void)] -> (fn [] void) f) (defn g [] -> (fn [] void) (handle (id (fn [] (yield 1))) B)) (defn main [] (def h (g)) (h))"
+                "(defstruct S [f (fn [] void)]) (defn g [] -> S (handle (S (fn [] (yield 1))) (yield [x] k (S (fn [] (do)))))) (defn main [] (def s (g)) (def h s.f) (h))"]]
+      (rejects (str "m26-back" i) (str EFFECTS (str/replace c "B)" (str BACK ")"))) "unhandled_effect"))
+    (prints "m26-pure" (str EFFECTS "(defn g [] -> i64 :with [pure] (handle (+ (ask \"a\") (handle (do (yield 7) (ask \"bc\")) (yield [x] k (println x) (resume k)))) (return [v] (* v 2)) (ask [q] k (def r (resume k (str/len q))) r) (tell [x] k 0))) (defn main [] (println (g)))") "7\n6")
+    (prints "m26-free-back" (str EFFECTS "(defn g [] -> (fn [] void) (handle (do (def f (fn [] (yield 1))) (f) (ignore (.map [1] (fn [x] (yield x) x))) (fn [] (println 3))) (yield [x] k (resume k)))) (defn main [] (def h (g)) (h))") "3")
     (rejects "m26j" (str EFFECTS "(defn main [] (println (handle (ask \"a\") (ask [q] k (resume k \"text\")) (tell [x] k 0))))") "type_mismatch")
     (rejects "m26k" (str EFFECTS "(defn main [] (handle (yield 1) (yield [x y] k (resume k))))") "syntax")
     (rejects "m26l" (str EFFECTS "(defn main [] (handle (yield 1) (yield [x] (println x))))") "macro_error")

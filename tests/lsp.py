@@ -191,9 +191,10 @@ def test_bad_programs(e):
     e.change('bad.lun', '(\n' * 10 ** 6); e.errors('a crash of the compiler', 'bad.lun', [('', '(')])
     e.change('bad.lun', '(defstruct P [a i64])\n(defn main [] (println (.has (new (Map P i64)) (P 1))))'); e.errors('an error inside the library', 'bad.lun', [('type_mismatch', '(defstruct')] * 2)
     want('it names the file', '/std/core.lun:' in e.shown[e.uri('bad.lun')][0]['message'], True)
-    for text in ('', ')', '((((', '"', '(def)', '(defn)', '(impl)', '(defstruct P)', '(use)', '(match)', '(defn main [] (match))', '\0', '(defn f [x] x)', '(defenum E ())', "(use bad)", '(include "bad.lun")', '#|', '(defn main [] (.))', '(defn main [] (. ))'):
+    for text in ('', ')', '((((', '"', '(def)', '(defn)', '(impl)', '(defstruct P)', '(use)', '(match)', '(defn main [] (match))', '\0', '(defn f [x] x)', '(defenum E ())', "(use bad)", '#|', '(defn main [] (.))', '(defn main [] (. ))'):
         e.change('bad.lun', text); e.shown.clear()
         while e.uri('bad.lun') not in e.shown: e.next()
+    e.change('bad.lun', '(include "bad.lun")'); e.errors('a file that includes itself', 'bad.lun', [('circular_include', '(include')])
     rnd = random.Random(7)
     for _ in range(60):                                    # each question of an editor, in a text that somebody is writing
         text = MAIN[:rnd.randrange(len(MAIN))] if rnd.random() < .5 else ''.join(c for c in MAIN if rnd.random() > .02)

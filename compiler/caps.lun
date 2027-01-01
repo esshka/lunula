@@ -4,16 +4,81 @@
 ;; known: if a function calls its parameter only where some effects have a handler, a closure given
 ;; to it does not need them. `lm` holds these effects for each local that holds a function.
 
+(var cap-again false)                                      ; something changed: analyze-caps needs one more round
+
 (defn fn-short [name str] -> str
   (if (str/starts-with name "main/") (str/slice name 5 (str/len name)) name))
+
+;; A function with `:runs [f]`, such as the parts of `handle` in std/effect.lun, runs its argument f and does not say so.
+;; That is right if f is known here, because then it counts where it is made. If not, the call is an indirect call.
+
+(defn is-effect [t i64, name str] -> bool (str/starts-with (ty-name t) (str "(effect/" name " ")))
+(defn let-init [n Node, id i64] -> Node                    ; the first value of a local, or g-dummy
+  (when (and (= (.k n) N-LET) (= (.x n) id)) (return (nk n 0)))
+  (for [i 0 (.len (.kids n))]
+    (def x (let-init (nk n i) id))
+    (when (!= (.k x) N-ERR) (return x)))
+  g-dummy)
+(defn known-local [f Fn, id i64] -> bool
+  (def l (at (.locals f) id))
+  (when (.mut l) (return false))
+  (when (< id (.nparam f))                                 ; the last parameter of a clause is the rest of the body of this `handle`
+    (return (and (.clause f) (= id (- (.nparam f) 1)) (is-effect (.ty l) "Cont"))))
+  (for [i 0 (.len (.capi f))]
+    (when (= (at (.capi f) i) id) (return (known-local (at g-fns (.parent f)) (at (.capo f) i)))))
+  (known-value f (let-init (.body f) id)))
+(defn known-value [f Fn, n Node] -> bool
+  (def k (.k n))
+  (when (or (= k N-LOCAL) (= k N-TAKE)) (return (known-local f (.x n))))
+  (when (!= k N-CALL) (return (or (= k N-CLOS) (= k N-FNREF))))
+  (def c (at g-fns (.x n)))
+  (when (and (.std c) (str/starts-with (.name c) "effect/handler")) (return true)) ; this call counts for its own arguments
+  (def b (.body c))
+  (when (or (!= (.k b) N-DO) (!= (.len (.kids b)) 1) (= (.nparam c) 0)) (return false))
+  (def r (nk b 0))                                         ; does it only return its first argument?
+  (and (or (= (.k r) N-LOCAL) (= (.k r) N-TAKE)) (= (.x r) 0) (known-value f (nk n 0))))
+(defn runs-unfamiliar [f Fn, n Node] -> bool
+  (def runs (.runs (at g-fns (.x n))))
+  (when (!= runs 0)
+    (for [i 0 (.len (.kids n))]
+      (when (and (< i 62) (!= (bit-and runs (<< 1 i)) 0) (not (known-value f (nk n i)))) (return true))))
+  false)
+(defn mark-clauses [n Node]
+  (when (and (= (.k n) N-CALL) (> (.len (.kids n)) 1) (is-effect (.ty (nk n 0)) "Handler"))
+    (def runs (.runs (at g-fns (.x n))))
+    (when (and (= (.k (nk n 1)) N-CLOS) (!= (bit-and runs 2) 0)) (set! (.clause (at g-fns (.x (nk n 1)))) true)))
+  (for [i 0 (.len (.kids n))] (mark-clauses (nk n i))))
+
+;; A handler around a call does not help a function that the call gives back: it runs later.
+;; `loose` holds the effects that a function needs and that no handler gives, if its value can leave the place where it is made.
+
+(defn holds-type [t i64, x i64] -> bool (and (is-ref t) (bit-has (.holds (at g-tys t)) x)))
+(defn given-back [t i64] -> i64                            ; what the functions in a value of type t can need
+  (var bits 0)
+  (when (is-ref t)
+    (for [j 0 (.len iv-ty)] (when (holds-type t (at iv-ty j)) (set! bits (bit-or bits (.loose (at g-fns (at iv-fn j))))))))
+  bits)
+(defn value-eff [n Node, give i64] -> i64                  ; of a function as a value
+  (def c (at g-fns (.x n)))
+  (def help (bit-and give C-USER))
+  (bit-and (.eff c) (bit-not (if (= help 0) 0 (bit-and help (bit-not (given-back (.decl (at g-tys (.ty n))))))))))
+(defn part-stays [f Fn, n Node, i i64] -> bool             ; does nobody keep part i of n?
+  (def k (.k n))
+  (cond ((= k N-CALL) (def g (at g-fns (.x n))) (not (or (at (.pesc g) i) (at (.pret g) i))))
+        ((= k N-LET) (def l (at (.locals f) (.x n))) (not (or (.esc l) (.retf l))))
+        (else (and (= k N-ICALL) (= i 0)))))
+(defn note-loose [n Node, give i64]
+  (def c (at g-fns (.x n)))
+  (def all (bit-or (.loose c) (value-eff n give)))
+  (when (!= all (.loose c)) (set! (.loose c) all) (set! cap-again true)))
 
 (defn node-eff [f Fn, n Node, give i64] -> i64             ; give: effects that the receiver of a function value provides
   (def k (.k n))
   (cond
-    ((= k N-CALL) (.eff (at g-fns (.x n))))
-    ((or (= k N-FNREF) (= k N-CLOS)) (bit-and (.eff (at g-fns (.x n))) (bit-not (bit-and give C-USER))))
+    ((= k N-CALL) (bit-or (.eff (at g-fns (.x n))) (if (runs-unfamiliar f n) C-IND 0)))
+    ((or (= k N-FNREF) (= k N-CLOS)) (value-eff n give))
     ((= k N-GLOBAL) (.eff (at g-fns (.init (at g-globals (.x n))))))
-    ((= k N-ICALL) C-IND)
+    ((= k N-ICALL) (if (and (.std f) (= (.k (nk n 0)) N-CAST)) 0 C-IND)) ; std/ answers for the addresses that it calls
     ((and (not (.std f))
           (or (= k N-EXT) (= k N-LOAD) (= k N-STORE) (= k N-COPY) (= k N-FILL) (= k N-SWITCH) (= (.ty n) TY-PTR)))
      C-RAW)
@@ -24,7 +89,8 @@
         ((= (.k n) N-LET) (at (.lm f) (.x n)))
         (else 0)))
 (defn given-in [n Node, i i64] -> i64                      ; the effects that have a handler while part i of n runs
-  (if (and (= i 0) (= (.k n) N-CALL)) (.gives (at g-fns (.x n))) 0))
+  (def g (if (and (= i 0) (= (.k n) N-CALL)) (.gives (at g-fns (.x n))) 0))
+  (if (or (= g 0) (!= (ty-kind (.ty (nk n 0))) K-FN)) g (bit-and g (bit-not (given-back (.decl (at g-tys (.ty (nk n 0)))))))))
 
 (defn release-eff [] -> i64
   (var bits 0)
@@ -35,10 +101,11 @@
   (releases f n)
   (set! bits (bit-or bits (release-eff)))
   (for [i 0 (.len (.kids n))]
-    (set! bits (bit-or bits (bit-and (eff-walk f (nk n i) (given-to f n i)) (bit-not (given-in n i))))))
+    (def x (nk n i))
+    (when (and (or (= (.k x) N-CLOS) (= (.k x) N-FNREF)) (not (part-stays f n i))) (note-loose x (given-to f n i)))
+    (set! bits (bit-or bits (bit-and (eff-walk f x (given-to f n i)) (bit-not (given-in n i))))))
   bits)
 
-(var cap-again false)
 (defn meet [f Fn, id i64, m i64]                           ; one more place that uses the function in this local
   (def old (at (.lm f) id))
   (when (!= (bit-and old m) old) (set! (at (.lm f) id) (bit-and old m)) (set! cap-again true)))
@@ -47,10 +114,13 @@
   (when (and (= k N-LOCAL) (= (ty-kind (.ty n)) K-FN)) (meet f (.x n) m))
   (when (= k N-CLOS)
     (def c (at g-fns (.x n)))
-    (for [j 0 (.len (.capo c))] (meet f (at (.capo c) j) (bit-or m (at (.lm c) (at (.capi c) j))))))
+    (def ret (.decl (at g-tys (.ty n))))
+    (for [j 0 (.len (.capo c))]
+      (def o (at (.capo c) j))
+      (meet f o (bit-or (if (holds-type ret (.ty (at (.locals f) o))) 0 m) (at (.lm c) (at (.capi c) j)))))) ; it can come back out of c
   (for [i 0 (.len (.kids n))]
     (def x (nk n i))
-    (def m2 (bit-or m (given-in n i)))
+    (def m2 (bit-or m (if (and (= i 0) (= k N-CALL)) (.gives (at g-fns (.x n))) 0)))
     (meet-walk f x (if (or (= (.k x) N-LOCAL) (= (.k x) N-CLOS)) (bit-or m2 (given-to f n i)) m2))))
 
 (var cap-root false)                                       ; checking code that nothing in the program calls
@@ -82,6 +152,7 @@
 (defn analyze-caps []
   (for [i 0 (.len g-fns)]
     (def f (at g-fns i))
+    (mark-clauses (.body f))
     (for [j 0 (.len (.locals f))] (.push (.lm f) -1)))
   (set! cap-again true)
   (while cap-again

@@ -204,10 +204,19 @@
           (unless (or (str/contains short "e") (= short "-"))
             (assert= (raw/f64-bits (derive/text->f64-exact short)) (raw/f64-bits (str/to-f64 short)))))))))
 
-(defn pure-test [u User] -> bool :with [pure] (.= u (.copy u)))
+(defn pure-test [u User] -> bool :with [pure] (and (.= u (.copy u)) (= u (.copy u))))
+
+(defn test-operator []                                     ; `=` and `!=` call the method `=`
+  (def a (user "ann" None)) (def b (user "bob" None)) (def c (.copy a))
+  (assert= a c) (assert (!= a b)) (assert (not (= a b))) (assert (= a c a)) (assert (not (!= a c)))
+  (assert= (Pair 1 "x") (Pair 1 "x")) (assert (!= (Pair 1 "x") (Pair 1 "y")))
+  (assert= [a b] [c b]) (assert (!= [a b] [c])) (assert= (Some a) (Some c)) (assert (!= (Some a) None))
+  (assert= (Town "a") (Town "a")) (assert (!= Nowhere (Town "a")))
+  (assert= (Day 1) (Day 8)) (assert (!= (Day 1) (Day 2)))  ; a method of the program
+  (assert (= (.map [1 8] (fn [n] (Day n))) [(Day 8) (Day 1)])))
 
 (defn main []
-  (test-same) (test-show) (test-copy) (test-json) (test-other-module) (test-refused) (test-f64)
+  (test-same) (test-show) (test-copy) (test-json) (test-other-module) (test-refused) (test-f64) (test-operator)
   (println (user "ann" None))
   (println (.to-json (user "ann" (Some (user "bob" None)))))
   (println "derive ok"))
