@@ -9,7 +9,7 @@ class App:
         for f, t in extra.items(): open(f'{D}/{f}', 'w').write(t)
         s.out = []; s.pr = subprocess.Popen(['bin/lunula', 'watch', *opts, s.p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=os.setsid)
         threading.Thread(target=lambda: [s.out.append((time.time(), l.rstrip())) for l in s.pr.stdout], daemon=True).start()
-    def w(s, src, f=None): open(f or s.p, 'w').write(src); s.t = time.time()
+    def w(s, src, f=None): s.t = time.time(); open(f or s.p, 'w').write(src) # in this order: on a busy computer, the new version can be live before the next line
     def want(s, pat, since=None, t=6):
         """first matching line after the last edit; reports it"""
         global fails; t0 = s.t if since is None else since; end = time.time() + t
