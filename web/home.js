@@ -66,7 +66,7 @@ $('tabs').onkeydown = e => {
 let typing;
 $('code').oninput = () => { paint(); $('reset').hidden = $('fix').hidden = false; clearTimeout(typing); typing = setTimeout(check, 350); };
 $('code').onscroll = () => { const p = $('editor').firstElementChild; p.scrollLeft = $('code').scrollLeft; p.scrollTop = $('code').scrollTop; };
-$('fix').onclick = () => { put(demos[now].good); $('reset').focus({ preventScroll: true }); };
+$('fix').onclick = () => { put(demos[now].good); $('reset').focus({ preventScroll: true }); $('verdict').scrollIntoView({ block: 'nearest' }); };
 $('reset').onclick = () => { put(demos[now].bad); $('fix').focus({ preventScroll: true }); };
 
 $('rows').append(...Object.entries(speed).sort((a, b) => a[1][0] / a[1][1] - b[1][0] / b[1][1]).map(([name, [ours, rust]]) => {

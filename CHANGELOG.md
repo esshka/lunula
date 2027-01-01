@@ -58,6 +58,7 @@ make a correct program do wrong things: a wrong proof, and a value that was rele
 - An `extern` that the program uses can have only `:from "library"` after its types. Other text there is the error `syntax`; before, it was ignored.
 - A program can have 54 capabilities and operations of effects of its own. Before, it was 56, and the last one was never checked.
 - The home page and the tutorial are online: https://esshka.github.io/lunula/. In `build/web`, `index.html` is the home page now, and the tutorial is `tutorial.html`.
+- The home page and the tutorial fit phones: a centered first screen, larger buttons, no zoom when you tap the editor, and no keyboard on top of the result. The tutorial has a button that goes back to the lesson.
 
 ### Fixed
 

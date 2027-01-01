@@ -67,6 +67,7 @@ button.main:hover:not(:disabled) { border-color: #ff7a5c; background: #ff7a5c; }
 mark { background: #4a2219; color: inherit; }
 
 #bar { display: flex; align-items: center; gap: 8px; padding: 12px 0; }
+#back { display: none; }
 #status { margin: 0 0 0 auto; color: var(--soft); font: 15px/1.4 var(--label); text-align: right; }
 #page { flex: 2 1 0; min-height: 140px; width: 100%; margin-bottom: 12px; border: 0; background: #fff; color-scheme: light; }
 #console { display: flex; flex: 2 1 0; flex-direction: column; min-height: 130px; overflow: hidden; border: 1px solid transparent; background: var(--panel); font-size: 14px; line-height: 1.6; }
@@ -97,18 +98,34 @@ mark { background: #4a2219; color: inherit; }
 @media (max-width: 900px) {
   body { display: block; }
   html, body { height: auto; }
-  header { flex-wrap: wrap; padding: 10px 18px; }
+  html { overflow-anchor: none; }                          /* learn.js does this, because not all browsers can */
+  header { flex-wrap: wrap; padding: 12px 20px; }
   header label { position: absolute; clip-path: inset(50%); }
-  h1 { margin-right: auto; }
+  h1 { margin: 0 auto 0 -3px; }
   header p { margin: 0; }
-  select { order: 3; width: 100%; max-width: none; font-size: 16px; }
+  select { order: 3; width: 100%; max-width: none; }
   main { display: block; }
   #lesson { padding: 32px 20px 36px; }
   h2 { font-size: 36px; }
-  #work { padding: 18px 12px 24px; }
-  #editor { flex: none; height: 46vh; }
-  #editor pre, #editor textarea, #input { font-size: 16px; }
-  #page { flex: none; height: 40vh; }
-  #console { flex: none; height: 40vh; }
-  #bar { flex-wrap: wrap; }
+  #work { padding: 0 0 24px; }
+  #editor, #console { border-inline: 0; }
+  #editor pre, #editor textarea, #log, #prompt { padding-inline: 20px; }
+  #editor { flex: none; height: 44svh; }
+  #page { flex: none; height: 40svh; }
+  #console { flex: none; height: 36svh; }
+  #bar { flex-wrap: wrap; padding: 12px 20px; }
+  #bar button { padding-inline: 12px; }
+  #back { display: block; margin-left: auto; }
+  /* always one line, so that the console does not jump */
+  #status { flex-basis: 100%; min-height: 1.4em; text-align: left; }
+}
+@media (max-width: 900px), (pointer: coarse) {
+  button, select { min-height: 44px; }
+  /* Safari ignores the height of a menu with its own look */
+  select { appearance: none; padding-right: 34px; background: var(--panel) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' fill='none' stroke='%23b7b1c0' stroke-width='2'%3E%3Cpath d='m1 1 5 5 5-5'/%3E%3C/svg%3E") right 12px center no-repeat; }
+  #log button { min-height: 0; }
+  .task summary { padding-block: 11px; }
+  .task details { margin-top: 4px; }
+  /* iOS zooms in on a field with smaller text */
+  #editor pre, #editor textarea, #input, select { font-size: 16px; }
 }
