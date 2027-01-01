@@ -7,12 +7,16 @@
 (extern getrusage [i32 Ptr] -> i32)
 
 (defn from-c [p Ptr] -> str (if (= p (raw/null)) (core/str-alloc 0) (core/str-from p (strlen p))))
+;; C ends a text at its first byte 0, so such a name would name something else. All functions that give a name to C refuse it
+(def ZERO "the name has a byte 0")
+(defn- has-zero [s str] -> bool (< (core/find-byte (core/cstr s) 0 (.len s) 0) (.len s)))
 (defn argc [] -> i64 :performs [sys/Args] (raw/argc))
 (defn arg [i i64] -> str :performs [sys/Args]
   (if (and (>= i 0) (< i (raw/argc))) (from-c (raw/load Ptr (raw/argv) (* i 8))) (core/str-alloc 0)))
-(defn env [name str] -> str :performs [sys/Args] (from-c (getenv (core/cstr name))))
+(defn env [name str] -> str :performs [sys/Args] (if (has-zero name) "" (from-c (getenv (core/cstr name)))))
 (defn pid [] -> i64 :performs [sys/Args] (getpid))
 (defn exec [cmd str] -> i64 :performs [sys/Exec]           ; exit status, or 128 + signal
+  (when (has-zero cmd) (return 127))                       ; as the shell, if it cannot start a command
   (core/flush-out)
   (def r (system (core/cstr cmd)))
   (if (= (bit-and r 127) 0) (bit-and (>> r 8) 255) (+ 128 (bit-and r 127))))

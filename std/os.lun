@@ -18,9 +18,8 @@
 (defn- errno-at [] -> Ptr (if-target darwin (__error) (if-target linux (__errno_location) (no-system))))
 (defn- errno [] -> i64 (raw/load32 (errno-at) 0))
 (defn- error [code i64, what str] -> Error (Error code (str what ": " (sys/from-c (strerror code)))))
-;; C ends a text at its first byte 0, so such a path would name another file. "" is never a file: the call fails
-(defn- no-zero [s str] -> bool (= (core/find-byte (core/cstr s) 0 (.len s) 0) (.len s)))
-(defn- path [s str] -> Ptr (core/cstr (if (no-zero s) s "")))
+(defn- no-zero [name str, what str, path str] -> (Result bool Error) ; what, path: the text of the error
+  (if (sys/has-zero name) (Err (Error EINVAL (str what " " path ": " sys/ZERO))) (Ok true)))
 
 ;; struct pollfd: [descriptor, 4 bytes][events we want, 2][events that came, 2]. The system leaves out a descriptor below 0
 (def READ 1)

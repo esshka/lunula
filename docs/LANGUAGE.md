@@ -439,7 +439,7 @@ makes a document of its own. [Derive](#derive) reads JSON into a struct.
 - The parts stay as they were written, so `(str u)` is the text that you parsed. The scheme and the host keep their letters: use `str/lower`
   before you compare them.
 - The parts stay encoded too. `/a%2Fb` is one segment with a `/` in it: use `str/split` first, then decode each segment.
-- A decoded text can have any byte, also `/`, a zero byte and line breaks.
+- A decoded text can have any byte, also `/`, a byte 0 and line breaks. So check it before you use it as a path. A path with a byte 0 is refused.
 - To build a URL, encode each piece, connect them with `str`, and give the text to `url/parse`: it checks the result.
 
 ### `crypto`
@@ -468,6 +468,10 @@ All texts, keys and results are `Bytes`. `enc/hex` and `enc/base64-encode` turn 
 These functions give a `Result` with an `os/Error`: `e.code` is the number of the C library, and `(str e)` a text such as
 `cannot list x: No such file or directory`. A function without a value gives `(Ok true)`. They work on macOS and Linux. On wasm32, a
 program that uses one does not compile.
+
+A path, host, variable, command or program argument with a byte 0 is refused, because C would end it there and open something else: the function
+fails as for a missing one (`false`, `""`, `-1`, `127` from `sys/exec`), or its `Err` ends with `the name has a byte 0` (for an argument of a
+program, `an argument has a byte 0`).
 
 | Function | Result | Needs |
 |---|---|---|

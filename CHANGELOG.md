@@ -16,6 +16,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `lunula build` and `lunula emit-llvm` stop with an error if the output would replace a file that the program is made from: its source, a module, a file
   for `include` or `read-file`, or a library for `extern`. Before, they wrote over it with no message. For a source without an extension, such as `mine`,
   this was the default: use `-o`. Other names of the same file, such as a link, are found too. In a program, `(fs/same-file a b)` asks this.
+- A byte 0 in the name of a file, a host, a variable or a command is refused. Before, `fs/read-text`, `fs/write-text`, `net/listen`, `sys/env`, `sys/exec`
+  and others used only the text before it: a name that ends with `.png` could open the file `private`. Each `Err` for such a name now says
+  `the name has a byte 0`, and not `No such file or directory`; in an `os/Error` its `code` is 22 and not 2.
 
 ## [0.7.0] - 2027-01-01
 

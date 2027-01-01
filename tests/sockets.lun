@@ -135,7 +135,7 @@
   (has (why (net/listen-unix "")) "a socket path has")
   (def b (Bytes/from-str "/tmp/a b"))
   (set! (at b 6) 0)
-  (has (why (net/connect-unix (.to-str b))) "and no byte 0"))
+  (has (why (net/connect-unix (.to-str b))) ": the name has a byte 0"))
 
 (defn serve [fd i64] :with [net/Listen net/Connect]
   (var served 0)

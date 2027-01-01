@@ -67,7 +67,7 @@
   (def what (str "cannot start " (at args 0)))
   (def argv (Bytes/zeroed (* 8 (+ (.len args) 1))))
   (each [i a args]
-    (unless (os/no-zero a) (return (Err (os/error os/EINVAL (str what ", an argument has a byte 0")))))
+    (when (sys/has-zero a) (return (Err (os/Error os/EINVAL (str what ": " (if (= i 0) sys/ZERO "an argument has a byte 0"))))))
     (raw/store (.data argv) (* i 8) (as i64 (core/cstr a)))) ; a stored Ptr would keep `args` for ever
   (def fds (new (Vec i64)))                                ; read and write end: of the error of execvp, of input, output, errors
   (var code 0)

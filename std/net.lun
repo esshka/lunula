@@ -45,6 +45,7 @@
 
 (defn- open-tcp [host str, port i64, serve bool] -> (Result i64 str)
   (when (or (< port 0) (> port 65535)) (return (Err "a port is a number from 0 to 65535")))
+  (when (sys/has-zero host) (return (Err sys/ZERO)))
   (def res (Bytes/zeroed 8))
   (def service (str port))
   (def bad (getaddrinfo (core/cstr host) (core/cstr service) (raw/null) (.data res)))
@@ -60,9 +61,9 @@
 
 (defn- open-unix [path str, serve bool] -> (Result i64 str)
   (def n (.len path))
-  (def room (if MAC 104 108))                              ; a NUL would cut the path, or name a socket outside of the file system
-  (when (or (= n 0) (>= n room) (< (core/find-byte (core/cstr path) 0 n 0) n))
-    (return (Err (str "a socket path has 1 to " (- room 1) " bytes, and no byte 0"))))
+  (def room (if MAC 104 108))
+  (when (sys/has-zero path) (return (Err sys/ZERO)))       ; on Linux, a byte 0 at the start names a socket outside of the file system
+  (when (or (= n 0) (>= n room)) (return (Err (str "a socket path has 1 to " (- room 1) " bytes"))))
   (def addr (Bytes/zeroed (+ n 3)))                        ; the family, AF_UNIX = 1, is one byte after a length on macOS, and two bytes on Linux
   (if MAC (do (set! (at addr 0) (+ n 3)) (set! (at addr 1) 1)) (set! (at addr 0) 1))
   (raw/copy (raw/add (.data addr) 2) (core/cstr path) n)

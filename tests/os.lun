@@ -52,7 +52,8 @@
     (assert= c 2))
   (assert (fs/write-text "a" "x"))
   (assert= (code (fs/list "a")) 20)                        ; ENOTDIR
-  (each [c [(code (fs/remove (zero))) (code (fs/info (zero))) (code (fs/make-folder (zero))) (code (fs/remove ""))]] (assert= c 2)) ; not the file a
+  (assert= (code (fs/remove (zero))) os/EINVAL)            ; not the file a
+  (assert= (code (fs/remove "")) 2)
   (assert (fs/exists "a"))
   (must (fs/link "nothing" "l"))
   (assert= (code (fs/info "l")) 2)

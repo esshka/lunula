@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Folders, programs, waiting and the terminal: tests/os.lun and tests/term.lun, their capabilities, and the errors on wasm32."""
-import fcntl, os, platform, pty, re, select, struct, subprocess, sys, tempfile, termios, time
+"""Folders, programs, waiting and the terminal: tests/os.lun, tests/zero.lun and tests/term.lun, their capabilities, and the errors on wasm32."""
+import fcntl, itertools, os, platform, pty, re, select, struct, subprocess, sys, tempfile, termios, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + '/..')
 L = os.path.abspath('bin/lunula'); fails = 0
 
@@ -10,10 +10,11 @@ def check(ok, what, *show):
 
 own = f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64')
 def programs(d):
-    src = os.path.abspath('tests/os.lun')
-    for env in ([{'LUNULA_BACKEND': 'own'}, {'LUNULA_HEAP': 'check'}] if own else []) + [{'LUNULA_BACKEND': 'llvm'}]:
+    backs = ([{'LUNULA_BACKEND': 'own'}, {'LUNULA_HEAP': 'check'}] if own else []) + [{'LUNULA_BACKEND': 'llvm'}]
+    for name, env in itertools.product(('os', 'zero'), backs):
+        src = os.path.abspath(f'tests/{name}.lun')
         r = subprocess.run([L, 'test', src], cwd=d, stdin=subprocess.DEVNULL, env={**os.environ, **env}, capture_output=True, text=True, errors='replace')
-        check(r.returncode == 0 and os.listdir(d) == [], f'tests/os.lun with {env}', os.listdir(d), r.stdout[-2000:], r.stderr[-2000:])
+        check(r.returncode == 0 and os.listdir(d) == [], f'tests/{name}.lun with {env}', os.listdir(d), r.stdout[-2000:], r.stderr[-2000:])
 
 def talk(fd, until, out=b''):
     """what the program writes to its terminal, up to a text; out: what is here already"""

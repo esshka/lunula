@@ -115,6 +115,9 @@ for b in OWN + ['llvm']:
     r = run('(extern (g "far_away") [i64] -> i64 :from "libprobe")\n(defn main [] (println "first") (println (g 1)) (println "no"))', b)
     ok(r[0] == 1 and 'first\n' in r[1] and f'`libprobe.{EXT}` has no function `far_away`' in r[1] and '\nno' not in r[1], f'a missing function, with {b}', r)
     if b == 'own': ok([l.split(' in ')[1] for l in r[1].split('\n') if l.startswith('  at ')] == ['main'], 'the calls start at the user of the library', r)
+    for lib, f in (f'{D}/libprobe.{EXT}\\0x', 'negate'), (f'{D}/libprobe.{EXT}', 'negate\\0x'):   # C would end the name at the byte 0
+        r = run(f'(defn main [] (core/library-function "{lib}" "{f}" "here") (println "no"))', b)
+        ok(r[0] == 1 and r[1].startswith('here: cannot load ') and '\n  the name has a byte 0\n' in r[1] and 'no\n' not in r[1] and 'LOADED' not in r[1], f'a byte 0 in {(lib, f)}, with {b}', r)
 
     # a library of the system, by the name that a user would write
     lib, f = ('libz', 'zlibVersion') if MAC else ('libm.so.6', 'cos')
