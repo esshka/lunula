@@ -26,7 +26,7 @@ t_calls() { python3 tests/calls.py; ok $? "the calls that a program shows when i
 t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
 t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }
 t_wasm() {  # the same program must print the same thing natively and as wasm
-  for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership tests/numbers tests/wraps; do
+  for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership tests/numbers tests/wraps tests/guarded tests/nulls; do
     $L run $p.lun > "$T/n" 2>&1 && $L build --target wasm32 $p.lun -o "$T/w.wasm" &&
       node tests/run-wasm.mjs "$T/w.wasm" > "$T/w" && cmp -s "$T/n" "$T/w"; ok $? "native == wasm: $p"
   done
@@ -80,6 +80,7 @@ t_loops() {
     LUNULA_CHECK=1 LUNULA_BACKEND=$b $L run tests/wraps.lun > /dev/null; ok $? "counters that go past the end of i64, with the backend $b"
     LUNULA_BACKEND=$b $L run tests/wraps.lun index 2>&1 | grep -q "index -9223372036854775808 is out of bounds"; ok $? "and their index has its check, with the backend $b"
   done
+  for b in $OWN llvm; do for p in guarded nulls; do LUNULA_CHECK=1 LUNULA_BACKEND=$b $L test tests/$p.lun > /dev/null; ok $? "reads that only happen after a test: $p, with the backend $b"; done; done
   [ -z "$OWN" ] || python3 tests/loops.py "${LOOPS:-30}"; ok $? "loops that our optimizer changes, against LLVM without optimization"
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }

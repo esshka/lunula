@@ -40,7 +40,7 @@
         (def b (bk f (at body bi)))
         (for [k 0 (.len (.code b))]
           (def s (at (.code b) k))
-          (when (and (= (.op s) M-ST) (= (.w s) 8) (>= (.k s) A-FLD) (not (.cold b)) (stays l (.a s)) (< (.len pr-ins) 24))
+          (when (and (= (.op s) M-ST) (= (.w s) 8) (>= (.k s) A-FLD) (not (.cold b)) (stays l (.a s)) (is-good s) (< (.len pr-ins) 24))
             (def i (Ins :op M-LD :d (.b s) :a (.a s) :b -1 :c -1 :n (.n s) :w 8 :k (.k s) :args g-noints))
             (var new-one true)
             (for [j 0 (.len pr-ins)]

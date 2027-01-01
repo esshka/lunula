@@ -25,7 +25,7 @@
   (var r -1)
   (cond ((= v jm-k) (set! r (vplus v t)))
         ((= v jm-knext) (set! r (vplus jm-k (+ t 1))))
-        ((and (not (in-loop vc-l (at lo-seq (at df-num v)))) (or (is-pure i) (and (is-load i) (or jm-safe (>= (.k i) A-FLD)))) (= (.len (.args i)) 0))
+        ((and (not (in-loop vc-l (at lo-seq (at df-num v)))) (or (is-pure i) (and (is-load i) (or jm-safe (and (>= (.k i) A-FLD) (is-good i))))) (= (.len (.args i)) 0))
          (def a (outer-at (.a i) t)) (def b (outer-at (.b i) t)) (def c (outer-at (.c i) t))
          (when (or (and (>= (.a i) 0) (< a 0)) (and (>= (.b i) 0) (< b 0)) (and (>= (.c i) 0) (< c 0))) (return -1))
          (def n (Ins :op (.op i) :d (vn-reg (at (.cls vn-f) v)) :a a :b b :c c :n (.n i) :w (.w i) :k (.k i) :args g-noints))

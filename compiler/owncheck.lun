@@ -34,7 +34,7 @@
 (var oc-wide (new (Vec i64)))                              ; registers that more than one block uses
 
 (defn oc-class [k i64] -> i64                              ; the number of an alias class
-  (if (< k A-FLD) (- k A-FIX) (+ (at oc-base (/ (- k A-FLD) 1024)) (% (- k A-FLD) 1024))))
+  (if (< k A-FLD) (if (is-fixed k) 0 (- k A-FIX)) (+ (at oc-base (/ (- k A-FLD) 1024)) (% (- k A-FLD) 1024))))
 (defn oc-report [msg str]
   (when (and oc-last (= oc-bad ""))
     (set! oc-bad (str msg " in " (.name (at m-syms (.sym oc-f))) ", block b" oc-b ": " (show-ins oc-f oc-i)))))

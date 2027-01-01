@@ -20,10 +20,12 @@
   (def barriers (new (Vec Ins)))
   (def next (new (Vec i64)))
   (def leave (new (Vec i64)))                              ; blocks from which the loop can end or repeat
+  (var calls false)                                        ; a call can end the program, so what comes after it is not sure to run
   (for [bi 0 (.len body)]
     (def bl (bk f (at body bi)))
     (for [k 0 (.len (.code bl))]
       (def x (at (.code bl) k))
+      (when (is-real-call bl k) (set! calls true))
       (cond ((is-store x) (.push stores x))
             ((or (= (.op x) M-COPY) (= (.op x) M-FILL)) (.push barriers x))
             ((and (is-barrier x) (or (not (is-call (.op x))) (is-real-call bl k))) (.push barriers x))
@@ -36,7 +38,7 @@
   (for [i 0 (.len lo-seq)]
     (def b (at lo-seq i))
     (def here (in-loop l b))
-    (var ok (if here true (and (< i head) (dominates i head))))
+    (var ok (if here (not calls) (and (< i head) (dominates i head))))
     (when here (for [j 0 (.len leave)] (unless (dominates i (at leave j)) (set! ok false))))
     (set! (at always i) ok)
     (when ok
@@ -64,9 +66,9 @@
           (for [j 0 (.len ra-read)] (when (in-loop l (at lo-seq (at df-num (at ra-read j)))) (set! ok false))))
         (when (and ok (is-load x))
           (def mine (is-private (root-of (.a x))))
-          (def safe (or (at always i) (and (= (.op x) M-LD) (or (= (made-by (.a x)) M-ADR) (and (or (= (.k x) A-FIX) (>= (.k x) A-FLD)) (or (= (at hs-base (.a x)) l) (!= (at hs-test (.a x)) l)))))))
-          (when (or (not safe) (and (!= (.k x) A-FIX) (> (.len barriers) (if mine 8 0)))) (set! ok false))
-          (for [j 0 (.len barriers)] (when (and ok (!= (.k x) A-FIX) (changes (at barriers j) x)) (set! ok false)))
+          (def safe (or (at always i) (and (= (.op x) M-LD) (or (= (made-by (.a x)) M-ADR) (and (or (is-fixed (.k x)) (>= (.k x) A-FLD)) (or (= (at hs-base (.a x)) l) (and (!= (at hs-test (.a x)) l) (is-good x))))))))
+          (when (or (not safe) (and (not (is-fixed (.k x))) (> (.len barriers) (if mine 8 0)))) (set! ok false))
+          (for [j 0 (.len barriers)] (when (and ok (not (is-fixed (.k x))) (changes (at barriers j) x)) (set! ok false)))
           (for [j 0 (.len stores)] (when (and ok (may-touch (at stores j) x)) (set! ok false))))
         (if ok
             (do (.push moved x) (set! (at df-num (.d x)) pn))

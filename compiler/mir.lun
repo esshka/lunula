@@ -57,6 +57,8 @@
 ;; Alias classes: accesses with different classes never touch the same memory, except that
 ;; A-ANY touches all and A-HDR touches every field. A new object is filled with A-HDR.
 (def A-FIX -1)                                            ; closures and enums: never changed after they are made
+(def A-CAP -3)                                            ; the same for what a closure captured, which is there without a test of a tag
+(defn is-fixed [k i64] -> bool (or (= k A-FIX) (= k A-CAP)))
 (def A-CNT -2)                                            ; the number of owners: see release.lun
 (def A-ANY 0) (def A-HDR 1) (def A-EL 2) (def A-FLD 3)    ; the fields: see fld in lower.lun
 

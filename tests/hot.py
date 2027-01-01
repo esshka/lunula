@@ -56,6 +56,8 @@ a.edit(BASE.replace('(defn helper [x i64] -> i64 (* x 10))', '(defn helper [x i6
 a.want(r'helper changed how it is used', since=0)
 case('new functions, generics and enums can be added')
 a.edit(BASE.replace('(defn label [] -> str (str "one" (at NAMES 0)))', '(defenum Mood Good (Bad i64)) (defn (twice T) [x T] -> (Vec T) [x x]) (defn label [] -> str (match (Bad (.len (twice 1.5))) (Good "g") ((Bad k) (str "mood" k))))'), r'^mood2')
+case('a type whose values can be null from now on restarts: old code reads them without a test')
+a.w(BASE.replace('(defn step', '(defn none [] -> State (as State (raw/null)))\n(defn step')); a.want(r'State has a new layout; restarting'); a.want(r'^start'); a.want(r'^oneann n=10 log=1')
 case('a changed struct layout restarts instead of misreading memory')
 a.w(BASE.replace('[n i64, log (Vec str)]', '[pad i64, n i64, log (Vec str)]').replace('(State 0 ', '(State 7 0 ')); a.want(r'State has a new layout; restarting'); a.want(r'^start'); a.want(r'^oneann n=10 log=1')
 a.w(BASE.replace('(defn step', '(def none (new (Weak State)))\n(defn look [] -> bool (.some? (.get (weak st))))\n(defn step')); a.want(r'State has a new layout; restarting'); a.want(r'^start'); a.want(r'^oneann n=10 log=1')

@@ -3,7 +3,7 @@
 
 A third build replaces some calls with an effect whose handler makes the same call: the output
 must not change. Half of the programs use --checked-arith. Every second program comes from fuzz.py: containers with several names, which test
-what the optimizer knows about memory. If LLVM with and without optimization does not agree with
+what the optimizer knows about memory. The other half also has loops with a `match` on an enum from outside of the loop. If LLVM with and without optimization does not agree with
 itself, LLVM without optimization is right: program 246 of seed 22 shows such an error of LLVM 21 and 23. Usage: python3 tests/backends.py [count] [seed]
 """
 import os, random, subprocess, sys, tempfile
@@ -83,12 +83,56 @@ class G:
             s.fns.append((f'g{i} {r.randint(0, 40)}', ps, t))
         return src
 
+GUARDED = '''(defstruct P [x i64, y i64, v (Vec i64)])
+(defstruct R [x i64, y i64])
+(defenum E (A P) (B i64 P P) (C (Option P)) (D i64 i64 i64 i64 P) (F f64) N)
+(defstruct H [e E, o (Option P), n i64])
+(defn mk [n i64] -> P (P n (* n 3) [n]))
+(defn show-p [p P] (print p.x " " p.y " " (.len p.v) " "))
+(defn show-e [e E] (match e ((A p) (show-p p)) ((B k p q) (show-p p) (show-p q)) ((C o) (match o ((Some p) (show-p p)) (None (print "- ")))) ((D a b c d p) (show-p p)) ((F f) (print f " ")) (N (print "N "))))
+'''
+def guarded(r):
+    """loops that match on an enum from outside of the loop, or look at an address that can be null; returns functions and calls"""
+    num = lambda: r.choice(['i', 's', 'k', 'h.n', str(r.randint(0, 9))])
+    def act(ps, d=0):                                      # one statement in an arm that has the structs ps
+        p = r.choice(ps) if ps else None; k = r.random()
+        if p and k < .35: return f'(+= s {p}.{r.choice("xy")})'
+        if p and k < .6: return f'(set! {p}.{r.choice("xy")} (bit-and (+ {p}.{r.choice("xy")} {num()}) 1023))'
+        if p and p not in 'wy' and k < .7: return f'(when (< (.len {p}.v) 9) (.push {p}.v {num()}))'
+        if p and p not in 'wy' and k < .78: return f'(+= s (.len {p}.v))'
+        if k < .84 and d < 2: return f'(when {test()} {act(ps, d + 1)})'
+        if k < .9 and d < 1: return f'(for [j 0 {r.randint(1, 4)}] {act(ps, 2)})'
+        return r.choice(['(+= s 1)', '(inc! h.n)', f'(+= s {num()})', f'(when {test()} (break))' if d < 2 else '(+= s 2)'])
+    test = lambda: r.choice(['(> i 2)', '(= (bit-and i 1) 0)', '(< s 50)', '(!= i k)', f'(> h.n {r.randint(0, 9)})'])
+    opt = lambda o, d=0: f'(match {o} ((Some t) {act(["t"], 1)}) (None {act([], 1)}))'
+    def arms(e):
+        return (f'(match {e} ((A a) {act(["a"])} {act(["a"])}) ((B n a b) {act(["a", "b"])} (+= s n) {act(["a", "b"])}) ((C o) {opt("o")}) '
+                f'((D m n o q a) (+= s (+ m q)) {act(["a"])}) ((F f) (when (> f 1.0) (+= s 3))) (N {act([])}))')
+    def raw(): return f'(when {r.choice(["has", "(!= z (raw/null))", "told"])} {act([r.choice("wy")])})'
+    out, calls = [], []
+    for j in range(3):
+        body = ' '.join(r.choice([lambda: arms('e'), lambda: arms('e'), lambda: arms('h.e'), lambda: opt('h.o'), raw, raw,
+                                  lambda: '(match oo ((Some o) (match o ((Some t) (+= s t.x)) (None (+= s 5)))) (None (+= s 7)))',
+                                  lambda: f'(when {test()} {arms("e")})'])() for _ in range(r.randint(1, 3)))
+        loop = f'(for [i {r.choice(["0", "0", "k"])} n] (when (> s 100000) (set! s (bit-and s 1023))) {body})'
+        if r.random() < .3: loop = f'(for [u 0 {r.randint(1, 3)}] {loop})'
+        out.append(f'(defn m{j} [e E, h H, oo (Option (Option P)), z Ptr, y R, told bool, k i64, n i64, again bool] -> i64 (when again (return (m{j} e h oo z y told k n false))) '
+                   f'(def w (as R z)) (def has (!= z (raw/null))) (var s 0) {loop} s)\n')
+        for _ in range(6):
+            e = lambda: r.choice(['N', 'N', '(A p)', '(B 2 p (mk 4))', '(B 3 p p)', '(C None)', '(C (Some p))', '(D 1 2 3 4 p)', '(F 1.5)'])
+            z = r.choice([0, 0, 1]); o = lambda: r.choice(['None', '(Some p)'])
+            calls.append(f'(do (def p (mk {r.randint(0, 9)})) (def w (R 1 2)) (def e {e()}) (def h (H {r.choice(["e", e()])} {o()} {r.randint(0, 5)})) '
+                         f'(print (m{j} e h {r.choice(["None", "(Some None)", "(Some (Some p))"])} {"(as Ptr w) w" if z else "(raw/null) (as R (raw/null))"} {"true" if z else "false"} {r.randint(0, 3)} {r.choice([0, 1, 2, 5, 12])} true) " ") '
+                         '(show-e e) (show-e h.e) (show-p p) (println w.x " " w.y " " h.n))')
+    return GUARDED + ''.join(out), calls
+
 def program(i, effects):
     r = random.Random(SEED * 1000003 + i)
     if i % 2: return fuzz.source(r)
     g = G(r); src = ''.join(g.fn(j) for j in range(r.randint(2, 6))); lines = []
     for n, ps, t in g.fns:
         for _ in range(3): lines.append(f'(println ({n} {" ".join(g.lit(p) for p in ps)}))')
+    extra, calls = guarded(random.Random(SEED * 1000003 + i + 500009)); src += extra; lines = calls + lines
     ops = '(ask-i [a i64, b i64] -> i64)', '(ask-f [a f64, n i64] -> f64)'
     work = 'defn work [] ' + ' '.join(lines) + ' (println (at vv 0) " " (at vv 3) " " (at vv 7))'
     head = '(use std/effect [defeffect handle resume])\n(def vv [1 2 3 4 5 6 7 8])\n'

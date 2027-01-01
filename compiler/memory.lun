@@ -22,6 +22,29 @@
   (or (and (<= op M-ADR) (>= op M-INT)) (and (>= op M-BIN) (<= op M-PADD) (not (and (= op M-UN) (= (.n i) U-FENCE))))
       (and (>= op M-PICK) (<= op M-V))))
 
+;; --- addresses that are surely good -------------------------------------------------------------------
+;; A pass can do the read i earlier, or on a path that did not do it, only if its address is good there. It is, if it has the
+;; type of a struct or an enum, with two exceptions: the program can make a null value of some types (see holds.lun), and a
+;; global is null while its own first value is calculated. What is inside an enum is good only after the test of the tag.
+(var gd-seen (new (Vec i64)))
+(defn is-good [i Ins] -> bool                              ; i can be a store too
+  (when (if (= (.k i) A-FIX) (or hd-null-enum (!= (.n i) 0)) (and (>= (.k i) A-FLD) (bit-has hd-null (/ (- (.k i) A-FLD) 1024)))) (return false))
+  (.clear gd-seen)
+  (.push gd-seen (rep (.a i)))
+  (var k 0)
+  (while (< k (.len gd-seen))
+    (def x (at vn-def (at gd-seen k)))
+    (def op (.op x))
+    (when (or (and (= op M-LD) (= (.k x) A-ANY)) (> k 60)) (return false))
+    (when (= op M-PADD) (.push gd-seen (rep (.a x))))
+    (when (is-merge op)
+      (for [j 0 (.len (.args x))]
+        (when (or (= op M-PICK) (= (% j 2) 1))
+          (def a (rep (at (.args x) j)))
+          (unless (has-i gd-seen a) (.push gd-seen a)))))
+    (inc! k))
+  true)
+
 ;; --- fresh memory ----------------------------------------------------------------------------------
 ;; What malloc returned is different from every other object. If its address stays in this function,
 ;; a call can change it only if the call gets the address.
@@ -206,7 +229,7 @@
   (and (not (at fr-out x)) (or (not (at fr-kept x)) (not (maybe-kept y 4)))))
 
 (defn same-class [a i64, b i64] -> bool                    ; can fields of these alias classes be the same memory?
-  (cond ((or (= a A-FIX) (= b A-FIX)) false)
+  (cond ((or (is-fixed a) (is-fixed b)) false)
         ((or (= a A-ANY) (= b A-ANY) (= a b)) true)
         ((= a A-HDR) (>= b A-FLD))
         ((= b A-HDR) (>= a A-FLD))
@@ -255,7 +278,7 @@
   -1)
 (defn same-read [a Ins, b Ins] -> bool                     ; what a gave is what b would read; fields are first written with A-HDR
   (and (= (.op a) (.op b)) (= (rep (.a a)) (.a b)) (= (rep (.b a)) (.b b)) (= (.n a) (.n b)) (= (.w a) (.w b))
-       (or (= (.k a) (.k b)) (and (= (.k a) A-HDR) (or (= (.k b) A-FIX) (>= (.k b) A-FLD))) (and (= (.k a) A-EL) (= (.k b) A-CNT)))
+       (or (= (.k a) (.k b)) (and (= (.k a) A-HDR) (or (is-fixed (.k b)) (>= (.k b) A-FLD))) (and (= (.k a) A-EL) (= (.k b) A-CNT)))
        (= (at (.cls vn-f) (.d a)) (at (.cls vn-f) (.d b)))))
 (defn forget-store [s Ins]
   (var n 0)
@@ -268,7 +291,7 @@
 (defn forget-shared [i Ins]                                ; after the call i: only objects that it cannot reach stay known
   (unless fr-some
     (var n 0)
-    (for [j 0 (.len av)] (def e (at av j)) (when (= (.k e) A-FIX) (set! (at av n) e) (inc! n)))
+    (for [j 0 (.len av)] (def e (at av j)) (when (is-fixed (.k e)) (set! (at av n) e) (inc! n)))
     (.truncate av n)
     (return))
   (inc! met-now)
@@ -288,7 +311,7 @@
   (for [j 0 (.len av)]
     (def e (at av j))
     (def r (root-of (.a e)))
-    (when (or (= (.k e) A-FIX) (and (is-private r) (not (met r)) (not (and any (at fr-kept r))))) (set! (at av n) e) (inc! n)))
+    (when (or (is-fixed (.k e)) (and (is-private r) (not (met r)) (not (and any (at fr-kept r))))) (set! (at av n) e) (inc! n)))
   (.truncate av n))
 (defn remember [i Ins]
   (when (> (.len av) 200)
@@ -355,7 +378,7 @@
         (def p (at ps j))
         (var v (held-in (at av-end p) e))
         ;; a rare path that lost a field, for example after an array grew, reads it again
-        (when (and (< v 0) (= (.op e) M-LD) (or (= (.k e) A-HDR) (>= (.k e) A-FLD)) (.cold (bk f p)) (not (.cold (bk f b))) (< mm-new 12)
+        (when (and (< v 0) (= (.op e) M-LD) (or (= (.k e) A-HDR) (>= (.k e) A-FLD)) (.cold (bk f p)) (not (.cold (bk f b))) (< mm-new 12) (is-good e)
                    (= (.op (block-end (bk f p))) M-JMP))
           (set! v (vn-reg (at (.cls f) (.d e))))
           (def rd (Ins :op (.op e) :d v :a (rep (.a e)) :b -1 :c -1 :n (.n e) :w (.w e) :k (.k e) :args g-noints))

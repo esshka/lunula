@@ -38,7 +38,7 @@
 ;; Without this, LLVM reloads every field after each store to any field.
 (defn tbaa [k i64] -> str
   (when (or (= k A-ANY) (= k A-CNT)) (return ""))
-  (when (or (= k A-HDR) (= k A-FIX)) (return ", !tbaa !3"))
+  (when (or (= k A-HDR) (is-fixed k)) (return ", !tbaa !3"))
   (when (= k A-EL) (return ", !tbaa !4"))
   (def i (- k A-FLD))
   (def id (+ 6 (* i 2)))

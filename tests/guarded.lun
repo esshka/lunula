@@ -1,0 +1,78 @@
+;; guarded.lun — reads that only happen after a test: what is inside an enum, and a global that has no value yet.
+;; A pass of the optimizer that does such a read in front of the test makes these programs crash. See also nulls.lun.
+
+(defstruct P [x i64, y i64])
+(defenum Shape (Circle P) (Rect i64 P P) (Tri i64 i64 i64 P) (Num i64) Dot)
+(defstruct Log [v (Vec i64), n i64])
+(defstruct Job [log (Option Log), missed i64])
+
+(defn one [e (Option P), n i64] -> i64
+  (var s 0)
+  (for [i 0 n] (match e ((Some p) (+= s p.x)) (None (+= s 1))))
+  s)
+(deftest "an option from outside the loop"
+  (assert= (one None 10) 10)
+  (assert= (one (Some (P 1 2)) 10) 10))
+
+(defn area [e Shape, n i64] -> i64
+  (var s 0)
+  (for [i 0 n]
+    (match e
+      ((Circle p) (+= s p.x))
+      ((Rect k a b) (+= s (+ k (* a.x b.y))))
+      ((Tri a b c p) (+= p.y (+ a b c i)))
+      ((Num k) (+= s k))
+      (Dot (+= s 1))))
+  s)
+(deftest "an enum with several payloads"
+  (def t (P 1 2))
+  (assert= (area (Circle (P 3 4)) 10) 30)
+  (assert= (area (Rect 1 (P 2 3) (P 4 5)) 10) 110)
+  (assert= (area (Tri 1 2 3 t) 10) 0)
+  (assert= t.y 107)
+  (assert= (area (Num 123456789) 10) 1234567890)
+  (assert= (area Dot 10) 10))
+
+(defn work [j Job, n i64] -> i64
+  (var s 0)
+  (for [i 0 n]
+    (when (> i 2) (+= s i))
+    (match j.log ((Some l) (.push l.v i) (+= l.n i)) (None (+= j.missed 1))))
+  s)
+(defn sum-log [j Job, n i64] -> i64 (var s 0) (for [i 0 n] (match j.log ((Some l) (+= s l.n)) (None (+= s 2)))) s)
+(deftest "an enum in a field"
+  (def none (Job None 0)) (def some (Job (Some (Log (new (Vec i64)) 0)) 0))
+  (assert= (work none 10) 42)
+  (assert= none.missed 10)
+  (assert= (sum-log none 10) 20)
+  (assert= (work some 10) 42)
+  (assert= (sum-log some 10) 450)
+  (match some.log ((Some l) (assert= (.len l.v) 10)) (None (assert false))))
+
+(defn deep [e (Option (Option P)), n i64] -> i64
+  (var s 0)
+  (for [i 0 n] (match e ((Some q) (match q ((Some p) (+= s p.x)) (None (+= s 100)))) (None (+= s 1))))
+  s)
+(deftest "an option in an option"
+  (assert= (deep None 10) 10)
+  (assert= (deep (Some None) 10) 1000)
+  (assert= (deep (Some (Some (P 7 2))) 10) 70))
+
+;; `when-ready` calls itself one time, so it is not copied to a place where the address is known.
+(var ready false)
+(defn when-ready [n i64, again bool] -> i64
+  (when again (return (when-ready n false)))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when ready (+= s early.x)))
+  s)
+(defn make-early [] -> P (P (when-ready 10 true) 2))
+(var early (make-early))                                   ; null until this call ends
+(deftest "a global that its own first value looks at"
+  (set! ready true)
+  (assert= early.x 45)
+  (assert= (when-ready 10 true) 495))
+
+(defn main []                                              ; the group `wasm` compares this with the native program
+  (println (one None 10) " " (one (Some (P 1 2)) 10))
+  (println (area Dot 10) " " (area (Num 7) 10) " " (area (Rect 1 (P 2 3) (P 4 5)) 10))
+  (println (deep None 10) " " (deep (Some None) 10) " " (deep (Some (Some (P 7 2))) 10)))

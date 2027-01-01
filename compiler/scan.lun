@@ -37,7 +37,7 @@
       (when (has-i ra-read from) (return (again f i c from)))))
   (again f i c from))
 (defn again [f MFn, i Ins, c i64, from i64] -> i64         ; make a constant or the field of a struct one more time
-  (def field (and (= (.op i) M-LD) (>= (.k i) A-FLD)))
+  (def field (and (= (.op i) M-LD) (>= (.k i) A-FLD) (is-good i)))
   (unless (or field (= (.op i) M-INT) (= (.op i) M-FLT)) (return -1))
   (def a (if field (early f (.a i) c from) -1))
   (when (and field (< a 0)) (return -1))

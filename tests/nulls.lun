@@ -1,0 +1,121 @@
+;; nulls.lun — reads behind an address that can be null, with the test in a loop or in front of it. They are not in
+;; guarded.lun, because the optimizer is careful with each type that the program makes from an address.
+
+(defstruct P [x i64, y i64])
+
+;; The functions below call themselves one time, so they are not copied to a place where the address is known.
+(defn tested-inside [q Ptr, n i64, again bool] -> i64
+  (when again (return (tested-inside q n false)))
+  (def p (as P q))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when (!= q (raw/null)) (+= s p.x) (+= p.x 1)))
+  s)
+(defn tested-before [q Ptr, n i64, again bool] -> i64
+  (when again (return (tested-before q n false)))
+  (def p (as P q))
+  (def has (!= q (raw/null)))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (+= s p.x)))
+  s)
+(defn told [q Ptr, has bool, n i64, again bool] -> i64
+  (when again (return (told q has n false)))
+  (def p (as P q))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (+= p.x i)))
+  s)
+(defn told-enum [q Ptr, has bool, n i64, again bool] -> i64
+  (when again (return (told-enum q has n false)))
+  (def e (as (Option i64) q))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (match e ((Some x) (+= s x)) (None (+= s 7)))))
+  s)
+(defn two-ways [q Ptr, n i64, again bool] -> i64           ; memory.lun: the way with the slow call reads the field again
+  (when again (return (two-ways q n false)))
+  (def p (as P q))
+  (def v (new (Vec i64)))
+  (var s 0)
+  (for [i 0 n]
+    (if (!= q (raw/null)) (+= s p.x) (.push v i))
+    (when (!= q (raw/null)) (+= s (* 3 p.x))))
+  (+ s (.len v)))
+(deftest "an address that can be null"
+  (def none (raw/null)) (def p (P 1 2)) (def q (as Ptr p)) (def o (Some 5))
+  (assert= (tested-inside none 10 true) 45)
+  (assert= (tested-inside q 10 true) 100)
+  (assert= (tested-before none 10 true) 45)
+  (assert= (tested-before q 10 true) 155)
+  (assert= (told none false 10 true) 45)
+  (assert= (told q true 10 true) 45)
+  (assert= p.x 56)
+  (assert= (told-enum none false 10 true) 45)
+  (assert= (told-enum (as Ptr o) true 10 true) 95)
+  (assert= (two-ways none 10 true) 10)
+  (assert= (two-ways q 10 true) 2240))
+
+;; The same, if the function gets the struct and cannot see that it was made from an address.
+(defstruct Q [x i64, y i64])                               ; no `as` in this file makes one: it is only read from raw memory
+(defn given [p P, n i64, again bool] -> i64
+  (when again (return (given p n false)))
+  (def has (!= (as Ptr p) (raw/null)))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (+= s p.x)))
+  s)
+(defn given-told [p P, has bool, n i64, again bool] -> i64
+  (when again (return (given-told p has n false)))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (+= p.x i) (+= s p.y)))
+  s)
+(defn found [slot Ptr, has bool, n i64, again bool] -> i64
+  (when again (return (found slot has n false)))
+  (def p (raw/load Q slot 0))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (+= s p.x)))
+  s)
+(defn enum-told [e (Option i64), has bool, n i64, again bool] -> i64
+  (when again (return (enum-told e has n false)))
+  (var s 0)
+  (for [i 0 n] (+= s i) (when has (match e ((Some x) (+= s x)) (None (+= s 7)))))
+  s)
+(deftest "a struct or an enum that is null"
+  (def p (P 1 2)) (def q (Q 3 4)) (def slots [0 (as i64 (as Ptr q))])
+  (assert= (given (as P (raw/null)) 10 true) 45)
+  (assert= (given p 10 true) 55)
+  (assert= (given-told (as P (raw/null)) false 10 true) 45)
+  (assert= (given-told p true 10 true) 65)
+  (assert= p.x 46)
+  (assert= (found (.data slots) false 10 true) 45)
+  (assert= (found (raw/add (.data slots) 8) true 10 true) 75)
+  (assert= q.y 4)
+  (assert= (enum-told (as (Option i64) (raw/null)) false 10 true) 45)
+  (assert= (enum-told (Some 2) true 10 true) 65))
+
+(defstruct Row [v (Vec f64), low i64])
+(defn add-rows [q Ptr, c (Vec f64), b (Vec f64), n i64, has bool, again bool] ; jam.lun
+  (when again (add-rows q c b n has false) (return))
+  (def p (as Row q))
+  (for [k 0 n]
+    (when has
+      (def z (at p.v k))
+      (for [j 0 n] (set! (at c j) (+ (at c j) (* z (at b (+ (* k n) j)))))))))
+(defn first-above [q Ptr, v (Vec i64), from i64, e i64, again bool] -> i64 ; scan.lun
+  (when again (return (first-above q v from e false)))
+  (def p (as Row q))
+  (var i (+ from (bit-and e 1)))
+  (when (and (>= i 0) (< e (.len v))) (while (and (<= i e) (< (at v i) p.low)) (inc! i)))
+  i)
+(deftest "the same in nested loops and in a search"
+  (def c (new (Vec f64))) (def b (new (Vec f64))) (def v (new (Vec i64)))
+  (for [i 0 16] (.push c 0.0))
+  (for [i 0 256] (.push b (as f64 i)))
+  (for [i 0 100] (.push v i))
+  (def r (Row b 50))
+  (add-rows (raw/null) c b 16 false true)
+  (assert= (at c 3) 0.0)
+  (add-rows (as Ptr r) c b 16 true true)
+  (assert= (at c 3) 20200.0)
+  (assert= (first-above (raw/null) v 0 -2 true) 0)
+  (assert= (first-above (as Ptr r) v 0 99 true) 50))
+
+(defn main []                                              ; the group `wasm` compares this with the native program
+  (println (tested-inside (raw/null) 10 true) " " (tested-before (raw/null) 10 true) " " (two-ways (raw/null) 10 true))
+  (println (given (as P (raw/null)) 10 true) " " (given-told (as P (raw/null)) false 10 true)))

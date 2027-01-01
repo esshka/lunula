@@ -10,6 +10,7 @@ def no_calls(err):
     """what a program prints without the calls; for tests that compare our own backend with LLVM"""
     return re.sub(r'(?m)^  (at .+ in .+|\.\.\.)\n', '', err)
 
+STEPS = ' '.join(f'(+= s (* (bit-xor k {i}) (+ s {3 * i + 1})))' for i in range(1, 14))
 SRC = '''(use std/effect [defeffect handle resume])
 (use std/sort)
 (defeffect Gen (yield [x i64] -> i64))
@@ -50,6 +51,16 @@ SRC = '''(use std/effect [defeffect handle resume])
   (.push v 1000) (.clear v)
   (for [i 0 n] (.push v i))
   (seek v [1 2 3] (- n 12)))
+(defstruct Pair [x i64, y i64])
+(defn sure [q Ptr, k i64] -> i64                           ; too large to be copied, and it writes nothing
+  (var s k) ''' + STEPS + '''
+  (assert (!= q (raw/null)))
+  s)
+(defn look [q Ptr, n i64] -> i64                           ; the read of p.x must stay behind the call
+  (def p (as Pair q))
+  (var s 0)
+  (for [i 0 n] (+= s (sure q i)) (+= s p.x))
+  s)
 (var wrong (fn [a i64, b i64] -> bool (> (div a 0) b)))
 (defn main []
   (def w (sys/arg 1))
@@ -68,6 +79,8 @@ SRC = '''(use std/effect [defeffect handle resume])
     ((= w "fiber") (echo))
     ((= w "nest") (nest))
     ((= w "clause") (clause))
+    ((= w "null") (println (look (raw/null) 3)))
+    ((= w "sure") (println (sure (as Ptr w) 3)))
     (else (println "fine"))))
 '''
 def at(text, fn):                                          # the only place of `text` in the program
@@ -82,7 +95,7 @@ CASES = {
     'big': stop(GET, 'index 3 is out of bounds for length 1') + [at('(get [s] n)', 'big'), at('(big 3)', 'main')],
     'div': DIV + [at('(div 1 0)', 'main')],
     # what is released at the end of a block has the place of the block
-    'assert': ['p.lun:5: assertion failed: (= (.len self.v) 0)', at('(assert', 'Box.drop'), at('(defn kept', 'kept'), at('(kept)', 'main')],
+    'assert': ['p.lun:5: assertion failed: (= (.len self.v) 0)', at('(assert (= (.len self.v)', 'Box.drop'), at('(defn kept', 'kept'), at('(kept)', 'main')],
     'panic': ['panic: no', STOP, at('(stop "no")', 'main')],
     'closure': DIV + [at('(div x (- x 3))', 'main:fn'), at('(f x))', 'twice<i64>'), at('(twice (fn', 'main')],
     'std': DIV + [at('(div a 0)', 'init:main/wrong:fn'), 'STD/sort.lun in sort/by<i64>', at('(sort/by', 'main')],
@@ -92,6 +105,7 @@ CASES = {
     'become': DIV + [at('(skip 0)', 'main')],
     'fiber': ECHO + [at('(echo))\n    ((= w "nest")', 'main')],
     'nest': ECHO + [at('(echo) (yield', 'nest:fn'), START, RUN, at('(handle (echo)', 'nest'), at('(nest)', 'main')],
+    'null': [at('(assert (!= q', '').rsplit(':', 1)[0] + ': assertion failed: (!= q (raw/null))', at('(assert (!= q', 'sure'), at('(sure q i)', 'look'), at('(look (raw/null) 3)', 'main')],
     'clause': ['panic: in a clause', STOP, at('(stop "in a clause")', 'clause:fn'), RUN, at('(handle (gen 5) (yield [x] k (stop', 'clause'), at('(clause)', 'main')],
 }
 TESTS = '''(defn half [n i64] -> i64 (assert (= (% n 2) 0)) (/ n 2))

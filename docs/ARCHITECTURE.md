@@ -104,7 +104,8 @@ directions. A pass that changes loops makes a plan in SSA form, then changes pla
 
 **Rules.** The result is the same bit for bit: no pass changes the order of `f64` operations. A fast loop never replaces the old one: it
 comes in front of it, behind a test that no index leaves its array and that no arrays overlap. So a program that stops with an error
-does it at the same place, with the same message. If a pass is not sure, it changes nothing.
+does it at the same place, with the same message. If a pass is not sure, it changes nothing. A pass can read a field or the tag of an enum on a path
+that did not read it only if `is-good` in `memory.lun` accepts the read. What is inside an enum is read only after the test of its tag.
 
 ## The calls after an error
 
@@ -179,7 +180,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `derive` | what `std/derive` writes, with each target; what it must refuse; `fields` in macros |
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
-| `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; random loops, and random objects with several names, that must do the same as with LLVM |
+| `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; reads that only happen after a test; random loops, and random objects with several names, that must do the same as with LLVM |
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |

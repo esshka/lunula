@@ -191,7 +191,7 @@
         (for [k 0 (.len code)]
           (def i (at code k))
           (when (and (= (.op i) M-LD) (or (= (.k i) A-HDR) (>= (.k i) A-FLD)) (< (.len phis) 40)
-                     (not (.cold (bk f (at body bi)))) (dominates (at df-num (.a i)) (num-of p)))
+                     (not (.cold (bk f (at body bi)))) (dominates (at df-num (.a i)) (num-of p)) (is-good i))
             (var ok true)
             (for [j 0 (.len seen)] (when (same-read (at seen j) i) (set! ok false)))
             (.push seen i)
