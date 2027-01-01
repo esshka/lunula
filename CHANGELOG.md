@@ -6,10 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.0] - 2027-01-01
+
+Capabilities are stricter, and `=` compares structs. In all versions up to 0.6.1, a function `:with [pure]` could reach files and programs in five
+ways. **If you use `:with` or `lunula audit` to trust code, check it again with this version.** If you come from 0.6.1:
+
+- A function with a limit in `:with` is refused if it gives `handle` or `resume` a function or a continuation that comes from outside. Make it in
+  the same function, or remove `:with`.
+- It is also refused if it uses `handle`, and a closure somewhere in the program holds a value whose `drop` needs a capability. Add this capability.
+- A function that the body of a `handle` gives back needs a handler of its own where it runs: call it inside the `handle`, or do not use the effect in it.
+- Your macros do not see the `comptime` helpers of the library. Write your own.
+
 ### Added
 
 - `=` and `!=` compare structs and enums that have the method `=`, for example from `derive`. So `assert=` works for them too. Without the method,
   the error says how to get it.
+
+### Changed
+
+- The home page tells the language in eight short chapters, and each one has a program to look at or to change. In three of them the compiler runs in the page:
+  proofs, capabilities, and the moment when a value is released.
 
 ### Fixed
 

@@ -178,7 +178,7 @@ These programs are small, and a large program can give a different result.
 
 ## Status
 
-Lunula is at version 0.6. The language can still change. Know these limits before you use it:
+Lunula is at version 0.7. The language can still change. Know these limits before you use it:
 
 - Values that own each other in a circle are never released, as with `Rc` in Rust. Use a `weak` reference for the way back.
 - Programs are single-threaded.

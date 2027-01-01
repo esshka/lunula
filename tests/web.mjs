@@ -7,6 +7,7 @@ import { Lunula } from '../web/lunula.js';
 import { FORMS, around, complete, forms, highlight, indent, tokens } from '../web/syntax.js';
 import { lessons } from '../web/lesson.js';
 import { demos, speed } from '../web/demos.js';
+import { CAPS, NAMES, acts, after, effects, macros, memory, numbers, promised, promises, refusal, tools } from '../web/chapters.js';
 
 const L = resolve('bin/lunula'), read = f => readFileSync(f, 'utf8'), dir = mkdtempSync(join(tmpdir(), 'lunula-web-'));
 const module = new WebAssembly.Module(readFileSync(process.argv[2])), web = new Lunula(module);
@@ -118,7 +119,29 @@ for (const { name, bad, good, code, out } of demos) {
   same(here(good, 'run').out, out.trimEnd(), `home page, ${name}, after the change`);
 }
 same(`${native(read('web/logo.lun'), 'run')}\n`, read('web/home/logo.svg'), 'web/logo.lun draws web/home/logo.svg');
-same(Object.entries(speed).map(([p, [a, b]]) => `${p} ${a} ${b}`), [...read('README.md').matchAll(/^\| `(\w+)` \|[^|]*\| (\d+) ms \| (\d+) ms/gm)].map(m => m.slice(1).join(' ')), 'the home page has the times of README.md');
+same(Object.entries(speed).map(([p, row]) => `${p} ${row.join(' ')}`), [...read('README.md').matchAll(/^\| `(\w+)` \|[^|]*\| (\d+) ms \| (\d+) ms \| ([\d.]+) \|/gm)].map(m => m.slice(1).join(' ')), 'the home page has the times of README.md');
+same(Object.values(speed).filter(([ours, rust]) => ours < rust).length, 12, 'home page: 12 of 12');
+for (const caps of [[], ...CAPS.map(c => [c]), CAPS]) {
+  const { out } = here(promised(caps), 'verify');
+  same(promises.map(p => refusal(out, p.name) ?? null), promises.map(p => caps.includes(p.needs) ? null : p.needs), `home page, capabilities [${caps}]`);
+}
+same(here(memory([]), 'run').out, 'end of main, with bob\nreleased ann\nreleased bob\nreleased cat', 'home page, memory');
+same(here(memory(['replace', 'pop', 'add', 'clear']), 'run').out, 'released ann\nreleased cat\nreleased eve\nreleased dan\nend of main, with bob\nreleased bob', 'home page, memory after four buttons');
+same(after(Object.keys(acts)).used < NAMES.length, true, 'home page, each button works one time');
+const app = s => s.replaceAll('app.lun', 'main.lun').replace(/^  at .+ in .+\n?/gm, '').trimEnd();   // `native` shows no calls
+for (const { name, code, out } of effects) same(native(code, 'run'), out, `home page, effects, ${name}`);
+const plain = s => s.replace(/__\d+/g, '').replace(/\s+/g, ' ').replace(/ \)/g, ')');                // without line breaks and the numbers of new names
+for (const { name, code, out } of macros) same(plain(native(code, 'expand')), plain(out), `home page, macros, ${name}`);
+for (const { name, code, out } of tools) {
+  if (name === 'watch') same(native(code, 'check'), native('(defn main [])', 'check'), 'home page, lunula watch');    // tests/hot.py runs it
+  else same(native(code, name), app(out), `home page, lunula ${name}`);
+}
+const proofs = lun('bench').flatMap(f => [...spawnSync(L, ['verify', f], { encoding: 'utf8' }).stdout.matchAll(/elided=(\d+)\/(\d+)/g)]);
+same([1, 2].map(k => proofs.reduce((n, m) => n + Number(m[k]), 0)), [numbers.proved, numbers.proved], 'home page: the proved checks of bench/');
+same((readFileSync(process.argv[2]).length / 1e6).toFixed(1), String(numbers.megabytes), 'home page: the size of the compiler');
+same(web.compile('(defn main [] (println "Hello!"))', () => {}).length, numbers.hello, 'home page: the size of a small program');
+same(lun('compiler').reduce((n, f) => n + read(f).split('\n').length - 1, 0) < 15000, true, 'home page: the compiler has less than 15,000 lines');
+same([...read('web/index.html').matchAll(/tutorial\.html#([\w-]+)/g)].map(m => m[1]).filter(id => !all.some(l => l.id === id)), [], 'home page: links to lessons');
 rmSync(dir, { recursive: true });
 console.log(`web: ${count} checks, ${failed} failed`);
 process.exit(failed ? 1 : 0);
