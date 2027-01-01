@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """lunula test: folders, several files, tests that fail or crash, and files with errors."""
-import os, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
 L = os.path.abspath('bin/lunula'); fails = 0
 
 def check(args, want_rc, *want):
@@ -36,4 +36,9 @@ with tempfile.TemporaryDirectory() as d:
     check(['p/'], 1, 'p/a.lun\n'); check(['.'], 1, '\nbroken/x.lun\n'[1:], '3 test(s) passed, 3 failed, 1 file(s) with errors\n')
     check(['p/sub', 'broken/x.lun'], 1, 'undefined_function', '1 test(s) passed, 1 file(s) with errors\n')
     check(['none'], 1, 'no (deftest'); check(['p/plain.lun'], 1, 'no (deftest'); check(['p/sub', 'gone.lun'], 1, 'cannot read gone.lun')
+    if sys.platform == 'linux':                            # the 64 GiB of the allocator are not in the dump of a crash
+        put('maps.lun', '(defn main [] (print (fs/read-text "/proc/self/smaps")))')
+        r = subprocess.run([L, 'run', f'{d}/maps.lun'], capture_output=True, text=True)
+        big = re.findall(r'(?m)^Size: +(\d+) kB(?:\n(?![0-9a-f]+-).*)*?\nVmFlags:(.*)', r.stdout)
+        if any(int(size) > 1 << 21 and ' dd' not in flags for size, flags in big) or not big: fails += 1; print('  FAIL a dump has the memory that the allocator only reserves', big)
 print(f'lunula test: {fails} failed'); sys.exit(fails != 0)

@@ -6,12 +6,15 @@
 ;; The region starts with its size and the lists (at 8 * class), the first page without a class (at 512) and the
 ;; next new block of each class, the end of its page (from 1024), and the class of each page of 64 KiB (from 2048).
 (extern calloc [i64 i64] -> Ptr)
+(extern madvise [Ptr i64 i32] -> i32)
 (var small-base (small-region))                            ; the compiler sets it before every other global
 (defn small-region [] -> Ptr
   (var n 68719476736)                                      ; addresses only: a page gets memory when it is used
   (var p (calloc 1 n))
   (while (and (= p (raw/null)) (> n 65536)) (set! n (/ n 4)) (set! p (calloc 1 n)))
   (when (= p (raw/null)) (panic "out of memory"))
+  ;; MADV_DONTDUMP: without it, a dump of a crash on Linux has all 64 GiB, and to write it can take minutes
+  (if-target linux (do (madvise (as Ptr (bit-and (+ (as i64 p) 65535) -65536)) (- n 65536) 16) (do)) (do))
   (raw/store p 0 n)
   (raw/store p 512 (+ (/ (+ 2048 (/ n 65536)) 65536) 1))
   p)

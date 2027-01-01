@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-## [0.6.0] - 2027-01-01
+## [0.6.1] - 2027-01-01
 
 An editor server, a larger library, `defer`, `derive`, and a program that stops shows its calls. This version also fixes two errors that can
 make a correct program do wrong things: a wrong proof, and a value that was released too early. **Build your programs again.** If you come from 0.5.0:
@@ -68,8 +68,13 @@ make a correct program do wrong things: a wrong proof, and a value that was rele
   `drop` releases other values.
 - `sys/std-read` needs the capability `fs/Read`. Before, a function `:with [pure]` could call it.
 - A program that you start with `sys/exec` does not get the sockets of `std/net`. Before, it kept a connection open after `net/close`.
+- On Linux, the dump of a program that crashed had 64 GiB, if it came from our own code generator. To write it could take minutes. Now it is small.
 - `net/send` to a peer that is gone returns `false`. Before, it could stop the program with SIGPIPE.
 - On Linux, `net/connect` with a port above 65535 connected to a different port. Now it returns -1.
+
+## [0.6.0] - 2027-01-01 - do not use
+
+This version has a tag, but it was never published: its tests did not pass on Linux arm64, because each crash there took too long. Use 0.6.1.
 
 ## [0.5.0] - 2026-12-31
 
