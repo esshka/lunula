@@ -35,6 +35,9 @@ class Editor:
         s.n += 1; s.send({'jsonrpc': '2.0', 'id': s.n, 'method': method, 'params': params})
         while (m := s.next()).get('id') != s.n: pass
         return m['result'] if 'result' in m else m['error']
+    def next_error(s):                                     # the errors of an earlier change can come first
+        while 'error' not in (m := s.next()): pass
+        return m['error']['code']
     def open(s, name, text): s.docs[name] = text; s.tell('textDocument/didOpen', {'textDocument': {'uri': s.uri(name), 'languageId': 'lunula', 'version': 1, 'text': text}})
     def change(s, name, text): s.docs[name] = text; s.tell('textDocument/didChange', {'textDocument': {'uri': s.uri(name), 'version': 2}, 'contentChanges': [{'text': text}]})
     def close(s, name): del s.docs[name]; s.tell('textDocument/didClose', {'textDocument': {'uri': s.uri(name)}})
@@ -209,7 +212,7 @@ def main():
         d = os.path.realpath(d) + '/my project é'; os.makedirs(d + '/lib')
         for f, t in (('lib/shapes.lun', SHAPES), ('part.lun', PART), ('app.lun', MAIN.replace('main', 'old'))): open(f'{d}/{f}', 'w').write(t)
         open(f'{d}/latin.lun', 'wb').write(b'(defn f [] (println n\xe9))\n')
-        e = Editor(d); e.next_error = lambda: e.next()['error']['code']
+        e = Editor(d)
         for t in (test_errors, test_other_files, test_definitions, test_types, test_names, test_bad_messages, test_bad_programs): t(e)
         want('shutdown', e.ask('shutdown', None), None); e.tell('exit', None); want('the status after shutdown', e.p.wait(WAIT), 0)
         e = Editor(d, 'bin/lunula', '.'); e.open('app.lun', MAIN); e.errors('started with a relative path', 'app.lun', []); e.p.stdin.close(); want('the editor is gone', e.p.wait(WAIT), 1)
