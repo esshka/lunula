@@ -39,6 +39,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A `match` in a loop on an enum from outside of the loop, for example on an `Option` that is `None`, could crash the program with no message. The program
   read what is inside the enum before it tested which variant it is. The same is fixed for a null value of a struct type, which `as` can make from a `Ptr`,
   if the program tests it before it uses it. Only programs from our own code generator, the default on ARM64, had this error.
+- On ARM64, a field of a struct had an old value if a loop changed it and then ended with `panic` or with an effect that never returns. The error message
+  or the handler read the value from before the loop.
 
 ## [0.7.0] - 2027-01-01
 

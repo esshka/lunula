@@ -1,0 +1,95 @@
+;; stops.lun — what others see of a struct and a local when a loop ends in code that never comes back. The optimizer keeps
+;; them in registers, and after an effect that nobody resumes the program goes on. tests/stops.py has the programs that end.
+(use std/effect [defeffect handle resume])
+
+(defstruct Count [n i64, k i64, name str, f f64])
+(defstruct Pair [c Count, m i64])
+(defn count [] -> Count (Count 0 0 "a" 0.5))
+(defn show [c Count, d i64] -> str (if (> d 0) (show c (- d 1)) (str c.n " " c.k " " c.name " " c.f))) ; not copied into its callers
+
+(defeffect Fail (fail [m str] -> never))
+(defeffect Give (give [c Count] -> never))
+(defeffect Peek (peek [] -> i64))
+(defmacro why [e] `(handle (do ~e "no stop") (fail [m] _ m)))
+
+(defn steps [c Count, lim i64] -> i64 :with [Fail]
+  (var i 0)
+  (while (< i 100) (+= c.n 2) (inc! i) (when (> i lim) (fail "stop")))
+  c.n)
+(deftest "the handler reads what the loop wrote"
+  (def c (count))
+  (def r (handle (steps c 5) (fail [m] _ -1)))
+  (assert= r -1)
+  (assert= c.n 12))
+
+(defn shown [c Count, m i64] :with [Fail] (while true (+= c.n 1) (+= c.f 0.25) (when (> c.n m) (fail (show c 2)))))
+(defn other-name [p Count, q Count, m i64] :with [Fail] (while true (+= q.k 1) (when (> q.k m) (fail (str p.k)))))
+(defn text-field [c Count, m i64] :with [Fail]
+  (var i 0)
+  (while true (inc! i) (set! c.name (if (> i 3) "b" "c")) (+= c.n i) (when (> c.n m) (fail c.name))))
+(deftest "the message reads the struct, also through another name"
+  (def c (count)) (def d (count)) (def e (count)) (def g (count))
+  (assert= (why (shown c 5)) "6 0 a 2.0")
+  (assert= (show c 0) "6 0 a 2.0")
+  (assert= (why (other-name d d 5)) "6")
+  (assert= (why (other-name d e 9)) "6")
+  (assert= e.k 10)
+  (assert= (why (text-field g 9)) "b")
+  (assert= (show g 0) "10 0 b 0.5"))
+
+(defn nested [c Count, m i64] :with [Fail] (while true (+= c.k 1) (for [j 0 7] (+= c.n j) (when (> c.n m) (fail (show c 0))))))
+(defn two-ways [c Count, m i64] :with [Fail] (while true (+= c.n 1) (when (> c.n m) (if (> c.k 0) (fail (show c 1)) (fail "zero")))))
+(defn after-loop [c Count, m i64] :with [Fail] (for [i 0 m] (+= c.n i)) (fail (show c 1)))
+(defn with-index [c Count, v (Vec i64), m i64] :with [Fail] (var i 0) (while true (+= c.n (at v i)) (+= i 1) (when (> c.n m) (fail "index"))))
+(deftest "nested loops, several blocks before the stop, a stop behind the loop, and an index check beside it"
+  (def c (count)) (def d (count)) (def e (count)) (def g (count))
+  (assert= (why (nested c 50)) "52 3 a 0.5")
+  (assert= (show c 0) "52 3 a 0.5")
+  (assert= (why (two-ways d 5)) "zero")
+  (assert= d.n 6)
+  (set! d.k 1)
+  (assert= (why (two-ways d 9)) "10 1 a 0.5")
+  (assert= (why (after-loop e 20)) "190 0 a 0.5")
+  (assert= (why (with-index g [1 2 3 4 500] 400)) "index")
+  (assert= g.n 510))
+
+(defn rare-peek [c Count, v (Vec i64), m i64] -> i64 :with [Peek]
+  (var s 0)
+  (for [i 0 m] (+= c.n 1) (when (= (% c.n 5) 0) (+= s (peek))) (.push v c.n))
+  (+ s c.n))
+(deftest "a handler reads and changes the struct, and the loop goes on"
+  (def c (count)) (def v (new (Vec i64)))
+  (assert= (handle (rare-peek c v 23) (peek [] k (def n c.n) (+= c.n 1) (resume k n))) 103)
+  (assert= (show c 0) "28 0 a 0.5")
+  (assert= v.len 23))
+
+;; objects that only the stopped function knows, until the handler gets them
+(defn mine [m i64] :with [Give] (def c (count)) (while true (+= c.n 1) (when (> c.n m) (give c))))
+(defn inside [m i64] :with [Give] (def p (Pair (count) 0)) (while true (+= p.c.n 1) (+= p.m 2) (when (> p.c.n m) (give p.c))))
+(defn give-if [c Count, m i64] :with [Give] (when (> c.n m) (give c)))
+(defn by-call [m i64] :with [Give] (def c (count)) (while true (+= c.n 1) (give-if c m)))
+(defn no-loop [m i64] :with [Give] (def c (count)) (set! c.n m) (def p (Pair c 1)) (set! c.k 3) (give-if p.c 0) (set! c.k 4))
+(defmacro given [e] `(handle (do ~e "nothing") (give [c] _ (show c 1))))
+(deftest "the handler gets an object that is new"
+  (assert= (given (mine 6)) "7 0 a 0.5")
+  (assert= (given (inside 7)) "8 0 a 0.5")
+  (assert= (given (by-call 8)) "9 0 a 0.5")
+  (assert= (given (no-loop 9)) "9 3 a 0.5"))
+
+(defn last-of [v (Vec i64)] :with [Fail]
+  (var s 0) (var last -1)
+  (for [i 0 200] (set! last (* 3 (at v i))) (+= s (at v i)))
+  (fail (str s " " last)))
+(defn escape [cx f64, z i64] -> i64
+  (var u 0.0)
+  (for [e 0 60] (set! u (+ (* u u) cx (* u 0.125))) (when (> (* u u) 4.0) (return e)))
+  60)
+(defn last-point [] :with [Fail]
+  (var all 0) (var last 0)
+  (for [z 0 43] (set! last (* z 5)) (+= all (escape (- (* (as f64 z) 0.05) 1.0) z)))
+  (fail (str all " " last)))
+(deftest "a local after a loop that did several trips at once"
+  (def v (new (Vec i64)))
+  (for [i 0 300] (.push v (* i 7)))
+  (assert= (why (last-of v)) "139300 4179")
+  (assert= (why (last-point)) "1527 210"))

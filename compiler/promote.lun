@@ -75,13 +75,21 @@
         (set! (.code b) out)
         (next-blocks (block-end b) next)
         (def ways (copy-i next))
-        (for [q 0 (.len ways)]                             ; on each way out: write it, except if the program stops there
+        (for [q 0 (.len ways)]                             ; on each way out: write it, except if nobody can see it
           (def t (at ways q))
-          (when (and (< t (.len inside)) (not (at inside t)) (!= (.op (block-end (bk f t))) M-DEAD))
+          (when (and (< t (.len inside)) (not (at inside t)) (not (only-stops (bk f t))))
             (def c (new (Vec Ins)))
             (.push c (place-write i m)) (.push c (new-ins M-JMP -1 -1 t))
             (def e (add-block f c (bk f t)))
             (redirect (block-end b) t e)
             (set! (.order f) (put-before (.order f) t e))))))))
+;; After an effect that never returns, the program goes on in its handler. So "the code after it never runs" is not sufficient.
+(defn only-stops [b Blk] -> bool                           ; does b only print a text that is ready, and end the program?
+  (for [k 0 (.len g-exts)] (when (or (= (.name (at g-exts k)) "atexit") (= (.name (at g-exts k)) "__cxa_atexit")) (return false))) ; its hook can read all
+  (for [k 0 (.len (.code b))]
+    (def i (at (.code b) k))
+    (def op (.op i))
+    (unless (or (is-pure i) (= op M-TRAP) (= op M-DEAD) (and (= op M-CALL) (is-stop-fn (.name (at m-syms (.n i)))))) (return false)))
+  true)
 (defn place-read [i Ins, m i64] -> Ins (Ins :op M-LD :d m :a (.a i) :b -1 :c -1 :n (.n i) :w 8 :k (.k i) :args g-noints))
 (defn place-write [i Ins, m i64] -> Ins (Ins :op M-ST :d -1 :a (.a i) :b m :c -1 :n (.n i) :w 8 :k (.k i) :args g-noints))

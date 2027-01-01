@@ -2,7 +2,8 @@
 """Random programs in which one object has several names: it is changed through one name and read through another.
 
 The optimizer keeps fields in registers and may forget a second name: one that was read from a new object, that
-came back from a function, or that another function stored. LLVM without optimization is the reference.
+came back from a function, or that another function stored. Other loops change a field and then stop, with a message
+or a handler that reads it. LLVM without optimization is the reference.
 Our build uses LUNULA_HEAP=check, so it also finds wrong counts of owners. Usage: python3 tests/names.py [count] [seed]
 """
 import os, random, subprocess, sys, tempfile
@@ -115,17 +116,43 @@ class G:
         runs = ' '.join(f'(println "f{i} " (f{i} 0) " " (f{i} 5) " " (f{i} 9))' for i in range(10))
         return PRELUDE + '(var sum 0) (defn mix [x i64] (set! sum (bit-and (+ (* sum 31) x) 1152921504606846975)))\n' + '\n'.join(fns) + f'\n(defn main [] {runs})\n'
 
+TALLY = '''(use std/effect [defeffect handle resume])
+(defeffect Halt (halt [m str] -> never)) (defeffect Ask (ask [x i64] -> i64))
+(defstruct Tally [a i64, b i64, c i64, f f64, name str])
+(defn show [t Tally, d i64] -> str (if (> d 0) (show t (- d 1)) (str t.a " " t.b " " t.c " " t.f " " t.name)))
+(defn poke [t Tally, d i64] -> i64 (if (> d 0) (poke t (- d 1)) (do (+= t.b 1) (+ t.a t.c))))
+'''
+def stops(r):
+    """Loops that change fields and then stop for ever: three with an effect, whose handler goes on, and the last one with a panic."""
+    def fn(i, stop):
+        X = lambda: f'{r.choice("pq")}.{r.choice("aabc")}'; T = lambda: r.choice('pq')
+        msg = lambda: r.choice([f'(show {T()} {r.randint(0, 2)})', f'(show {T()} 1)', f'(str {X()})', f'(str s " " last " " {X()})', f'{T()}.name', '"ready"'])
+        end = lambda: f'({stop} {msg()})' if r.random() < .8 else f'(if (> {X()} {r.randint(0, 30)}) ({stop} {msg()}) ({stop} {msg()}))'
+        when = lambda: f'(when {r.choice([f"(> {X()} m)", f"(> {X()} m)", f"(> (+ j {X()}) m)", f"(= j {r.randint(0, 30)})", "(> s 99)"])} {end()})'
+        rare = [f'(+= s (poke {T()} 1))', f'(.push v {X()})'] + ([f'(+= s (ask {X()}))'] if stop == 'halt' else [])
+        def st():
+            return r.choice([f'(+= {X()} {r.randint(1, 5)})', f'(+= {X()} j)', f'(set! {X()} (bit-xor {X()} {r.randint(1, 9)}))', f'(+= {T()}.f 0.5)', f'(set! {T()}.name (if (> j 3) "u" "w"))', f'(+= s {X()})',
+                             f'(set! last (* j {r.randint(2, 9)}))', f'(set! last {X()})', f'(+= {X()} (at v (bit-and j 7)))', f'(when (= (% j {r.randint(2, 9)}) 1) {r.choice(rare)})'] + [when()] * 3)
+        body = ' '.join([f'(+= {X()} {r.randint(1, 5)})'] + [st() for _ in range(r.randint(1, 4))] + [when()]); n = r.choice(['m', '40', '200', '(.len v)'])
+        loop = r.choice([f'(for [j 0 {n}] {body})', f'(for [j 0 {n}] {body})', f'(var j 0) (while (< j {n}) {body} (inc! j))', f'(for [t 0 3] {st().replace("j", "t")} (for [j 0 {n}] {body}))'])
+        return f'(defn stop{i} [p Tally, q Tally, v (Vec i64), m i64] -> i64 (when (< m 0) (stop{i} q p v 5) (do)) (var s 0) (var last -1) {loop} {end() if r.random() < .3 else ""} (+ s last))\n'
+    run = lambda i, e: f'(do (def p (Tally 0 1 2 0.5 "p")) (def q {r.choice(["p", chr(40) + "Tally 3 4 5 1.5 " + chr(34) + "q" + chr(34) + ")"])}) (def v [1 2 3 4 5 6 7 8]) {e.format(f"(stop{i} p q v {r.randint(0, 60)})")} (println (show p 0) " | " (show q 0)))'
+    seen = '(println (handle (str {}) (halt [m] _ (str "halt " m ", " (show p 0) ", " (show q 0))) (ask [x] k (+= p.a 1) (resume k (+ x q.b)))))'
+    return TALLY + ''.join(fn(i, 'panic' if i == 3 else 'halt') for i in range(4)) + f'(defn stop-all [] {" ".join(run(i, seen) for i in range(3))} {run(3, "(println {})")} (panic "the end"))\n'  # so nobody looks for the values that the stopped code still owns
+def with_stops(src, r): return src.replace('(defn main [] ', stops(r) + '(defn main [] (when (> (sys/argc) 1) (stop-all) (return)) ')
+
 def sh(cmd, env={}):
     p = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=120, env={**os.environ, **env})
     return p.returncode, p.stdout + no_calls(p.stderr)
 def one(k):
-    src = G(random.Random(SEED * 1000003 + k)).program()
+    src = with_stops(G(random.Random(SEED * 1000003 + k)).program(), random.Random(SEED * 1000003 - 1 - k))
     with tempfile.TemporaryDirectory() as d:
         f = f'{d}/p.lun'; open(f, 'w').write(src); res = []
         for b, env in ('llvm', {'LUNULA_BACKEND': 'llvm'}), ('own', {'LUNULA_HEAP': 'check'}):
             c, out = sh(['bin/lunula', 'build', '--dev', f, '-o', f'{d}/{b}'], env)
             if c: return k, src, f'{b}: the compiler stopped with {c}\n{out[:500]}'
-            res.append(sh([f'{d}/{b}']))
+            (c, out), (c2, out2) = sh([f'{d}/{b}']), sh([f'{d}/{b}', 'stops'])
+            res.append(((c, c2), out + out2))
         if res[0] == res[1]: return k, src, None
         x, y = (r[1].split('\n') for r in res)
         i = next((i for i in range(min(len(x), len(y))) if x[i] != y[i]), min(len(x), len(y)))

@@ -82,6 +82,7 @@ t_loops() {
   done
   for b in $OWN llvm; do for p in guarded nulls; do LUNULA_CHECK=1 LUNULA_BACKEND=$b $L test tests/$p.lun > /dev/null; ok $? "reads that only happen after a test: $p, with the backend $b"; done; done
   [ -z "$OWN" ] || python3 tests/loops.py "${LOOPS:-30}"; ok $? "loops that our optimizer changes, against LLVM without optimization"
+  python3 tests/stops.py; ok $? "loops that end with an error or an effect: the message and the handler see what they did"
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }
 t_overflow() { python3 tests/overflow.py "${OVERFLOW:-12}"; ok $? "--checked-arith: our own backend, LLVM and wasm stop at the same operation"; }
