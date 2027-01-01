@@ -172,6 +172,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `defer` | every way out of a scope with each backend and as wasm; programs with `defer` that must not compile |
 | `lisp` | `std/lisp`, each case also with a collection before every step |
 | `url` | `std/url`: the examples of RFC 3986, bad URLs, random URLs; natively and as wasm |
+| `json` | which key `std/json` finds: quotes, escapes, cut documents, random documents; natively and as wasm |
 | `octagon` | the fast closure against the textbook algorithm and known solutions |
 | `soundness` | programs that must be refused, must stop, or must print an exact result |
 | `effects` | generators, early exit, state, tasks and nested handlers, with both native backends |

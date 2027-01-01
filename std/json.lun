@@ -3,7 +3,7 @@
 
 (defstruct JsonDoc [src str, tops (Vec i64), root i64, ok bool])
 
-(var p-src "") (var p-i 0) (var p-tops (new (Vec i64)))
+(var p-src "") (var p-i 0) (var p-end 0) (var p-tops (new (Vec i64)))
 
 (defn- ch [] -> i64 (str/byte-at p-src p-i))
 (defn- ws [] (while (or (= (ch) 32) (= (ch) 10) (= (ch) 13) (= (ch) 9)) (inc! p-i)))
@@ -89,15 +89,16 @@
   (set! p-src src) (set! p-i i)
   (p-value 1)
   p-i)
-(defn- key-is [src str, i i64, key str] -> bool            ; the string literal at i equals key?
+(defn- key-is [src str, i i64, end i64, key str] -> bool   ; the string literal from i to end equals key?
   (def n (.len key))
+  (when (> n (- end i 2)) (return false))                  ; no escape is shorter than its value, so the loop ends before the last quote
   (var plain true)
   (for [k 0 n]
     (def c (str/byte-at src (+ i 1 k)))
     (when (= c 92) (set! plain false) (break))
     (when (!= c (at key k)) (return false)))
   (if plain
-      (= (str/byte-at src (+ i 1 n)) 34)
+      (= (+ i n 2) end)
       (= (decode src i) key)))
 (defn- hex4 [src str, i i64] -> i64
   (var v 0)
@@ -139,17 +140,17 @@
          (.push-byte sb (bit-or 128 (bit-and c 63))))))
 
 (defn- skip-ws [src str, i i64] -> i64 (set! p-src src) (set! p-i i) (ws) p-i)
-(defn- value-after-key [src str, i i64] -> i64             ; i is at the key's opening quote
+(defn- value-after-key [src str, i i64] -> i64             ; i is at the key's opening quote; p-end is then after its last one
   (set! p-src src) (set! p-i i)
-  (p-string) (ws)
+  (p-string) (set! p-end p-i) (ws)
   (inc! p-i) (ws)
   p-i)
 (defn- find-key [src str, i0 i64, key str] -> i64          ; value offset in the object at i0, or -1
   (when (!= (str/byte-at src i0) \{) (return -1))
   (var i (skip-ws src (+ i0 1)))
   (while (= (str/byte-at src i) 34)
-    (def hit (key-is src i key))
     (def v (value-after-key src i))
+    (def hit (key-is src i p-end key))
     (when hit (return v))
     (set! i (skip-ws src (skip src v)))
     (when (!= (str/byte-at src i) \,) (return -1))

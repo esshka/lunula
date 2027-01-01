@@ -1,0 +1,97 @@
+;; json.lun — which key std/json finds in an object. It prints nothing that depends on the system, so that native and wasm can be compared.
+(use std/derive)
+
+(defn check-absent [doc str, key str]                      ; each way to ask gives what it gives without the key
+  (def d (json/parse doc))
+  (def in (json/parse (str "[" doc "]")))
+  (def about (str doc " has no " key))
+  (assert (and (not (.has d key)) (= (.find d key) -1)) about)
+  (assert (and (= (.get-i64 d key -1) -1) (= (.get-f64 d key -1.5) -1.5) (= (.get-str d key) "") (= (.get-json d key) "")) about)
+  (assert (and (= (.at-get-i64 in 0 key -1) -1) (= (.at-get-f64 in 0 key -1.5) -1.5) (= (.at-get-str in 0 key) "")) about))
+(defn check-value [doc str, key str, want i64]
+  (def d (json/parse doc))
+  (def in (json/parse (str "[" doc "]")))
+  (def about (str doc " at " key))
+  (assert (and (.has d key) (= (.get-i64 d key -1) want) (= (.get-json d key) (str want))) about)
+  (assert= (.at-get-i64 in 0 key -1) want))
+
+(defn test-quote []
+  (def doc "{\"a\":2,\"b\":3}")
+  (each [key ["a\":2," "a\"" "\"" "a\":2,\"b" "b\":3}" "\"a" ":2,"]] (check-absent doc key))
+  (check-absent "{\"a\":\"x\",\"b\":\"y\"}" "a\":")
+  (check-value "{\"a\\\":\":1}" "a\":" 1)
+  (check-value "{\"a\":2,\"a\\\":2,\":1}" "a\":2," 1)
+  (check-value "{\"a\\u0022\":1}" "a\"" 1)
+  (check-absent "{\"a\\\":\":1}" "a\\\":")                 ; the raw text of a key is not its name
+  (check-absent "{\"a\\\":\":1}" "a"))
+
+(defn test-escapes []
+  (check-value "{\"\\\\\":1}" "\\" 1)
+  (check-absent "{\"\\\\\":1}" "\\\\")
+  (check-value "{\"\\u0061\\/b\":1}" "a/b" 1)
+  (check-value "{\"a\\n\\u0000\":1}" "a\n\x00" 1)
+  (check-absent "{\"a\":1}" "a\x00")
+  (check-absent "{\"a\":1}" "a\n")
+  (check-value "{\"é\":1}" "é" 1)
+  (check-value "{\"\\u00e9\\ud83d\\ude00\":1}" "é😀" 1)
+  (check-absent "{\"\\u00e9\":1}" "\xc3"))
+
+(defn test-length []
+  (check-value "{\"\":1}" "" 1)
+  (each [doc ["{\"a\":1}" "{\"\\u0061\":1}" "{}"]] (check-absent doc ""))
+  (check-absent "{\"ab\":1}" "a") (check-absent "{\"a\\u0062\":1}" "a")
+  (check-absent "{\"a\":1}" "ab") (check-absent "{\"\\u0061\":1}" "ab")
+  (check-value "{\"ab\":1,\"a\":2,\"abc\":3}" "a" 2)
+  (check-value "{\"a\":1,\"\\u0061\":2}" "a" 1)            ; the first of two
+  (check-absent "{\"a\":1}" (str "a\":1}" "and much more than the document has")))
+
+(defn test-cut []                                          ; a document without its end has no keys
+  (def doc "{\"a\\\"\":2,\"b\":3}")
+  (for [n 0 (.len doc)]
+    (def d (json/parse (str/slice doc 0 n)))
+    (each [key ["" "a" "a\"" "b" "b\":3}" (str/slice doc 2 n)]] (assert (not (.has d key)) (str/slice doc 0 n)))))
+
+(defstruct Port [port i64])
+(derive/derive Port [json])
+(defn test-derive []
+  (match (Port/from-json "{\"port\\\":1,\":2,\"port\":3}") ((Ok p) (assert= p.port 3)) ((Err e) (panic e)))
+  (match ((inst Map/from-json str i64) "{\"a\":2,\"a\\\":2,\":1}")
+    ((Ok m) (assert (and (= (.len m) 2) (= (.get-or m "a\":2," -1) 1))))
+    ((Err e) (panic e))))
+
+(var seed 7)
+(defn rnd [n i64] -> i64 (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647)) (% (>> seed 7) n))
+(defstruct Name [text str, raw str])                       ; a key, and one way to write it in a document
+(defn random-name [] -> Name
+  (def texts ["a" "a" "b" "\"" "\"" ":" "," "1" "\\" "\\" "/" "é" "é" "😀" "😀" "\n" "\x00"])
+  (def raws ["\\u0061" "a" "b" "\\u0022" "\\\"" ":" "," "1" "\\\\" "\\u005C" "\\/" "é" "\\u00E9" "😀" "\\ud83d\\uDE00" "\\n" "\\u0000"])
+  (def text (new StringBuilder)) (def raw (new StringBuilder))
+  (for [i 0 (rnd 5)] (def k (rnd (.len texts))) (.push text (at texts k)) (.push raw (at raws k)))
+  (Name (.finish text) (.finish raw)))
+(defn test-random []                                       ; against the list of the names that went into the document
+  (var found 0) (var absent 0)
+  (for [round 0 3000]
+    (def names (new (Vec str)))
+    (def sb (new StringBuilder))
+    (for [i 0 (rnd 5)]
+      (def name (random-name))
+      (.push sb (str (if (= i 0) "" ",") (at ["" " "] (rnd 2)) "\"" name.raw "\"" (at ["" " "] (rnd 2)) ":" i))
+      (.push names name.text))
+    (def doc (str "{" (.finish sb) "}"))
+    (def n (.len doc))
+    (def d (json/parse doc))
+    (assert (.valid? d) doc)
+    (def ask (.copy names))
+    (for [i 0 4] (def name (random-name)) (.push ask name.text) (.push ask name.raw))
+    (for [i 0 12] (def from (rnd n)) (.push ask (str/slice doc from (+ from (rnd 12))))) ; what stands in the document, also after the end of a key
+    (each [key ask]
+      (var want -1)
+      (for [i 0 (.len names)] (when (and (< want 0) (= (at names i) key)) (set! want i)))
+      (if (< want 0)
+          (do (inc! absent) (check-absent doc key))
+          (do (inc! found) (check-value doc key want)))))
+  (println found " keys found, " absent " not there"))
+
+(defn main []
+  (test-quote) (test-escapes) (test-length) (test-cut) (test-derive) (test-random)
+  (println "json: all ok"))

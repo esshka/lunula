@@ -412,8 +412,8 @@ first one counts; two equal keys of a `Map` are an error. An `i64` needs a numbe
 Standard modules load on first use, no `use` needed: `str fs os proc term sys time math json sort hash crypto enc
 net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
 
-A JSON document gives values by name, such as `(.get-str doc "name")`. For an object or an array inside it, `(json/parse (.get-json doc "tags"))`
-makes a document of its own. [Derive](#derive) reads JSON into a struct.
+A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
+object or an array inside it, `(json/parse (.get-json doc "tags"))` makes a document of its own. [Derive](#derive) reads JSON into a struct.
 
 ### URLs
 

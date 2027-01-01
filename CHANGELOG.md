@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - A byte 0 in the name of a file, a host, a variable or a command is refused. Before, `fs/read-text`, `fs/write-text`, `net/listen`, `sys/env`, `sys/exec`
   and others used only the text before it: a name that ends with `.png` could open the file `private`. Each `Err` for such a name now says
   `the name has a byte 0`, and not `No such file or directory`; in an `os/Error` its `code` is 22 and not 2.
+- `std/json` does not find a key that is not in the document. Before, a key with a quote in it, such as `a":2,`, could match the text after the key `a` in
+  `{"a":2,"b":3}`, and `.has` and the `.get-...` methods gave a wrong answer. If a program takes keys from outside, build it again with this version.
 
 ## [0.7.0] - 2027-01-01
 

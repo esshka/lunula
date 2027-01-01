@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url octagon soundness effects derive arm64 backends loops overflow net libraries os crypto hot lsp fuzz"
+ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url json octagon soundness effects derive arm64 backends loops overflow net libraries os crypto hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -61,6 +61,12 @@ t_url() {  # natively, as wasm, with a heap that finds leaks, and with AddressSa
   $L build --target wasm32 tests/url.lun -o "$T/url.wasm" && node tests/run-wasm.mjs "$T/url.wasm" > "$T/url.w" && cmp "$T/url" "$T/url.w"; ok $? "native == wasm: tests/url"
   [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/url.lun > /dev/null; ok $? "no leak: tests/url"
   tests/asan.sh tests/url.lun > /dev/null; ok $? "AddressSanitizer: tests/url"
+}
+t_json() {  # natively, as wasm, with a heap that finds leaks, and with AddressSanitizer
+  for b in $OWN llvm; do LUNULA_BACKEND=$b $L run tests/json.lun > "$T/json"; ok $? "std/json finds a key only if the document has it, with the backend $b"; done
+  LUNULA_HEAP=check $L build --target wasm32 tests/json.lun -o "$T/json.wasm" && node tests/run-wasm.mjs "$T/json.wasm" > "$T/json.w" && cmp "$T/json" "$T/json.w"; ok $? "native == wasm: tests/json"
+  [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/json.lun > /dev/null; ok $? "no leak: tests/json"
+  tests/asan.sh tests/json.lun > /dev/null; ok $? "AddressSanitizer: tests/json"
 }
 t_octagon() { $L run tests/octagon.lun; ok $? "octagon closure vs textbook"; }
 t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
