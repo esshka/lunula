@@ -3,7 +3,7 @@
 
 Arrays have random lengths and sometimes two names; indexes can leave them, and then both programs must stop with the
 same message. Every second program uses --checked-arith, so sums can stop them too. The shapes are the ones that the passes look for: sums, conditions, stores, searches, rows of a matrix,
-points that iterate until they escape, structs of f64, fields with two names, and small functions as arguments. Usage: python3 tests/loops.py [count] [seed]
+points that iterate until they escape, structs of f64, fields with two names, small functions as arguments, and counters that go past the end of i64. Usage: python3 tests/loops.py [count] [seed]
 """
 import os, random, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
@@ -14,7 +14,7 @@ PER = 12                                                   # functions in a prog
 BIG = [0, 1, -1, 2, 3, 7, 8, 15, 63, 64, 255, 256, 1000, 65535, 4294967296, 9223372036854775807, -9223372036854775808]
 
 class G:
-    def __init__(s, r): s.r = r; s.n = 0
+    def __init__(s, r): s.r = r; s.n = 0; s.w = random.Random(r.getstate()[1][1])  # s.w: for wraps, so that the other programs of a seed stay the same
     def name(s, p='t'): s.n += 1; return f'{p}{s.n}'
     def num(s): return str(s.r.choice(BIG) if s.r.random() < .25 else s.r.randint(-9, 40))
     def off(s, i):
@@ -129,10 +129,40 @@ class G:
                                 f'(when (> (.len {w()}.v) 40) (.clear {w()}.v))', f'(when {s.cond("i", 1)} (+= {w()}.n (.len {w()}.v)))', f'(when (= {w()}.n {s.num()}) (set! {w()}.v (new (Vec i64))))', '(when (> i 30) (break))']))
         return (f'(def o (Acc 0 1 [1 2] 0.5)) (def w {r.choice(["o", "(Acc 5 0 a 1.0)", "(Acc 5 0 (new (Vec i64)) 1.0)"])}) (for [t 0 {r.randint(1, 3)}] {s.loop(" ".join(st))}) '
                 '(each [e o.v] (print e " ")) (each [e w.v] (print e " ")) (println o.n " " o.s " " o.f " " w.n " " w.s " " w.f) 0')
+    def wraps(s):
+        """a counter near the end of i64, or with a large step: it can come to numbers that it had passed"""
+        r = s.w; s.extra = []; wide = lambda x: (x + 2**63) % 2**64 - 2**63
+        edge = lambda: max(-2**63, min(2**63 - 1, r.choice([2**63 - 1, 2**63 - 1, -2**63, -2**63, 0, 2**62]) + r.randint(-6, 6)))
+        by = r.choice([1] * 6 + [-1] * 4 + [2, -2, 3, -3, 2**61, -2**61, 2**62, -2**62, 2**63 - 1, -2**63, 10**18])
+        lo = edge(); end = edge() if r.random() < .5 else wide(lo + by * r.randint(0, 30) + r.choice([0, 0, 0, 1, -1]))
+        mid = lambda: edge() if r.random() < .3 else wide(lo + by * r.randint(0, 20) + r.randint(-1, 1))
+        ops = {'<': '>', '<=': '>=', '>': '<', '>=': '<=', '!=': '!='}; op = r.choice(['!=', '!=', '<', '<='] if by > 0 else ['!=', '!=', '>', '>='])
+        more = {'<': int.__lt__, '<=': int.__le__, '>': int.__gt__, '>=': int.__ge__, '!=': int.__ne__}[op]
+        late = r.random() < .25; i, n = lo, 0                # late: the test is only at the end of a trip
+        while n < 100 and (more(i, end) or (late and n == 0)): i = wide(i + by); n += 1
+        num = lambda x: str(x) if r.random() < .4 else f'(str/to-i64 "{x}")'     # the second one is not known to the compiler
+        test = lambda o, a, b: f'({o} {a} {b})' if r.random() < .8 else f'({ops[o]} {b} {a})'
+        go = test(op, 'i', 'e'); off = num(wide(-lo)); body = []
+        for _ in range(r.randint(1, 3)):
+            c = test(r.choice(list(ops)[:4]), 'i', r.choice(['c', 'c', num(mid())])); k = r.random()
+            body.append(f'(when {c} (set! u (far u (bit-and i 31))) (+= s 10))' if k < .3 else f'(when {c} (var j 0) (while (< j (+ 2 (bit-and i 7))) (+= s (* j i)) (inc! j)))' if k < .45
+                        else f'(when {c} (inc! z))' if k < .55 else r.choice(['(+= s (bit-xor i 5))', '(set! z (bit-xor z i))', '(inc! s)']) if k < .7
+                        else '(when (and (>= i 0) (< i (.len a))) (+= s (at a i)))' if k < .75 else '(when (< (+ i d) (.len b)) (+= s (at b (+ i d))))' if k < .8 else '(+= s (at b (+ i d)))' if k < .85 else '(+= s (at a i))' if k < .87
+                        else '(set! (at a (+ i d)) (+ (at b (+ i d)) i))' if k < .92 else f'(when {c} (break))' if k < .96 else f'(when (= i c) (set! e {num(mid())}))')
+        if n == 100 or '(set! e' in ' '.join(body): body.append('(inc! q) (when (> q 60) (break))')
+        if late: loop = f'(while true {" ".join(body)} (+= i {by}) (unless {go} (break)))'
+        else: loop = f'(while {go} {" ".join(body)} (+= i {by}))'
+        if r.random() < .15 and by == 1 and n < 100:        # loops around loops
+            loop = r.choice([f'(for [t 0 (+ 1 (bit-and k 7))] (for [j i e] (+= (at y (+ j d)) (* (at x t) (at x (+ j d))))))',
+                             f'(for [t i e] (def g2 (at x (+ t d))) (for [j 0 6] (+= (at y j) (* g2 (at x (+ (+ t d) j))))))',
+                             f'(for [t i e] (var v 0.25) (for [j 0 9] (when (> (* v v) 4.0) (break)) (set! v (- (+ (* v v) (* g 0.3)) (/ (as f64 (+ t d)) 8.0))) (inc! s)))'])
+        return (f'(var i {num(lo)}) (var e {num(end)}) (def c {num(mid())}) (def d {off}) (var s 0) (var z 0) (var q 0) (var u 0.0) {loop} '
+                + r.choice(['', '(println "i " i) ']) + '(println "u " u) (+ s (* z 1000003))')
     def source(s):
         r = s.r; out = ['(defstruct Bod [px f64, py f64, pz f64, vx f64, vy f64, vz f64, m f64])\n(defstruct Acc [n i64, s i64, v (Vec i64), f f64])\n']; s.extra = []; calls = []
         for i in range(PER):
             b = r.choice([s.sums, s.sums, s.stores, s.stores, s.search, s.rows, s.points, s.bodies, s.split, s.pipes, s.pipes, s.fields, s.fields])()
+            if s.w.random() < .25: b = s.wraps()
             out += [e.replace('{i}', str(i)) for e in s.extra]; s.extra = []
             out.append(f'(defn f{i} [a (Vec i64), b (Vec i64), x (Vec f64), y (Vec f64), p Bytes, n i64, k i64, m i64, g f64] -> i64 {b.replace("{i}", str(i))})\n')
             la, lb, lx, ly, lp = (r.choice([0, 1, 2, 5, 8, 17, 33, 64, 100, 130]) for _ in range(5))

@@ -29,6 +29,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   when a container had two names, and one name changed what a test of the other name proved. After `(set! v w)`, the compiler did not know that `v` is a second
   name of `w`. It also did not see the change in `(.clear (if a v w))` and `(.clear (f v))`, and in a function that first gives its parameter a second name, such as
   `(defn wipe [v (Vec i64)] (def x v) (.clear x))`. Now these programs stop at the check, and `--strict` refuses them. Build your programs again with this version.
+- On ARM64, a loop could give a wrong result if its counter went past the largest or the smallest `i64`, for example with `(!= i end)` as its test or with a
+  very large step. With a very large step it could also read outside of a `Vec`. Now all backends give the same result, and the index check stops the program.
 
 ## [0.7.0] - 2027-01-01
 

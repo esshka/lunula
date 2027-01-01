@@ -79,13 +79,20 @@
     (unless (holds iv-op x (k-of iv-end)) (return n)))
   -1)
 
+(defn never-wraps [] -> bool                               ; iv-next (iv-op) iv-end holds: is iv-next + iv-step in range then? "!=" says nothing about that
+  (def up (> iv-step 0))
+  (or (and (= iv-step (if up 1 -1)) (= iv-op (if up O-LT O-GT)))
+      (and (or (= iv-op (if up O-LT O-GT)) (= iv-op (if up O-LE O-GE))) (is-k iv-end) (not (overflows O-ADD (k-of iv-end) iv-step)))))
+(defn short-step [] -> bool                                ; iv-end is a number, or the length in an index test
+  (or (never-wraps) (and (<= iv-step LEN-MAX) (not (is-k iv-end)))))
+
 ;; An index test in a loop from 0 or more up to the length itself never fails. The verifier proves most of these;
 ;; this finds the ones that appear after functions are copied into each other.
 (defn drop-checks [f MFn] -> bool                          ; right after `clean`: it uses what gvn has learned
   (var any false)
   (find-defs f)
   (for [l 0 (.len lp-head)]
-    (when (and (find-counter f l) (> iv-step 0) (or (= iv-op O-LT) (and (= iv-op O-NE) (= iv-step 1))) (>= (can-be iv-from 3) 0))
+    (when (and (find-counter f l) (> iv-step 0) (or (and (= iv-op O-LT) (short-step)) (and (= iv-op O-NE) (= iv-step 1))) (>= (can-be iv-from 3) 0))
       (set! vn-num (num-of (pre-of l)))
       (when (if (and (is-k iv-from) (is-k iv-end)) (< (k-of iv-from) (k-of iv-end)) (= (known iv-from iv-end O-LT) 1))
         (def body (at lp-body l))
@@ -180,7 +187,8 @@
 
 ;; --- a test on the counter ------------------------------------------------------------------------------------------
 ;; `for i in a..n { if (i < c) {work} rest }` with an inner loop or a call in `work`: a second loop runs the trips
-;; for which i < c is false for ever, and that loop is simple.
+;; for which i < c is false for ever, and that loop is simple. The first loop asks this at the end of a trip, about the
+;; next value of i, so the first value of i can be any number.
 
 (def MARK 77)                                              ; in the field k of a last instruction, which nothing else uses
 (var sp-heads (new (Vec i64))) (var sp-way (new (Vec i64)))
@@ -203,7 +211,7 @@
         (when (and (= (.op e) M-BRC) (= (.w e) 0) (!= b iv-latch) (= (at lp-of b) l) (= (.len sp-heads) 0) (= (.a e) iv-i) (stays l (.b e)))
           ;; the answer that stays the same after it came one time
           (def way (cond ((or (= (.n e) O-LT) (= (.n e) O-LE)) (if (> iv-step 0) 1 0)) ((or (= (.n e) O-GT) (= (.n e) O-GE)) (if (> iv-step 0) 0 1)) (else -1)))
-          (when (and (>= way 0) (in-loop l (at (.args e) way)) (heavy f l (at (.args e) (- 1 way)) (at (.args e) way)))
+          (when (and (>= way 0) (never-wraps) (in-loop l (at (.args e) way)) (heavy f l (at (.args e) (- 1 way)) (at (.args e) way)))
             (.push sp-heads h) (.push sp-way way) (set! (.k e) MARK)))))))
 (var sp-done (new (Vec i64)))
 (defn heavy [f MFn, l i64, b i64, other i64] -> bool       ; does the way through b have an inner loop or a call?

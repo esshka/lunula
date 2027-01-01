@@ -179,7 +179,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `derive` | what `std/derive` writes, with each target; what it must refuse; `fields` in macros |
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
-| `loops` | a program for each pass of the optimizer; random loops, and random objects with several names, that must do the same as with LLVM |
+| `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; random loops, and random objects with several names, that must do the same as with LLVM |
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |

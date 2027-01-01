@@ -1,0 +1,52 @@
+;; wraps.lun — counters that go past the end of i64, or that have large steps. They come back to numbers that they had
+;; passed, so a test on the counter can be true again after it was false. Each backend must give the same results.
+
+(def MAX 9223372036854775807)
+(def MIN -9223372036854775808)
+(var calls 0)
+(defn note [d i64] (inc! calls) (when (> d 0) (note (- d 1)))) ; a call in the loop: then the loop becomes two
+(var zero 0)
+(defn hide [x i64] -> i64 (+ x zero))                      ; the optimizer does not know the result
+
+(defn not-equal [from i64, end i64, c i64] -> i64
+  (var i from) (var r 0)
+  (while (!= i end) (when (< i c) (note 1) (+= r 10)) (+= r 1) (inc! i))
+  r)
+(defn not-equal-down [from i64, end i64, c i64] -> i64
+  (var i from) (var r 0)
+  (while (!= i end) (when (> i c) (note 1) (+= r 10)) (+= r 1) (dec! i))
+  r)
+(defn up-to [from i64, end i64, c i64] -> i64              ; i <= MAX is always true, so only the break ends it
+  (var i from) (var r 0)
+  (while (<= i end) (when (< i c) (note 1) (+= r 10)) (+= r 1) (inc! i) (when (= r 64) (break)))
+  r)
+(defn test-at-the-end [from i64, end i64, c i64] -> i64    ; the first trip can have i = MAX
+  (var i from) (var r 0)
+  (while true (when (< i c) (note 1) (+= r 10)) (+= r 1) (inc! i) (unless (< i end) (break)))
+  r)
+(defn large-up [from i64, c i64] -> i64                    ; 2^61
+  (var i from) (var r 0)
+  (while (< i 9000000000000000000) (when (< i c) (note 1) (+= r 10)) (+= r 1) (+= i 2305843009213693952) (when (> r 99) (break)))
+  r)
+(defn large-down [from i64, end i64, c i64] -> i64         ; -2^61
+  (var i from) (var r 0)
+  (while (> i end) (when (> i c) (note 1) (+= r 10)) (+= r 1) (-= i 2305843009213693952) (when (> r 99) (break)))
+  r)
+(defn sum-of [v (Vec i64)] -> i64                          ; i goes from 1 to MIN, which is below the length too
+  (var i 1) (var r 0)
+  (while (< i (.len v)) (+= r (at v i)) (+= i 9223372036854775807))
+  r)
+
+(defn expect [name str, got i64, want i64, n i64]
+  (println name " " got " " calls)
+  (assert= got want) (assert= calls n)
+  (set! calls 0))
+(defn main []
+  (set! zero (.len (new (Vec i64))))
+  (expect "!= up" (not-equal (hide (- MAX 2)) (hide (+ MIN 3)) (hide (- MAX 1))) 46 8)
+  (expect "!= down" (not-equal-down (hide (+ MIN 2)) (hide (- MAX 3)) (hide (+ MIN 1))) 46 8)
+  (expect "<= up" (up-to (hide (- MAX 1)) (hide MAX) (hide (+ MIN 3))) 64 6)
+  (expect "test at the end" (test-at-the-end (hide MAX) (hide (+ MIN 3)) (hide 0)) 34 6)
+  (expect "large up" (large-up (hide 0) (hide 1)) 105 18)
+  (expect "large down" (large-down (hide -1) (hide MIN) (hide -2)) 105 18)
+  (when (> (sys/argc) 1) (println (sum-of [1 2 3]))))               ; tests/all.sh: this must stop
