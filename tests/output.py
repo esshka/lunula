@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A build never writes over a file that it reads: each command that writes, each name that one file can have, each kind of file."""
-import os, subprocess, sys, tempfile
+import os, stat, subprocess, sys, tempfile
 L = os.path.abspath('bin/lunula'); fails = 0
 MAC = sys.platform == 'darwin'
 LIB = 'nat.dylib' if MAC else 'nat.so'
@@ -55,6 +55,10 @@ with tempfile.TemporaryDirectory() as d:
     for lib in (LIB, LIB.replace('nat', 'idle')): refused(d, 'build', 'ext.lun', '-o', lib, names=lib)
     refused(d, 'build', 'a.lun', '-o', 'a.lun', names='a.lun', LUNULA_BACKEND='llvm')
     refused(d, 'emit-llvm', 'a.lun', 'folder/a.lun', names='a.lun'); refused(d, 'emit-llvm', 'mod.lun', 'm.lun', names='m.lun')
+
+    for how, _ in WAYS:                        # a device stays a device, also for root
+        r = run(['build', *how, 'a.lun', '-o', '/dev/null'], d)
+        if r.returncode or not stat.S_ISCHR(os.stat('/dev/null').st_mode): fail(f'{how} -o /dev/null: status {r.returncode}\n{r.stdout[-500:]}')
 
     # the name without -o
     refused(d, 'build', 'mine', names='mine'); refused(d, 'build', '../mine', '-o', '../mine', names='mine', cwd='sub')

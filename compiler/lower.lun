@@ -55,6 +55,7 @@
   (put-word y w)
   y)
 
+(var g-ready (new (Vec i64)))                              ; symbols of globals that nobody can read before they have a value
 (defn global-sym [gi i64] -> i64
   (def g (at g-globals gi))
   (def key (str "g " gi))
@@ -62,6 +63,7 @@
   (set! (.reach g) true)
   (def y (sym-add key (str "g:" (.name g)) Y-RW))
   (put-word y 0)
+  (unless (bit-has go-early gi) (bit-add g-ready y) (do))
   (when g-hot (put-addr (sym-add (str "gp " gi) (str "gp:" (.name g)) Y-RW) y))
   y)
 (defn gaddr [gi i64] -> i64                                ; where the global lives, from inside a function

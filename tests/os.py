@@ -65,8 +65,8 @@ def terminal(d):
     check(re.fullmatch('cannot find the size of the window: .+\nerror: cannot read single keys: .+\n', r.stdout), 'without a terminal', r.stdout)
 
 # one call of each function, and the capability that `lunula audit` must show for it
-CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd')},
-         **{f'(ignore (fs/{c}))': 'fs/Write' for c in ('make-folder "a"', 'remove "a"', 'rename "a" "b"', 'link "a" "b"', 'set-cwd "a"')},
+CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd', 'same-file "a" "b"')},
+         **{f'(ignore (fs/{c}))': 'fs/Write' for c in ('make-folder "a"', 'remove "a"', 'rename "a" "b"', 'link "a" "b"', 'set-cwd "a"', 'write-temp "a" "b" "c"')},
          **{f'(ignore (proc/{c}))': 'sys/Exec' for c in ('start ["a"]', 'run ["a"] ""', 'exec ["a"]')},
          '(ignore (os/poll [0] (new (Vec i64)) 0))': 'fs/Read', '(ignore (term/size))': 'fs/Read', '(ignore (term/keys))': 'fs/Read'}
 def rules(d):
@@ -74,6 +74,7 @@ def rules(d):
         open(f'{d}/a.lun', 'w').write(f'(defn use-it [] {call})\n(defn main [] (use-it))\n')
         r = subprocess.run([L, 'audit', f'{d}/a.lun'], capture_output=True, text=True)
         check(f'use-it: undeclared -> {cap}\n' in r.stdout, f'the capability of {call}', r.stdout, r.stderr)
+        if 'same-file' in call or 'write-temp' in call: continue # the first works there; the host can have the second
         r = subprocess.run([L, 'build', '--target', 'wasm32', f'{d}/a.lun', '-o', f'{d}/a.wasm'], capture_output=True, text=True)
         check(r.returncode == 1 and 'error[wasm_unsupported]' in r.stderr and not os.path.exists(f'{d}/a.wasm'), f'wasm32 and {call}', r.stderr)
     open(f'{d}/a.lun', 'w').write('(defn main [] :with [pure] (ignore (proc/run ["a"] "")))')

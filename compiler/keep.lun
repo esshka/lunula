@@ -482,7 +482,8 @@
   (def late kp-late)
   (set! kp-late false)
   (.push kp-loop kp-depth)
-  (var going (not (.dead kp-s)))
+  (def never (.dead kp-s))                                 ; one trip is enough, but the code generator needs it for closures
+  (var going true)
   (while going
     (def start kp-s)
     (set! kp-s (tr-copy start))
@@ -498,7 +499,7 @@
     (def bs (.pop kp-brk))
     (for [i 0 (.len bs)] (set! out (tr-join out (at bs i))))
     (def next (tr-join start kp-s))
-    (if (tr-same next start)
+    (if (or never (tr-same next start))
         (do (set! going false) (set! kp-s out))            ; one more trip changes nothing
         (set! kp-s next)))
   (.pop kp-loop)

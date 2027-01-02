@@ -179,6 +179,7 @@
 (var go-out (new (Vec i64)))
 (var go-gseen (new (Vec bool)))
 (var go-fseen (new (Vec bool)))
+(var go-early (new (Vec i64)))                             ; globals that code reads which runs before all of them have a value
 
 (defn const-init [gi i64] -> bool
   (def b (.body (at g-fns (.init (at g-globals gi)))))
@@ -199,7 +200,7 @@
     (for [j 0 (.len hs)] (go-fn (at hs j)))))
 (defn go-node [f Fn, n Node]
   (def k (.k n))
-  (cond ((= k N-GLOBAL) (go-global (.x n)))
+  (cond ((= k N-GLOBAL) (bit-add go-early (.x n)) (go-global (.x n)))
         ((or (= k N-CALL) (= k N-FNREF) (= k N-CLOS)) (go-fn (.x n)))
         (else (do)))
   (releases f n)

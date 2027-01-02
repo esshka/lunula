@@ -483,6 +483,7 @@ program, `an argument has a byte 0`).
 | `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
 | `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
 | `(fs/same-file a b)` | a `bool`: do two paths lead to one file? For example through a link, a hard link, or other letters on macOS. `false` if a file is missing. Also on wasm32, but there it does not find hard links | `fs/Read` |
+| `(fs/write-temp start end text)` | the path of a new file `start??????end` with this text that only you can read, or `""` after an error. Remove it when you are done. Not on wasm32 | `fs/Write` |
 | `(fs/cwd)`, `(fs/read-link path)` | the current folder; the target of a link | `fs/Read` |
 | `(fs/make-folder path)`, `(fs/remove path)`, `(fs/rename from to)` | `remove` takes a file, a link or an empty folder; `rename` replaces a file `to` | `fs/Write` |
 | `(fs/link target path)`, `(fs/set-cwd path)` | makes a symbolic link; changes the current folder | `fs/Write` |
@@ -571,7 +572,7 @@ does nothing. With neither, `main` runs again after each change.
   contracts, capabilities and use of memory are unchanged. Otherwise they keep the old one, and a
   message says so. New code always uses new versions.
 - Changing the fields of a struct or enum restarts the program and loses its state, because existing
-  objects have the old layout.
+  objects have the old layout. So does the first `as` or `raw/load` that makes such a type from a `Ptr`: from then on, its values can be null.
 - A crash stops the program; it starts again after the next save.
 - Old versions stay loaded, all values are counted, and `become` does not release what it passes on, so use it for
   development. It needs a system with `dlopen`, and does not apply to wasm32.

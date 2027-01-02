@@ -253,6 +253,10 @@
   (if (or (= c \t) (= c \f)) (Ok (= c \t)) (Err (wrong src i "true or false"))))
 (defn read-str [src str, i i64] -> (Result str str)
   (if (= (str/byte-at src i) \") (Ok (json/decode src i)) (Err (wrong src i "a string"))))
+(defn f64->text [x f64] -> str (str/f64->text x))          ; the names of 0.7.0 for what is in std/str now
+(defn f64->text-exact [x f64] -> str (str/f64->text-exact x))
+(defn text->f64 [s str] -> f64 (str/to-f64 s))
+(defn text->f64-exact [s str] -> f64 (str/to-f64-exact s))
 (defn f64->json [x f64] -> str
   (cond ((!= x x) "\"NaN\"") ((= (- x x) 0.0) (str/f64->text x)) ((> x 0.0) "\"Infinity\"") (else "\"-Infinity\"")))
 

@@ -41,6 +41,7 @@
 (defn write-bytes [path str, b Bytes] -> bool :performs [fs/Write] (write-ptr path (.data b) (.len b)))
 (defn write-program [path str, b Bytes] -> bool :performs [fs/Write] ; a new file that can be run
   (when (sys/has-zero path) (return false))
+  (when (str/starts-with path "/dev/") (return (write-ptr path (.data b) (.len b)))) ; root can remove /dev/null
   (unlink (core/cstr path))                                ; macOS stops a program whose signed file is changed in place
   (and (write-ptr path (.data b) (.len b)) (= (chmod (core/cstr path) 493) 0)))
 (defn write-temp [pre str, end str, s str] -> str :performs [fs/Write] ; a new private file `pre??????end`: its path, or "" after an error

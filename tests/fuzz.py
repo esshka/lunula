@@ -124,12 +124,12 @@ class G:
         q = s.q; z = s.zs = s.zs + 1; n, w, t = f'z{z}', f'w{z}', f't{z}'; by = q.random() < .25; b = '-b' * by; i = q.choice(iv)
         new = lambda: f'(bytes {q.randint(0, 4)})' if by else f'[{" ".join("1234"[:q.randint(1, 4)])}]'
         co = lambda: f'({q.choice("<>")} {i} {q.randint(-1, 4)})'
-        give = q.choice([w, w, w, f'(same{b} {w})', f'(if {co()} {w} {new()})', f'(do (.push {w} 1) {w})', f'(do (def {t} {w}) {t})', f'(at [{w}] 0)', new(), f'(do (def {t} {new()}) (.push {t} 1) {t})'])
+        give = q.choice([w, w, w, f'(same{b} {w})', f'(gone{b} {w})', f'(if {co()} {w} {new()})', f'(do (.push {w} 1) {w})', f'(do (def {t} {w}) {t})', f'(at [{w}] 0)', new(), f'(do (def {t} {new()}) (.push {t} 1) {t})'])
         put = q.choice([f'(set! {n} {give})'] * 3 + [f'(when {co()} (set! {n} {give}))', f'(match (Some {w}) ((Some {t}) (set! {n} {t})) (None (do)))'] + [f'(set! gv {w}) (set! {n} gv)'] * (not by))
         own = q.random() < .25  # the second name ends inside of the change
         x, y = (w, w) if own else q.choice([(n, w), (w, n)])
         end = lambda c: q.choice([f'(.clear {c})', f'(.push {c} 1)', f'(wipe{b} {c})'])
-        ways = [f'(wipe-def{b} {y})', f'(wipe-set{b} {y})', f'(wipe-if{b} {y})', f'(wipe-kept{b} {y})', end(f'(same{b} {y})'), end(f'(if {co()} {y} {new()})'), end(f'(do (def {t} {y}) {t})'), f'(let [{t} (fn [] (.clear {y}))] ({t}))']
+        ways = [f'(wipe-def{b} {y})', f'(wipe-set{b} {y})', f'(wipe-if{b} {y})', f'(wipe-kept{b} {y})', *[f'(wipe-take{b} {y})', end(f'(gone{b} {y})')] * 2, end(f'(same{b} {y})'), end(f'(if {co()} {y} {new()})'), end(f'(do (def {t} {y}) {t})'), f'(let [{t} (fn [] (.clear {y}))] ({t}))']
         way = q.choice(ways if own else ways + [end(y), f'(.clear {y})' if by else f'(when (> (.len {y}) 0) (+= acc (.pop {y})))'] * 3)
         k = q.randint(0, 2)
         test = lambda x: q.choice([(f'(and (>= {i} 0) (< {i} (.len {x})))', f'(+= acc (at {x} {i}))'), (f'(> (.len {x}) {k})', f'(+= acc (at {x} {k}))')])
@@ -204,7 +204,9 @@ PRE = '''(var fuel 3000)
 (defn pick [a i64, b i64] -> i64 :ensures (and (<= result a) (<= result b)) (if (< a b) a b))
 '''
 PRE += ''.join(f'''(defn same{b} [x {t}] -> {t} x)
+(defn gone{b} [x {t}] -> {t} (def y x) (take y))
 (defn wipe{b} [x {t}] (.clear x))
+(defn wipe-take{b} [x {t}] (def y x) (set! kept{b} (take y)) (.clear kept{b}))
 (defn wipe-def{b} [x {t}] (def y x) (.clear y))
 (defn wipe-set{b} [x {t}] (var y {new}) (set! y x) (wipe{b} y))
 (defn wipe-if{b} [x {t}] (.clear (if (> (.len x) 0) (same{b} x) {new})))

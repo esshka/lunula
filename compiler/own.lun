@@ -219,6 +219,7 @@
   (def nn (.len (.kids n)))
   (cond
     ((= k N-LOCAL) (ow-name (.x n) c to))
+    ((= k N-TAKE) (when (!= c W-USE) (ow-behind (.x n) c to))) ; the name ends here, but not a parameter whose value it has
     ((= k N-CLOS)
      (for [i 0 (.len (.ids n))]
        (when (holds-ptr (.ty (ow-local (at (.ids n) i)))) (ow-escape (at (.ids n) i)))))

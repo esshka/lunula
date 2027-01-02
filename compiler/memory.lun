@@ -27,6 +27,9 @@
 ;; type of a struct or an enum, with two exceptions: the program can make a null value of some types (see holds.lun), and a
 ;; global is null while its own first value is calculated. What is inside an enum is good only after the test of the tag.
 (var gd-seen (new (Vec i64)))
+(defn is-ready [a i64] -> bool                             ; is a the address of a global that has its value before any code can read it?
+  (def x (at vn-def a))
+  (and (= (.op x) M-ADR) (bit-has g-ready (.n x))))
 (defn is-good [i Ins] -> bool                              ; i can be a store too
   (when (if (= (.k i) A-FIX) (or hd-null-enum (!= (.n i) 0)) (and (>= (.k i) A-FLD) (bit-has hd-null (/ (- (.k i) A-FLD) 1024)))) (return false))
   (.clear gd-seen)
@@ -35,7 +38,7 @@
   (while (< k (.len gd-seen))
     (def x (at vn-def (at gd-seen k)))
     (def op (.op x))
-    (when (or (and (= op M-LD) (= (.k x) A-ANY)) (> k 60)) (return false))
+    (when (or (and (= op M-LD) (= (.k x) A-ANY) (not (is-ready (rep (.a x))))) (> k 60)) (return false))
     (when (= op M-PADD) (.push gd-seen (rep (.a x))))
     (when (is-merge op)
       (for [j 0 (.len (.args x))]
