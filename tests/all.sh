@@ -107,7 +107,8 @@ t_crypto() {
 t_keys() { python3 tests/keys.py; ok $? "chosen keys do not make a Map slow, and its secret changes nothing else"; }
 t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"
   python3 tests/lines.py; ok $? "fs/Reader and net/Reader: streams that stay open, and their capabilities"; }
-t_libraries() { python3 tests/library.py; ok $? "functions of a shared library, loaded at the first call"; }
+t_libraries() { python3 tests/library.py; ok $? "functions of a shared library, loaded at the first call"
+  python3 tests/callbacks.py; ok $? "C calls functions of the program"; }
 t_hot() { python3 tests/hot.py; ok $? "hot reload"; }
 t_lsp() { python3 tests/lsp.py; ok $? "lunula lsp: errors, definitions, types and names in an editor"; }
 t_fuzz() { python3 tests/fuzz.py "${FUZZ:-200}"; ok $? "verifier fuzzing"; }

@@ -599,7 +599,8 @@ called `error`. With `--checked-arith`, also if a number does not fit in `i64`. 
 ### `wasm_unsupported`
 
 The program uses something that does not exist in WebAssembly: an effect, a function for folders, programs or the
-terminal, a C function with a variable number of arguments, or a function from a shared library (`extern` with `:from`).
+terminal, a C function with a variable number of arguments, a function from a shared library (`extern` with `:from`), or a function for
+C to call (`raw/callback`).
 Give the function that asks a closure for the answer, or let the host do the work.
 
 ```lisp

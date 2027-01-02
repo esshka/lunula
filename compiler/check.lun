@@ -309,6 +309,39 @@
     (.push (.kids n) (check-val (kid e (+ i 1)) (if (= pt TY-I32) TY-I64 pt))))
   n)
 
+(def CALLBACK 2)                                           ; field x of an N-CAST from a function to its address for C; ids: the types for C
+
+(defn c-type [e Sexp, t i64] -> i64                        ; the type on our side: an i64 stands for an i32
+  (unless (or (= t TY-I64) (= t TY-I32) (= t TY-F64) (= t TY-PTR) (= t TY-NEVER))
+    (err e "type_mismatch" (str "a callback takes and gives only i64, i32, f64 and Ptr, not " (ty-name t))))
+  (if (= t TY-I32) TY-I64 t))
+
+(defn check-callback [e Sexp] -> Node
+  (def typed (and (= (nkids e) 5) (is-sym (kid e 3) "->")))
+  (unless (and (or typed (= (nkids e) 3)) (= (.tag (kid e 2)) S-VEC))
+    (return (fail e "syntax" "expected (raw/callback function [types] -> type), with the types that C uses")))
+  (def before g-errors)
+  (def ps (kid e 2))
+  (def ids (new (Vec i64))) (def as (new (Vec i64)))
+  (var floats 0)
+  (for [i 0 (nkids ps)]
+    (def t (parse-type (kid ps i)))
+    (.push ids t)
+    (.push as (c-type (kid ps i) t))
+    (when (= t TY-F64) (inc! floats)))
+  (def ret (if typed (c-type (kid e 4) (parse-type (kid e 4))) TY-VOID))
+  (when (> g-errors before) (return (node N-ERR TY-NEVER e)))
+  (when (or (> floats 8) (> (- (.len ids) floats) 6))      ; more are on the stack of C, where each system has its own rules
+    (return (fail e "arity_mismatch" "a callback takes at most 6 integers and addresses, and 8 floats; give the address of a struct for more")))
+  (def f (check-val (kid e 1) (fn-type as ret)))
+  (when (= (.ty f) TY-NEVER) (return f))
+  (unless (= (.k f) N-FNREF)
+    (return (fail (kid e 1) "type_mismatch" "`raw/callback` needs the name of a function: C cannot keep what a closure captures")))
+  (def n (node1 N-CAST TY-PTR e f))
+  (set! (.x n) CALLBACK)
+  (set! (.ids n) ids)
+  n)
+
 ;; (Point :x 1 :y 2) or (Point 1 2)
 (defn check-struct-lit [d i64, given i64, e Sexp, want i64] -> Node
   (def df (at g-defs d))

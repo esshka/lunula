@@ -159,6 +159,8 @@
 (defn wwhere [n Node] (wconst (wstr (place-of n))))
 
 (defn wcast [n Node]
+  (when (= (.x n) CALLBACK)
+    (diag (.file n) (.line n) (.col n) "wasm_unsupported" "`raw/callback` makes a function for C, and wasm32 has none; export a public function for the host") (return))
   (def f (.ty (nk n 0))) (def t (.ty n))
   (wgen (nk n 0))
   (cond

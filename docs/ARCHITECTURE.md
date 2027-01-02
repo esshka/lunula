@@ -28,6 +28,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |
 | 12 | `lower.lun`, `lower-program.lun` | typed AST to MIR: expressions and checks; whole programs and hot builds |
 | 12 | `libraries.lun` | `extern` with `:from`: the lookup at the first call, and the list for `lunula audit` |
+| 12 | `callbacks.lun` | `raw/callback`: a small function with the rules of C that calls a function of the program |
 | 12 | `trace.lun` | the place of each call in the source, for the calls that a program shows when it stops |
 | 12 | `checked.lun` | the code of an overflow check, in MIR and in wasm |
 | 12 | `release.lun` | the code that counts owners and releases values |
@@ -186,7 +187,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32; readers of lines on files, pipes, a terminal and sockets, and each way around their capability |
-| `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
+| `libraries` | calls into a shared library, what happens without it, and calls from C to the program, with both native backends and in a hot build |
 | `keys` | chosen keys do not make a `Map` slow; each run has a different secret, and the output of programs and of the compiler does not depend on it |
 | `hot` | edits to a running program |
 | `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |

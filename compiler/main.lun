@@ -27,6 +27,7 @@
 (include "release.lun")
 (include "lower.lun")
 (include "libraries.lun")
+(include "callbacks.lun")
 (include "output.lun")
 (include "checked.lun")
 (include "lower-program.lun")
