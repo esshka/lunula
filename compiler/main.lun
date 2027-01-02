@@ -63,6 +63,9 @@
 (include "wasm.lun")
 (include "wasm-release.lun")
 (include "fmt.lun")
+(include "doc.lun")
+(include "doc-files.lun")
+(include "lint.lun")
 
 (def VERSION "lunula 0.8.0 (self-hosted; octagon verifier; arm64, llvm, wasm32)")
 
@@ -102,7 +105,9 @@
   (println "      --target wasm32                 write a standalone .wasm module")
   (println "  lunula test <file or folder>...     run (deftest ...) blocks")
   (println "  lunula fmt [--check] <file or folder>...  format the source, or only name the files that differ")
+  (println "  lunula doc <file or folder>         print Markdown, or write one page per module under docs/")
   (println "  lunula check [--strict] <file.lun>  type-check and verify contracts")
+  (println "  lunula lint <file or folder>...     report likely mistakes in source code")
   (println "  lunula verify <file.lun>            also print proof counts")
   (println "  lunula audit <file.lun>             list declared and actual capabilities, and shared libraries")
   (println "  lunula expand <file.lun>            print the program after macro expansion")
@@ -495,7 +500,8 @@
 (defn name-count [cmd str] -> i64                          ; the names that a command takes: -1 is one or more, and -2 is not such a command
   (cond ((or (= cmd "check") (= cmd "verify") (= cmd "audit") (= cmd "expand")) 1)
         ((= cmd "emit-llvm") 2)
-        ((= cmd "test") -1)
+        ((= cmd "doc") 1)
+        ((or (= cmd "test") (= cmd "lint")) -1)
         ((or (= cmd "repl") (= cmd "lsp")) 0)
         (else -2)))
 (defn right-count [cmd str, names (Vec str), want i64] -> bool
@@ -541,7 +547,9 @@
     ((= cmd "repl") (cmd-repl))
     ((= cmd "lsp") (cmd-lsp))
     ((= cmd "test") (cmd-test names))
+    ((= cmd "doc") (cmd-doc (at names 0)))
     ((= cmd "check") (if (front (at names 0) false) (do (println "ok") 0) 1))
+    ((= cmd "lint") (cmd-lint names))
     ((= cmd "verify") (cmd-verify (at names 0)))
     ((= cmd "audit") (cmd-audit (at names 0)))
     ((= cmd "expand") (cmd-expand (at names 0)))

@@ -67,7 +67,7 @@
   (a-memx true 1 2 3 true 4) (is "ldr w1, [x2, x3, lsl #2]") (a-memx false 1 2 3 true 4) (is "str w1, [x2, x3, lsl #2]")
   (a-mem true 33 2 32 16 9) (is "ldr q1, [x2, #32]") (a-mem false 33 2 -16 16 9) (is "stur q1, [x2, #-16]") (a-mem true 33 2 24 16 9) (is "ldur q1, [x2, #24]")
   (a-mem true 33 2 1000 16 9) (is "add x9, x2, #1000; ldr q1, [x9]") (a-vmov 1 2) (is "mov v1.16b, v2.16b")
-  (def ws [1 2 4 8]) (def lanes ["16b" "8h" "4s" "2d"]) (def gp ["w" "w" "w" "x"]) (def bits ["b" "h" "s" "d"])
+  (def ws [1 2 4 8]) (def lanes ["16b" "8h" "4s" "2d"]) (def gp ["w" "w" "w" "x"])
   (for [q 0 4]
     (def k (at ws q)) (def l (at lanes q))
     (def three (fn [name str] -> str (str name " v1." l ", v2." l ", v3." l)))

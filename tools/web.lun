@@ -5,10 +5,10 @@
 (defmacro write-std [& names]
   `(do ~@(map (fn [n] `(fs/write-text ~(str "/std/" n) ~(read-file (str "std/" n)))) names)))
 (defn unpack []                                            ; the standard library travels inside the module
-  (write-std "core.lun" "core/heap.lun" "core/library.lun" "core/secret.lun" "core/trace.lun" "crypto.lun" "crypto/old.lun" "defer.lun"
-             "derive.lun" "effect.lun" "enc.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
-             "lisp.lun" "lisp/machine.lun" "lisp/prims.lun" "math.lun" "net.lun" "os.lun" "os/lines.lun" "proc.lun" "sort.lun"
-             "str.lun" "str/number.lun" "sys.lun" "term.lun" "time.lun" "ui.lun" "url.lun"))
+  (write-std "args.lun" "bigint.lun" "core.lun" "core/heap.lun" "core/library.lun" "core/secret.lun" "core/trace.lun" "crypto.lun" "crypto/old.lun" "csv.lun" "defer.lun"
+             "derive.lun" "effect.lun" "enc.lun" "format.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
+             "lisp.lun" "lisp/machine.lun" "lisp/prims.lun" "log.lun" "math.lun" "net.lun" "os.lun" "os/lines.lun" "proc.lun" "sort.lun"
+             "str.lun" "str/number.lun" "sys.lun" "term.lun" "time.lun" "toml.lun" "toml/scalar.lun" "ui.lun" "url.lun" "yaml.lun"))
 
 (defn compile [test bool] -> bool                          ; main.lun -> main.wasm
   (set! lunula/g-target "wasm32")

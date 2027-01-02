@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url json octagon soundness effects derive arm64 backends loops overflow net libraries os crypto keys hot lsp fuzz"
+ALL="examples runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 backends loops overflow net libraries os utilities crypto keys hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -25,7 +25,12 @@ t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures 
   python3 tests/commands.py; ok $? "the command line: each option, file and folder counts, or there is an error"; }
 t_calls() { python3 tests/calls.py; ok $? "the calls that a program shows when it stops"; }
 t_fmt() { python3 tests/fmt.py; ok $? "lunula fmt: the same tokens, one format, and no file lost"; }
+t_doc() { python3 tests/doc.py; ok $? "lunula doc: public declarations and up-to-date library pages"; }
 t_errors() { python3 tests/errors.py; ok $? "error codes: each program in docs/ERRORS.md"; }
+t_lint() {
+  python3 tests/lint.py; ok $? "lint rules, advice and line comments"
+  $L lint std examples compiler tools tests web bench; ok $? "no warnings in repository sources"
+}
 t_wasm() {  # the same program must print the same thing natively and as wasm
   for p in examples/hello examples/inventory examples/contracts examples/structs examples/embed_lisp tests/ownership tests/numbers tests/wraps tests/guarded tests/nulls; do
     $L run $p.lun > "$T/n" 2>&1 && $L build --target wasm32 $p.lun -o "$T/w.wasm" &&
@@ -69,6 +74,15 @@ t_json() {  # natively, as wasm, with a heap that finds leaks, and with AddressS
   [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/json.lun > /dev/null; ok $? "no leak: tests/json"
   tests/asan.sh tests/json.lun > /dev/null; ok $? "AddressSanitizer: tests/json"
 }
+t_formats() {
+  for b in $OWN llvm; do
+    LUNULA_BACKEND=$b $L run tests/formats.lun > "$T/formats"; ok $? "CSV, TOML and safe YAML with the backend $b"
+  done
+  LUNULA_HEAP=check $L build --target wasm32 tests/formats.lun -o "$T/formats.wasm" &&
+    node tests/run-wasm.mjs "$T/formats.wasm" > "$T/formats.w" && cmp "$T/formats" "$T/formats.w"; ok $? "native == wasm: tests/formats"
+  [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/formats.lun > /dev/null; ok $? "no leak: tests/formats"
+  tests/asan.sh tests/formats.lun > /dev/null; ok $? "AddressSanitizer: tests/formats"
+}
 t_octagon() { $L run tests/octagon.lun; ok $? "octagon closure vs textbook"; }
 t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
 t_effects() { for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/effects.lun > /dev/null; ok $? "effects with the backend $b"; done; }
@@ -107,6 +121,8 @@ t_crypto() {
 t_keys() { python3 tests/keys.py; ok $? "chosen keys do not make a Map slow, and its secret changes nothing else"; }
 t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"
   python3 tests/lines.py; ok $? "fs/Reader and net/Reader: streams that stay open, and their capabilities"; }
+t_utilities() { $L test tests/utilities.lun; ok $? "standard utilities"
+  python3 tests/utilities.py; ok $? "log lines on stderr and large integers against Python"; }
 t_libraries() { python3 tests/library.py; ok $? "functions of a shared library, loaded at the first call"
   python3 tests/callbacks.py; ok $? "C calls functions of the program"; }
 t_hot() { python3 tests/hot.py; ok $? "hot reload"; }

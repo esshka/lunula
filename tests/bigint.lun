@@ -1,0 +1,11 @@
+;; One pair per line from utilities.py. Print the inputs last to detect accidental mutation.
+(defn must [r (Result bigint/Int str)] -> bigint/Int (match r ((Ok x) x) ((Err e) (panic e))))
+(defn main []
+  (def input (fs/stdin))
+  (loop
+    (def line (match (.line input) ((Ok opt) opt) ((Err e) (panic (str e)))))
+    (def words (match line ((Some s) (str/split (str/trim s) 32)) (None (return))))
+    (def a (must (bigint/parse (at words 0))))
+    (def b (must (bigint/parse (at words 1))))
+    (println (bigint/add a b) " " (bigint/sub a b) " " (bigint/mul a b) " "
+             (must (bigint/div a b)) " " (must (bigint/mod a b)) " " (bigint/compare a b) " " a " " b)))

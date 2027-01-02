@@ -76,12 +76,47 @@ A `Result` that nobody uses is an error, because a failure would be lost: use `m
 
 ## Commands
 
-`lunula help` lists the commands. `check`, `verify`, `audit`, `expand` and `build` take one file, and `test` and `fmt` take many files and folders.
+`lunula help` lists the commands. `check`, `verify`, `audit`, `expand` and `build` take one file. `doc` takes one file or folder.
+`test`, `lint` and `fmt` take many files and folders.
 
 - An option can be in front of the file or after it: `lunula check f.lun --strict`. An option that the command does not know is an error. Write `./-a.lun` for a file whose name starts with `-`.
 - `run` and `watch` read options only in front of the file. All that comes after the file goes to your program, also if it starts with `-`.
 - A second file, a folder in place of a file, and a file that cannot be read are errors with status 1. An empty file is a correct program.
 - The source can come from a pipe: `cat f.lun | lunula check /dev/stdin`.
+
+## Lint
+
+`lunula lint a.lun src/` reads the files and the `.lun` files under each folder, following `include` in the same module.
+A private helper in a shared include counts as used if any program in the lint run refers to it.
+Lint reads declarations from modules named in `use` to recognize macros and values kept for `drop`, including aliases and individual imports.
+To see warnings inside an imported module, include it in the command.
+
+It prints each warning to standard error with the file, line, column, rule and a suggestion. It is silent on success.
+The exit status is 1 for a warning or a read error, 0 otherwise. Run `lunula check` for types and contracts. It prints no lint warnings.
+
+| Rule | What to look for |
+| --- | --- |
+| `unused-local` | A local binding that nobody reads. A write alone does not read it. Prefix an intentionally unused name with `_`. |
+| `unused-function` | A private `defn-` with no reference outside itself. A public function can have callers in other modules or on the web. |
+| `unused-import` | An unused module in `use`, or an unused name in its list of imports. |
+| `never-mutated` | A local `var` that could be a `def`, or a `let` binding that can lose `mut`. Changing a field does not reassign the binding. |
+| `unreachable` | The first expression after a direct `return` or `panic` in a body. |
+| `constant-condition` | A test with a known answer, for example `(< 3 2)`. An explicit `(while true ...)` is a loop by choice. |
+| `shadow` | An inner binding with the name of a local or parameter still in scope. |
+
+To allow one rule on one line, put `; lint: allow` and the rule name at the end of that line.
+
+```lisp
+(defn report [total i64]
+  (let [total (+ total 1)]     ; lint: allow shadow
+    (println total)))
+```
+
+Lint reads source before macro expansion. If a macro could assign to a local passed as an argument, lint withholds
+`never-mutated` for that local. A direct read such as `(println ~x)` in a macro template still allows the warning.
+Lint follows simple integer and boolean expressions through immutable bindings. It leaves parameters and loop counters out of
+`unused-local` and accounts for a struct kept alive for its own `drop` or a field's `drop`. It also allows for a function
+returning a struct when ownership is unclear. Lint related modules together so that references between them are visible.
 
 ## Tests
 
@@ -117,6 +152,31 @@ You choose the line breaks; `fmt` sets the rest:
 
 If a file has an open bracket, an open string or another error of this kind, `fmt` prints the place, does not change the file, and continues with
 the next one. Its status is then 1.
+
+## API reference
+
+`lunula doc math.lun` prints a Markdown page on standard output. Put ordinary comment lines directly above a definition to document it.
+
+```lisp
+;; Return the larger of two numbers.
+;; Equal arguments give the same number back.
+(defn larger [a i64, b i64] -> i64
+  :ensures (and (>= result a) (>= result b))
+  (if (> a b) a b))
+```
+
+A blank line separates a comment from the definition. Use a line with just `;;` for a paragraph break. Comments after code and
+`#| |#` blocks stay out of the page. The reference shows public functions and methods, structs, enums, type aliases, capabilities and
+macros in source order. It keeps the declared contracts and capabilities, leaves out bodies and `defn-` helpers, and lists names
+without documentation at the end. It reads each file on its own, without following `use` or `include` or running macros.
+
+`lunula doc std` writes one page per `.lun` file under [docs/std](std/), including [std/core](std/core.md) and
+[std/str/number](std/str/number.md). For any folder it uses `docs/<folder name>/` in the current directory and keeps the subfolders.
+It skips hidden entries and symlinks, prints each page it writes, and refuses to replace files without the generated header.
+
+From the repository root, run `make && bin/lunula doc std` to refresh the reference. `tests/all.sh doc` compares a fresh copy
+with the checked-in pages and reports missing, changed and extra pages. If you rename or remove a module, review and remove
+its obsolete page yourself. The generator never deletes it.
 
 ## Generics
 
@@ -434,7 +494,7 @@ first one counts; two equal keys of a `Map` are an error. An `i64` needs a numbe
 (use ops [twice])            ; twice, unprefixed; macros too
 ```
 
-Standard modules load on first use, no `use` needed: `str fs os proc term sys time math json sort hash crypto enc
+Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash crypto enc
 net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
 
 A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
@@ -444,6 +504,163 @@ object or an array inside it, `(json/parse (.get-json doc "tags"))` makes a docu
 White space in front, a sign, `.5`, `5.` and `1e3` are allowed, and the text after the number is ignored: `"1.5 kg"` is 1.5, and `"1e"` is 1.0. `inf`, `infinity`
 and `nan` are numbers too, in any case of the letters. Without a number the result is 0.0. A number that is too large gives `inf`. Do not use hexadecimal
 numbers such as `0x10` or `nan(7)`: native programs read them as C does, and wasm32 does not.
+
+### Command line arguments
+
+Use the same list for parsing and help. Include the dashes in option names.
+
+```lisp
+(def specs [(args/flag "--verbose" "show each file")
+            (args/option "--output" "FILE" "write here")
+            (args/command "copy" "copy files") (args/command "move" "move files")])
+(defn main [] :with [sys/Args]
+  (match (args/read "tool" specs)
+    ((Err e) (eprintln e))
+    ((Ok a) (if (!= a.help "")
+                (print a.help)
+                (println a.command " " (str/join a.positions " ") " -> " (.get-or a.options "--output" "."))))))
+```
+
+- `args/read` skips the program name. In pure code use `(args/parse "tool" specs ["copy" "a" "--output=b"])`.
+  Both give `(Result args/Parsed str)`. A misspelled option comes back in an `Err` with the nearest name by byte edit distance.
+- `(.has a.options "--verbose")` tests a flag. Use `--output b` or `--output=b`. The last value wins.
+  Use the equals sign for a value that looks like an option. A lone `-` and all words after `--` are positional.
+- With commands, the first positional word selects one. Otherwise `a.command` is `""`. The remaining words are in `a.positions`.
+- `--help` returns early with `a.help` set to `(args/help "tool" specs)`. Otherwise it is empty. Like other flags, `--help` takes no value.
+  Both `--help=x` and `--help=` give `Err`. The caller decides what to print and when to exit.
+
+### UTC and elapsed time
+
+Both clocks are allowed with `:with [pure]`. Measure intervals with `(time/now-ns)` and `(time/ms-since start)`.
+For the date use `(time/now)`, which reads whole Unix seconds from the system clock. It can go backwards.
+
+```lisp
+(defn today [] -> (Result time/Date str) :with [pure]
+  (time/date (try! (time/now))))
+```
+
+| Call | Value inside `Ok` |
+|---|---|
+| `(time/date -1)` | A UTC `time/Date` with fields `year`, `month`, `day`, `hour`, `minute`, `second` |
+| `(time/timestamp (new time/Date 1969 12 31 23 59 59))` | `-1`, one second before 1970 |
+| `(time/format-iso -1)` | `"1969-12-31T23:59:59Z"` |
+| `(time/parse-iso "1970-01-01T00:59:59+01:00")` | `-1` |
+
+The UTC functions return `Err` with a message for a clock failure, invalid input or a date outside Gregorian years 1 through 9999.
+ISO 8601 input takes the form `YYYY-MM-DDTHH:MM:SS` followed by `Z` or `±HH:MM`. There are no fractional seconds, leap seconds or named zones.
+
+### Logs
+
+```lisp
+(def logger (new log/Logger log/Info log/Json))
+(defn report [path str] -> (Result bool str)
+  (.write logger log/Info (fn [] (str "opened " path))))
+```
+
+The minimum level includes itself. In order the levels are `log/Debug`, `log/Info`, `log/Warn` and `log/Error`. Set the minimum to
+`log/Off` for silence. When `(.enabled? logger level)` is false, `.write` returns `(Ok false)` without reading the clock or calling the function.
+Otherwise it prints one line to stderr and returns `(Ok true)`, or gives `Err` if the timestamp failed.
+`log/Json` writes an object with `time`, `level` and `message`. If the message contains invalid UTF-8, it returns `Err` without writing any bytes.
+`log/Text` separates the same fields with spaces and escapes line breaks.
+Both formats use ISO 8601 UTC.
+
+### Large integers
+
+`(bigint/parse "-12345678901234567890")` gives a `(Result bigint/Int str)`. Give decimal digits with an optional sign.
+`(str n)` writes the number without extra zeroes. Arithmetic leaves both inputs unchanged.
+
+| Call | Result |
+|---|---|
+| `(bigint/add a b)`, `(bigint/sub a b)`, `(bigint/mul a b)` | The sum, difference or product |
+| `(bigint/compare a b)` | `-1`, `0` or `1` for less, equal or greater. `=` and `!=` work too |
+| `(bigint/div a b)`, `(bigint/mod a b)` | The quotient rounded down or the remainder, each inside `Ok` |
+| `(bigint/divmod a b)` | Both in one pass, as fields `quotient` and `remainder` of a `bigint/Division` inside `Ok` |
+
+A nonzero remainder has the divisor's sign. For example, dividing 7 by −3 gives −3 with remainder −2.
+All three division functions give `Err` for a zero divisor.
+
+### CSV, TOML and safe YAML
+
+All three codecs work with `:with [pure]` and on wasm32. Each reader returns a `Result`. On bad input,
+`(Err e)` gives a `format/Error` with `e.message`, `e.line` and `e.column`. Both positions start at 1.
+A column counts bytes. A CRLF counts as one line break.
+
+```lisp
+(defn main [] :with [pure]
+  (match (csv/parse "name,city\r\nAda,\"Vienna, AT\"\r\n")
+    ((Ok rows) (println (at (at rows 1) 1)))
+    ((Err e) (println e.line ":" e.column " " e.message)))
+  (def settings (format/value "table" ""))
+  (.put settings.fields "port" (format/value "integer" "8080"))
+  (match (toml/write settings)
+    ((Ok text) (println text))
+    ((Err why) (println why))))
+```
+
+**CSV.** `(csv/parse text)` gives a `(Vec (Vec str))` on success. The first record is a row like any other.
+A comma separates fields. Use double quotes around a field with a comma, line break or quote, and double
+each quote within it. Spaces, empty fields and line breaks inside a quoted field survive unchanged.
+The last record needs no line break. Empty input gives no records. A blank line has one empty field.
+
+`(csv/parse-strict text)` requires the printable ASCII grammar of RFC 4180, CRLF between records and as
+many fields in each record as in the first one. `csv/parse` also accepts LF, different row lengths and
+arbitrary bytes in fields, including UTF-8. `(csv/write rows)` gives a `str` with CRLF after every row.
+Give it at least one field per row. A zero-field row writes the same blank line as one empty field.
+
+**Trees.** `(toml/parse text)` and `(yaml/parse text)` give a `format/Value` on success. Inspect `v.kind`,
+or make a value with `(format/value kind text)`. Collections take `""` for text.
+
+| `v.kind` | Where the data is |
+|---|---|
+| `"table"` | `v.fields`, an insertion-ordered `(Map str format/Value)`. Use `(.get v.fields "port")` for an `Option`. |
+| `"array"` | `v.items`, a `(Vec format/Value)` |
+| `"string"` | `v.text`, the decoded string |
+| `"bool"`, `"integer"`, `"float"` | `v.text`, the scalar spelling. Use `str/to-i64` or `str/to-f64` when the number fits. |
+| `"date-local"`, `"time-local"`, `"datetime-local"`, `"datetime"` | TOML only. `v.text` uses seconds, `T` between date and time and `Z` or an offset for `"datetime"`. |
+| `"null"` | YAML only. `v.text` is `"null"`. |
+
+`(toml/write v)` and `(yaml/write v)` return `(Result str str)`. An error describes an invalid tree,
+such as an integer with nonnumeric text. Both require UTF-8, reject duplicate keys on input and limit
+nesting to 64 levels below the root. They preserve the data and key order. Comments and layout are lost.
+
+**TOML.** `toml/parse` reads TOML 1.1. `toml/parse-1-0` rejects the 1.1 extensions, including `\xHH`,
+`\e`, times without seconds and multiline or trailing-comma inline tables. Both read quoted and dotted
+keys, multiline strings, arrays, tables and arrays of tables. Integers must fit `i64` and come back in
+decimal without a plus sign or leading zeros. Floats keep their spelling except for digit separators.
+Fractional seconds keep all digits. Leap seconds are unsupported. The writer needs a table at the root
+and uses TOML 1.0 syntax with quoted keys and inline tables. For caller-built scalars use the spelling
+the reader returns, such as `"1.0"` for a float and `"07:30:00"` for a local time.
+
+**YAML subset.** Start one document in column one. Use spaces to indent a block under a key or a dash.
+Siblings must line up. Write `key: value` for a mapping entry and `- value` for a sequence entry.
+A sequence entry may start a mapping on the same line. Use `[]` and `{}` for empty collections.
+A comment starts with `#` at the start of a line or after a space.
+
+- Keys are strings. Values may be collections or single-line scalars. Only `true`, `false`, `null` and
+  numbers with JSON syntax have implicit types. For example, `yes`, `01` and `2026-07-05` are strings.
+- Double a single quote inside single quotes. Double quotes allow `\"`, `\\`, `\b`, `\t`, `\n`, `\f`, `\r`,
+  `\e` and Unicode scalar escapes with `\x`, `\u` or `\U` and 2, 4 or 8 hex digits. The writer quotes all
+  keys and strings. Quote punctuation that can start a YAML construct, brackets, quotes and a colon
+  followed by a space. Write `null` explicitly for a missing value.
+- Tags, anchors, aliases, plain `<<` merge keys, directives, document markers, tabs, nonempty flow
+  collections, block scalars and multiline strings are refused. A quoted `"<<"` is an ordinary key.
+  There is no object construction or reference expansion.
+
+**Reproducing the TOML fixture run.** From the repository root, with the usual test tools, run
+
+```sh
+make
+suite=$(mktemp -d)
+git clone https://github.com/toml-lang/toml-test.git "$suite/toml-test"
+git -C "$suite/toml-test" checkout --detach 96fd088448ec0f4d9f061c730ed7854399c46faf
+python3 tests/toml-test.py "$suite/toml-test"
+```
+
+At that revision the official `files-toml-1.0.0` manifest passed 208/208 valid and 509/509 invalid cases.
+`files-toml-1.1.0` passed 218/218 valid and 502/502 invalid. The runner compares typed values against
+the upstream JSON, checks rejection with locations, writes and rereads every valid document and compares
+native and wasm32 output byte for byte. This tests the writer by round trip. It does not run the separate
+upstream Go encoder harness. The regular `tests/all.sh formats` group runs offline.
 
 ### URLs
 

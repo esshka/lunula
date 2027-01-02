@@ -1,0 +1,25 @@
+;; tests/utilities.py checks the two output streams independently.
+(var calls 0)
+(defn message [] -> str (inc! calls) (str "step " calls))
+(defn (must T) [r (Result T str)] -> T (match r ((Ok x) x) ((Err e) (panic e))))
+(defn main []
+  (def a (must (args/read "log" [(args/option "--name" "NAME" "who to greet")])))
+  (def name (.get-or a.options "--name" ""))
+  (assert= (.len a.positions) 0)
+  (def text (new log/Logger log/Info log/Text))
+  (def json (new log/Logger log/Warn log/Json))
+  (def silent (new log/Logger log/Off log/Text))
+  (assert (not (must (.write silent log/Error (fn [] (message))))))
+  (assert (not (must (.write text log/Debug (fn [] (message))))))
+  (assert (not (must (.write json log/Info (fn [] (str (message) "\xff"))))))
+  (assert= calls 0)
+  ;; utilities.py checks that no bytes from a rejected message reach stderr.
+  (each [bad ["\xff" "a\x80" "\xc0\x80" "\xe0\x80\x80" "\xed\xa0\x80" "\xf0\x80\x80\x80"
+              "\xf4\x90\x80\x80" "\xf5\x80\x80\x80" "\xe2x\x80" "\xc2" "\xe2\x82" "\xf0\x9f\x98"]]
+    (match (.write json log/Warn (fn [] bad))
+      ((Err e) (assert (str/contains e "UTF-8")))
+      ((Ok _) (panic "accepted malformed UTF-8"))))
+  (assert (must (.write text log/Info (fn [] (str (message) "\nnext\r")))))
+  (assert (must (.write json log/Warn (fn [] (str (message) " " name "\n\t\0")))))
+  (assert (must (.write json log/Error (fn [] (message)))))
+  (assert= calls 3))

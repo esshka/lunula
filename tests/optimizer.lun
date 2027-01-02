@@ -162,7 +162,7 @@
 
 ;; the index test in front of the loop can be for another array: then the step must not continue there
 (defn look-and-search [v (Vec i64), b (Vec i64), from i64, x i64] -> i64
-  (var i from) (set! (at b 0) (at v i)) (def unused (at b i)) (while (< (at v i) x) (inc! i)) i)
+  (var i from) (set! (at b 0) (at v i)) (def _unused (at b i)) (while (< (at v i) x) (inc! i)) i)
 (deftest "a search after a look at a short array"
   (def v (new (Vec i64)))
   (for [i 0 100] (.push v (* i 10)))

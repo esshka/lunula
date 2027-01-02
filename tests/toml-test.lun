@@ -1,0 +1,40 @@
+;; Included by toml-test.py. Emit the typed JSON for each successful decode.
+(use std/format)
+(use std/toml)
+(use std/json)
+
+(defn- typed [v format/Value, out StringBuilder]
+  (cond
+    ((= v.kind "table")
+     (.push out "{")
+     (for [i 0 (.len v.fields)]
+       (when (> i 0) (.push out ","))
+       (.push out (json/quote-str (.key-at v.fields i)))
+       (.push out ":")
+       (typed (.val-at v.fields i) out))
+     (.push out "}"))
+    ((= v.kind "array")
+     (.push out "[")
+     (each [i x v.items] (when (> i 0) (.push out ",")) (typed x out))
+     (.push out "]"))
+    (else (.push out (str "{\"type\":\"" v.kind "\",\"value\":" (json/quote-str v.text) "}")))))
+
+(defn- dump [v format/Value] -> str
+  (def out (new StringBuilder))
+  (typed v out)
+  (.finish out))
+
+(defn- fixture [s str, modern bool] ; lint: allow unused-function
+  (match (if modern (toml/parse s) (toml/parse-1-0 s))
+    ((Err e)
+     (assert (and (> e.line 0) (> e.column 0)))
+     (println (json/quote-str (str e.line ":" e.column " " e.message))))
+    ((Ok v)
+     (def expected (dump v))
+     (match (toml/write v)
+       ((Err why) (panic why))
+       ((Ok text)
+        (match (toml/parse-1-0 text)
+          ((Err e) (panic (str text " " e.message)))
+          ((Ok again) (assert= (dump again) expected)))))
+     (println expected))))

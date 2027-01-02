@@ -14,8 +14,7 @@
   0)
 
 (defn- bind-args [l Lisp, f i64, args i64] -> i64          ; new environment for a closure call
-  (var env (cell l T-ENV 0 0 (fld l f 2) 0))               ; scope marker: inner defines go right after it
-  (def scope env)
+  (def scope (cell l T-ENV 0 0 (fld l f 2) 0))             ; scope marker: inner defines go right after it
   (var p (car l (fld l f 1))) (var a args)
   (while (pair? l p)
     (def s (car l p))
@@ -96,12 +95,12 @@
                          (def r2 (cdr l r))
                          (def a2 (if (= r2 NIL) 0 (simple l r2 env)))
                          (when (or (= r2 NIL) (and (!= a2 0) (= (cdr l r2) NIL)))
-                           (def id (fld l v 1))
+                           (def prim (fld l v 1))
                            (def n (if (= r2 NIL) 1 2))
-                           (when (and (>= n (at l.pmin id)) (<= n (at l.pmax id)))
-                             (def fast (if (= n 2) (small-int l id a1 a2) 0))
+                           (when (and (>= n (at l.pmin prim)) (<= n (at l.pmax prim)))
+                             (def fast (if (= n 2) (small-int l prim a1 a2) 0))
                              (set! val (if (!= fast 0) fast
-                                           (apply-prim l id (cons l a1 (if (= n 2) (cons l a2 NIL) NIL)) n)))
+                                           (apply-prim l prim (cons l a1 (if (= n 2) (cons l a2 NIL) NIL)) n)))
                              (set! mode M-RET)
                              (continue)))))
                      (cond ((= v 0) (fail l (str "unbound variable: " (text l h))) (do))

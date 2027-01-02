@@ -1,0 +1,160 @@
+;; Nine decimal digits leave room for a product, an existing limb and a carry in i64.
+(def BASE 1000000000)
+
+;; A signed integer, least significant limb first. Zero has no limbs and no sign.
+(defstruct Int [negative bool, limbs (Vec i64)])
+
+(defn- trim [v (Vec i64)]
+  (while (and (> (.len v) 0) (= (.last v) 0)) (.pop v)))
+
+(defn- number [negative bool, v (Vec i64)] -> Int
+  (trim v)
+  (Int (and negative (> (.len v) 0)) v))
+
+;; Read one or more decimal digits with an optional leading + or -.
+(defn parse [s str] -> (Result Int str)
+  (def negative (str/starts-with s "-"))
+  (def start (if (or negative (str/starts-with s "+")) 1 0))
+  (when (= start (.len s)) (return (Err "expected decimal digits")))
+  (def v (new (Vec i64)))
+  (var end (.len s))
+  (while (> end start)
+    (def lo (max start (- end 9)))
+    (var n 0)
+    (for [i lo end]
+      (def c (at s i))
+      (unless (and (>= c \0) (<= c \9)) (return (Err (str "expected a decimal digit at byte " i))))
+      (set! n (+ (* n 10) (- c \0))))
+    (.push v n)
+    (set! end lo))
+  (Ok (number negative v)))
+
+(defn- magnitude [a (Vec i64), b (Vec i64)] -> i64
+  (when (!= (.len a) (.len b)) (return (if (< (.len a) (.len b)) -1 1)))
+  (var i (.len a))
+  (while (> i 0)
+    (dec! i)
+    (when (!= (at a i) (at b i)) (return (if (< (at a i) (at b i)) -1 1))))
+  0)
+
+;; Return -1, 0 or 1 when a is less than, equal to or greater than b.
+(defn compare [a Int, b Int] -> i64
+  (when (!= a.negative b.negative) (return (if a.negative -1 1)))
+  (if a.negative (magnitude b.limbs a.limbs) (magnitude a.limbs b.limbs)))
+
+(impl Int
+  ;; Equality compares values even when they came from different spellings.
+  (defn = [self, other Int] -> bool (= (compare self other) 0))
+
+  ;; (str n) gives decimal text without a leading plus or redundant zeroes.
+  (defn show [self] -> str
+    (var i (.len self.limbs))
+    (when (= i 0) (return "0"))
+    (def out (new StringBuilder (+ 1 (* i 9))))
+    (when self.negative (.push-byte out \-))
+    (while (> i 0)
+      (dec! i)
+      (def digits (str (at self.limbs i)))
+      (when (< (+ i 1) (.len self.limbs))
+        (for [j (.len digits) 9] (.push-byte out \0)))
+      (.push out digits))
+    (.finish out)))
+
+(defn- limb [v (Vec i64), i i64] -> i64 (if (< i (.len v)) (at v i) 0))
+
+(defn- sum [a (Vec i64), b (Vec i64)] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (var carry 0)
+  (for [i 0 (max (.len a) (.len b))]
+    (def n (+ (+ (limb a i) (limb b i)) carry))
+    (.push out (% n BASE))
+    (set! carry (/ n BASE)))
+  (when (> carry 0) (.push out carry))
+  out)
+
+;; The caller orders the magnitudes so the last limb needs no borrow.
+(defn- difference [a (Vec i64), b (Vec i64)] -> (Vec i64)
+  (def out (new (Vec i64)))
+  (var borrow 0)
+  (for [i 0 (.len a)]
+    (def n (- (- (at a i) (limb b i)) borrow))
+    (set! borrow (if (< n 0) 1 0))
+    (.push out (+ n (* borrow BASE))))
+  (trim out)
+  out)
+
+;; The sum a + b, leaving both inputs unchanged.
+(defn add [a Int, b Int] -> Int
+  (cond ((= a.negative b.negative) (number a.negative (sum a.limbs b.limbs)))
+        ((< (magnitude a.limbs b.limbs) 0) (number b.negative (difference b.limbs a.limbs)))
+        (else (number a.negative (difference a.limbs b.limbs)))))
+
+;; The difference a - b.
+(defn sub [a Int, b Int] -> Int
+  (add a (Int (and (not b.negative) (> (.len b.limbs) 0)) b.limbs)))
+
+;; The product a * b.
+(defn mul [a Int, b Int] -> Int
+  (def out (new (Vec i64)))
+  (for [i 0 (+ (.len a.limbs) (.len b.limbs))] (.push out 0))
+  (each [i x a.limbs]
+    (var carry 0)
+    (each [j y b.limbs]
+      (def n (+ (+ (* x y) (at out (+ i j))) carry))
+      (set! (at out (+ i j)) (% n BASE))
+      (set! carry (/ n BASE)))
+    (set! (at out (+ i (.len b.limbs))) carry))
+  (number (!= a.negative b.negative) out))
+
+;; Reuse the same scratch vector for every trial digit of long division.
+(defn- scale [v (Vec i64), digit i64, out (Vec i64)]
+  (.clear out)
+  (var carry 0)
+  (each [x v]
+    (def n (+ (* x digit) carry))
+    (.push out (% n BASE))
+    (set! carry (/ n BASE)))
+  (when (> carry 0) (.push out carry)))
+
+;; The previous remainder was below b, so the next digit is strictly below BASE.
+(defn- digit [r (Vec i64), b (Vec i64), scratch (Vec i64)] -> i64
+  (when (< (magnitude r b) 0) (return 0))
+  (var lo 1) (var hi BASE)
+  (while (> (- hi lo) 1)
+    (def mid (/ (+ lo hi) 2))
+    (scale b mid scratch)
+    (if (> (magnitude scratch r) 0) (set! hi mid) (set! lo mid)))
+  lo)
+
+;; Both results of a single division, with a = quotient * b + remainder.
+(defstruct Division [quotient Int, remainder Int])
+
+;; Divide once for both answers. A zero divisor returns Err.
+(defn divmod [a Int, b Int] -> (Result Division str)
+  (when (= (.len b.limbs) 0) (return (Err "division by zero")))
+  (var q (new (Vec i64)))
+  (var r (new (Vec i64)))
+  (def scratch (new (Vec i64)))
+  (var i (.len a.limbs))
+  (while (> i 0)
+    (dec! i)
+    (def x (at a.limbs i))
+    (when (or (> x 0) (> (.len r) 0)) (.insert r 0 x))
+    (def d (digit r b.limbs scratch))
+    (.push q d)
+    (when (> d 0)
+      (scale b.limbs d scratch)
+      (set! r (difference r scratch))))
+  (.reverse q)
+  (def negative (!= a.negative b.negative))
+  ;; Round towards minus infinity. Exact division needs no adjustment.
+  (when (and negative (> (.len r) 0))
+    (set! q (sum q [1]))
+    (set! r (difference b.limbs r)))
+  (Ok (Division (number negative q) (number b.negative r))))
+
+;; Floor division, as in Python's a // b. Err for b = 0.
+(defn div [a Int, b Int] -> (Result Int str) (Ok (.quotient (try! (divmod a b)))))
+
+;; The remainder has the sign of b or is zero. Err for b = 0.
+(defn mod [a Int, b Int] -> (Result Int str) (Ok (.remainder (try! (divmod a b)))))

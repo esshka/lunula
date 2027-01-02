@@ -13,6 +13,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- `lunula doc file.lun` prints a Markdown API reference with signatures, contracts, capabilities and comments.
+  `lunula doc std` regenerates the [standard library pages](docs/std/). See [API reference](docs/LANGUAGE.md#api-reference).
+- `args` parses flags, values, commands and positional arguments. It builds `--help` from the same declarations and suggests the nearest name for a misspelled option.
+- `time/now` reads Unix seconds, also in pure code. `time` converts between seconds, UTC calendar dates and ISO 8601 text.
+- `log` writes timestamped text or JSON to stderr. Disabled levels skip the function that builds the message.
+- `bigint` reads and writes signed decimal integers of any size and supports comparison, addition, subtraction, multiplication, floor division and modulo.
+- [`lunula lint`](docs/LANGUAGE.md#lint) reports unused names and imports, unnecessary mutability, unreachable code, constant conditions and shadowing.
+  It recognizes shared helpers across includes, imported values held for `drop` and possible assignments through macros.
+  A warning gives the source location and a suggestion, and sets the exit status to 1. Allow one rule on a line with `; lint: allow rule-name`.
+- [CSV, TOML and safe YAML](docs/LANGUAGE.md#csv-toml-and-safe-yaml) readers and writers work in pure code and on wasm32.
+  Parse errors give a line and column. TOML supports 1.0 and 1.1, and YAML accepts a block-style subset without tags, anchors or aliases.
 - `(raw/callback f [types] -> type)` gives C the address of a function, for example for `signal` or `qsort`. It works with both code generators and keeps its
   address in a hot build. On x86-64, C could not call a Lunula function before: a program that read the code out of a closure with `raw/load` crashed. Use
   `raw/callback` in its place. It needs `ffi/Raw`, and is an error on wasm32. See [Functions that C calls](docs/LANGUAGE.md#functions-that-c-calls).
@@ -20,6 +31,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- `args` reports that `--help=x` gives a value to a flag. `log/Json` returns `Err` without writing a line when the message contains invalid UTF-8.
 - On macOS, a build with `-o /dev/stdout` could write over its own source, if the standard output was this file. `fs/same-file` did not see that `/dev/stdout` or
   `/dev/fd/1` leads to it. Now the build is refused, as on Linux.
 - `lunula build --emit-mir /dev/stdin -o /dev/stdout` works in a terminal again. 0.7.1 and 0.8.0 refused it.

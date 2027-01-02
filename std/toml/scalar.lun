@@ -1,0 +1,98 @@
+;; Scalars are text with a type. Keep all decimal places, even beyond f64 precision.
+
+(defn- digit? [c i64] -> bool (and (>= c \0) (<= c \9)))
+(defn- sign? [c i64] -> bool (or (= c \+) (= c \-)))
+(defn- pair [s str, i i64] -> i64
+  (def a (str/byte-at s i)) (def b (str/byte-at s (+ i 1)))
+  (if (and (digit? a) (digit? b)) (+ (* 10 (- a \0)) (- b \0)) -1))
+
+(defn- date? [s str] -> bool
+  (def century (pair s 0)) (def year (pair s 2)) (def m (pair s 5)) (def day (pair s 8))
+  (unless (and (>= century 0) (>= year 0) (= (str/byte-at s 4) \-) (= (str/byte-at s 7) \-)
+               (>= m 1) (<= m 12) (>= day 1)) (return false))
+  (def leap (= (% (if (= year 0) century year) 4) 0))
+  (<= day (cond ((= m 2) (if leap 29 28)) ((or (= m 4) (= m 6) (= m 9) (= m 11)) 30) (else 31))))
+
+(defn- clock? [s str, i i64] -> bool
+  (def h (pair s i)) (def m (pair s (+ i 3)))
+  (and (>= h 0) (< h 24) (= (str/byte-at s (+ i 2)) \:) (>= m 0) (< m 60)))
+
+(defn- temporal [s str, modern bool] -> (Option format/Value)
+  (def date (= (str/byte-at s 4) \-))
+  (def n (.len s))
+  (when date
+    (unless (date? s) (return None))
+    (when (= n 10) (return (Some (format/value "date-local" s))))
+    (def sep (str/byte-at s 10))
+    (unless (or (= sep \T) (= sep \t) (= sep 32)) (return None)))
+  (def start (if date 11 0))
+  (unless (clock? s start) (return None))
+  (var i (+ start 5))
+  (def seconds (= (str/byte-at s i) \:))
+  (if seconds
+      (do
+        (def sec (pair s (+ i 1)))
+        (when (or (< sec 0) (> sec 59)) (return None))
+        (+= i 3)
+        (when (= (str/byte-at s i) \.)
+          (inc! i)
+          (unless (digit? (str/byte-at s i)) (return None))
+          (while (digit? (str/byte-at s i)) (inc! i))))
+      (unless modern (return None)))
+  (def text (str (if date (str (str/slice s 0 10) "T") "") (str/slice s start i) (if seconds "" ":00")))
+  (when (= i n) (return (Some (format/value (if date "datetime-local" "time-local") text))))
+  (unless date (return None))
+  (def z (at s i))
+  (cond ((and (or (= z \Z) (= z \z)) (= n (+ i 1))) (Some (format/value "datetime" (str text "Z"))))
+        ((and (sign? z) (= n (+ i 6)) (clock? s (+ i 1))) (Some (format/value "datetime" (str text (str/slice s i n)))))
+        (else None)))
+
+;; Underscores must separate two digits in the same part.
+(defn- digits [s str, from i64, base i64] -> i64
+  (var i from)
+  (while true
+    (def d (format/hex-digit (str/byte-at s i)))
+    (when (or (< d 0) (>= d base)) (return -1))
+    (inc! i)
+    (def c (str/byte-at s i))
+    (def next (format/hex-digit c))
+    (cond ((= c \_) (inc! i))
+          ((or (< next 0) (>= next base)) (return i))))
+  i)
+
+(defn- integer [s str, start i64, base i64] -> (Option format/Value)
+  ;; Count down to allow the asymmetric minimum without overflowing.
+  (def neg (= (at s 0) \-))
+  (def limit (if neg -9223372036854775808 -9223372036854775807))
+  (var v 0)
+  (for [i start (.len s)]
+    (def c (at s i))
+    (when (= c \_) (continue))
+    (def d (format/hex-digit c))
+    (when (< v (/ (+ limit d) base)) (return None))
+    (set! v (- (* v base) d)))
+  (Some (format/value "integer" (str (if neg v (- v))))))
+
+(defn- scalar [s str, modern bool] -> (Option format/Value)
+  (when (or (= s "true") (= s "false")) (return (Some (format/value "bool" s))))
+  (def n (.len s))
+  (def start (if (sign? (str/byte-at s 0)) 1 0))
+  (def word (str/slice s start n))
+  (when (or (= word "nan") (= word "inf")) (return (Some (format/value "float" s))))
+  (unless (digit? (str/byte-at s start)) (return None))
+  (when (or (= (str/byte-at s 2) \:) (and (>= (pair s 0) 0) (>= (pair s 2) 0) (= (str/byte-at s 4) \-))) (return (temporal s modern)))
+  (when (str/starts-with s "0")
+    (def c (str/byte-at s 1))
+    (def base (cond ((= c \x) 16) ((= c \b) 2) ((= c \o) 8) (else 0)))
+    (when (> base 0) (return (if (= (digits s 2 base) n) (integer s 2 base) None))))
+  (var i (digits s start 10))
+  (when (or (< i 0) (and (= (at s start) \0) (> i (+ start 1)))) (return None))
+  (when (= i n) (return (integer s start 10)))
+  (when (= (at s i) \.)
+    (set! i (digits s (+ i 1) 10))
+    (when (< i 0) (return None)))
+  (when (or (= (str/byte-at s i) \e) (= (str/byte-at s i) \E))
+    (inc! i)
+    (when (sign? (str/byte-at s i)) (inc! i))
+    (set! i (digits s i 10)))
+  (if (= i n) (Some (format/value "float" (str/replace s "_" ""))) None))

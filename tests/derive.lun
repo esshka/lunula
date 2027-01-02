@@ -120,10 +120,10 @@
   (both-ways Deep (Deep (Some (Some None)) [] []) "{\"a\":[[null]],\"b\":[],\"c\":[]}")
   (both-ways Deep (Deep (Some (Some (Some 7))) [] []) "{\"a\":[[7]],\"b\":[],\"c\":[]}")
   ;; other spaces, another order, more fields, escapes
-  (match (cards/Reply/from-json " { \"\\u004fk\" : -0 } ") ((Ok r) (same (str r) "(Ok 0)")) ((Err e) (assert false)))
+  (match (cards/Reply/from-json " { \"\\u004fk\" : -0 } ") ((Ok r) (same (str r) "(Ok 0)")) ((Err _) (assert false)))
   (match ((inst Pair/from-json str i64) "\n{ \"new\" : {\"a\":[1,{}]} , \"second-one\" : 2 ,\"first\":\"\\ud83d\\ude00\\/\" } ")
     ((Ok p) (same (str p) "(Pair :first \"😀/\" :second-one 2)"))
-    ((Err e) (assert false))))
+    ((Err _) (assert false))))
 
 (defn test-other-module []
   (def c (cards/card "t"))

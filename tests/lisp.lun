@@ -4,11 +4,11 @@
 (defn t [src str, want str]
   (for [stress 0 2]
     (def l (new lisp/Lisp))
-    (.bind l "twice" (fn [l lisp/Lisp, a i64] -> i64      ; native code re-entering the interpreter
-                       (def f (.car l a))
-                       (match (.call l f (.cons l (.nth l a 1) (.nil l)))
-                         ((Ok v) (match (.call l f (.cons l v (.nil l))) ((Ok w) w) ((Err e) (.raise l e))))
-                         ((Err e) (.raise l e)))))
+    (.bind l "twice" (fn [vm lisp/Lisp, a i64] -> i64      ; native code re-entering the interpreter
+                       (def f (.car vm a))
+                       (match (.call vm f (.cons vm (.nth vm a 1) (.nil vm)))
+                         ((Ok v) (match (.call vm f (.cons vm v (.nil vm))) ((Ok w) w) ((Err e) (.raise vm e))))
+                         ((Err e) (.raise vm e)))))
     (.gc-every-step l (= stress 1))
     (def got (match (.run l src) ((Ok v) (.show l v)) ((Err e) (str "error: " e))))
     (inc! n)

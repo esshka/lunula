@@ -1,0 +1,102 @@
+;; One declaration for both the parser and the help page. Names include their dashes.
+(defstruct Spec [name str, value str, description str, command bool])
+
+;; A switch such as --verbose.
+(defn flag [name str, description str] -> Spec (Spec name "" description false))
+
+;; A value can follow the option or an equals sign. Give it a name such as FILE for help.
+(defn option [name str, value str, description str] -> Spec (Spec name value description false))
+
+;; When there are commands the first positional word must name one.
+(defn command [name str, description str] -> Spec (Spec name "" description true))
+
+;; Test a flag with (.has options name). For repeated options the last value wins.
+(defstruct Parsed [command str, options (Map str str), positions (Vec str), help str])
+
+(defn- help-flag [] -> Spec (flag "--help" "show this help"))
+
+(defn- has-commands [specs (Vec Spec)] -> bool
+  (each [s specs] (when s.command (return true)))
+  false)
+
+;; The same page that --help returns, also useful after a parse error.
+(defn help [program str, specs (Vec Spec)] -> str
+  (def out (new StringBuilder 128))
+  (.push out (str "Usage: " program " [options]" (if (has-commands specs) " COMMAND" "") " [arguments...]\n"))
+  (each [s specs]
+    (.push out (str "  " s.name (if (= s.value "") "" (str " " s.value)) "  " s.description "\n")))
+  (def builtin (help-flag))
+  (.push out (str "  " builtin.name "  " builtin.description "\n"))
+  (.finish out))
+
+;; Edit distance needs only the previous row and the diagonal it overwrites.
+(defn- distance [a str, b str] -> i64
+  (def row (new (Vec i64)))
+  (for [j 0 :through (.len b)] (.push row j))
+  (for [i 0 (.len a)]
+    (var diagonal i)
+    (set! (at row 0) (+ i 1))
+    (for [j 0 (.len b)]
+      (def above (at row (+ j 1)))
+      (def change (if (= (at a i) (at b j)) 0 1))
+      (set! (at row (+ j 1)) (min (+ diagonal change) (+ 1 (min above (at row j)))))
+      (set! diagonal above)))
+  (.last row))
+
+(defn- unknown [specs (Vec Spec), name str, cmd bool] -> str
+  (var best (if cmd "" "--help"))
+  (var cost (distance name best))
+  (each [s specs]
+    (when (= s.command cmd)
+      (def d (distance name s.name))
+      (when (or (= best "") (< d cost)) (set! best s.name) (set! cost d))))
+  (str "unknown " (if cmd "command " "option ") name ", did you mean " best "?"))
+
+;; Pass words without argv[0]. After --, even --help is positional. No output or exit.
+(defn parse [program str, specs (Vec Spec), words (Vec str)] -> (Result Parsed str)
+  (def options (new (Map str Spec)))
+  (def commands (new (Map str Spec)))
+  (def builtin (help-flag))
+  (.put options builtin.name builtin)
+  (each [s specs]
+    (def table (if s.command commands options))
+    (when (or (= s.name "") (= s.name "--") (.has table s.name)
+              (= s.command (str/starts-with s.name "-")) (and (not s.command) (or (= s.name "-") (str/contains s.name "="))))
+      (return (Err (str "invalid or duplicate name " s.name))))
+    (.put table s.name s))
+  (def out (Parsed "" (new (Map str str)) (new (Vec str)) ""))
+  (var literal false)
+  (var i 0)
+  (while (< i (.len words))
+    (def w (at words i))
+    (inc! i)
+    (cond ((and (not literal) (= w "--")) (set! literal true))
+          ((and (not literal) (> (.len w) 1) (str/starts-with w "-"))
+           (def eq (str/index-of w "="))
+           (def name (if (< eq 0) w (str/slice w 0 eq)))
+           (def s (match (.get options name) ((Some found) found) (None (return (Err (unknown specs name false))))))
+           (var value "")
+           (cond ((= s.value "")
+                  (when (>= eq 0) (return (Err (str name " takes no value"))))
+                  (when (= name builtin.name)
+                    (set! out.help (help program specs))
+                    (return (Ok out))))
+                 ((>= eq 0) (set! value (str/slice w (+ eq 1) (.len w))))
+                 (else
+                  (when (or (= i (.len words)) (str/starts-with (at words i) "--") (.has options (at words i)))
+                    (return (Err (str name " needs " s.value))))
+                  (set! value (at words i))
+                  (inc! i)))
+           (.put out.options name value))
+          ((and (> (.len commands) 0) (= out.command ""))
+           (unless (.has commands w) (return (Err (unknown specs w true))))
+           (set! out.command w))
+          (else (.push out.positions w))))
+  (when (and (> (.len commands) 0) (= out.command "")) (return (Err "expected a command, see --help")))
+  (Ok out))
+
+;; Read the current process arguments, skipping the program name.
+(defn read [program str, specs (Vec Spec)] -> (Result Parsed str) :performs [sys/Args]
+  (def words (new (Vec str)))
+  (for [i 1 (sys/argc)] (.push words (sys/arg i)))
+  (parse program specs words))

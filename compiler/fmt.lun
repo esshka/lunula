@@ -17,7 +17,7 @@
 
 (defn fm-token [c i64, marked bool] -> i64                 ; moves over one token and gives its kind
   (def line r-line) (def col r-col)
-  (cond ((= c 59) (while (and (< r-pos r-len) (!= (r-peek) 10)) (r-adv)) FT-LINE)
+  (cond ((= c 59) (r-line-comment) FT-LINE)
         ((and (= c 35) (= (r-peek2) 124))
          (r-adv) (r-adv)
          (while (and (< r-pos r-len) (not (and (= (r-peek) 124) (= (r-peek2) 35)))) (r-adv))
