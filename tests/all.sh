@@ -86,6 +86,7 @@ t_loops() {
   echo '(defstruct St [n i64]) (var st (St 0)) (defn add [s St, v (Vec i64)] (for [i 0 (.len v)] (+= s.n (at v i)))) (defn main [] (def v (new (Vec i64))) (for [i 0 1000] (.push v i)) (for [r 0 9] (add st v)) (println st.n))' > "$T/global.lun"
   [ -z "$OWN" ] || { $L build --emit-mir-opt "$T/global.lun" -o "$T/global.mir" && grep -q load128 "$T/global.mir"; }; ok $? "a loop over a field of a global struct does several trips at once"
   python3 tests/ranges.py "${RANGES:-8}"; ok $? "tests of one value against numbers become one test, with the same answer natively and as wasm"
+  python3 tests/globals.py; ok $? "globals that code uses before they have a value"
   python3 tests/stops.py; ok $? "loops that end with an error or an effect: the message and the handler see what they did"
   [ -z "$OWN" ] || python3 tests/names.py "${NAMES:-60}"; ok $? "objects with several names, against LLVM without optimization"
 }

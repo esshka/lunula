@@ -86,6 +86,28 @@
   (def x (at (.args a) (- (.w a) 1))) (def y (at (.args b) (- (.w b) 1)))
   (and (= (.b a) (.b b)) (= (stop-place (bk f x)) (stop-place (bk f y)))))
 (defn stop-place [b Blk] -> i64 (for [k 0 (.len (.code b))] (def i (at (.code b) k)) (when (= (.op i) M-CALL) (return (.w i)))) -1)
+(defn show-index [f MFn, bad i64, c i64, from i64, j i64]  ; the message for the way from block c has the index j, not from
+  (when (= (.len (at lo-pre bad)) 1) (swap-use f bad from j) (return))
+  (def code (.code (bk f bad)))                            ; copies of a loop share this block: the other ways keep their index
+  (for [k 0 (.len code)]
+    (def i (at code k))
+    (when (= (.op i) M-CALL)
+      (def x (at (.args i) 0))
+      (when (= x from)
+        (def phi (new-ins M-PHI (vn-reg T-I) -1 0))
+        (set! (.args phi) (new (Vec i64)))
+        (def ps (at lo-pre bad))
+        (for [q 0 (.len ps)] (.push (.args phi) (at ps q)) (.push (.args phi) (if (= (at ps q) c) j from)))
+        (set! (at (.args i) 0) (.d phi))
+        (def one (new (Vec Ins))) (.push one phi)
+        (put-in-front code 0 one)
+        (return))
+      (for [q 0 k]
+        (def phi (at code q))
+        (when (and (= (.op phi) M-PHI) (= (.d phi) x))
+          (def as (.args phi))
+          (for [w 0 (/ (.len as) 2)] (when (and (= (at as (* w 2)) c) (= (at as (+ (* w 2) 1)) from)) (set! (at as (+ (* w 2) 1)) j)))))
+      (return))))
 (defn pick-of [a i64, op i64, b i64] -> i64                ; a if a (op) b, else b
   (def i (new-ins M-PICK (vn-reg T-I) a op))
   (set! (.b i) b) (set! (.args i) (two a b))
@@ -158,9 +180,7 @@
   (def e1 (block-end (bk f c)))
   (when (!= c g)
     (set! (.a e1) j)
-    (unless own
-      (def bad (at (.args e1) (- (.w e1) 1)))
-      (when (= (.len (at lo-pre bad)) 1) (swap-use f bad from j))))
+    (unless own (show-index f (at (.args e1) (- (.w e1) 1)) c from j)))
   (set! (.b (at vn-def gx)) j)
   (def pc (at code 0))
   (for [k 0 (/ (.len (.args pc)) 2)] (when (= (at (.args pc) (* k 2)) p) (set! (at (.args pc) (+ (* k 2) 1)) j)))

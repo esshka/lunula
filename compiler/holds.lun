@@ -25,8 +25,8 @@
 ;; --- types -----------------------------------------------------------------------------
 
 (var hd-raw (new (Vec i64)))                               ; structs that the program makes from an address: it manages their memory
-(var hd-null (new (Vec i64)))                              ; types whose values can be null: the program makes one from an address, or finds it in raw memory
-(var hd-null-enum false)                                   ; is an enum one of them?
+(var hd-null (new (Vec i64)))                              ; types whose values can be null: the program makes one from an address, finds it in raw memory, or reads a global too early
+(var hd-null-enum false)                                   ; is an enum one of them, or a closure from a global?
 (var hd-all (new (Vec i64)))                               ; everything that some closure captures
 (var hd-seen (new (Vec i64)))
 
@@ -38,6 +38,10 @@
 (var hd-hooks (new (Vec (Vec i64))))                       ; type -> all the `drop` methods that a release of its value can run
 (defn hook-of [t i64] -> i64 (at hd-hook t))
 
+(defn can-be-null [t i64]
+  (when (is-ref t)
+    (when (or (= (ty-kind t) K-ENUM) (= (ty-kind t) K-FN)) (set! hd-null-enum true))
+    (bit-add hd-null t) (do)))
 (defn scan-casts [std bool, n Node]
   (when (and (not std) (is-ref (.ty n)) (or (= (.k n) N-LOAD) (and (= (.k n) N-CAST) (= (.ty (nk n 0)) TY-PTR))))
     (when (= (ty-kind (.ty n)) K-ENUM) (set! hd-null-enum true))
