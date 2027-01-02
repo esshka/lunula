@@ -63,7 +63,7 @@
 (include "wasm-release.lun")
 (include "fmt.lun")
 
-(def VERSION "lunula 0.7.1 (self-hosted; octagon verifier; arm64, llvm, wasm32)")
+(def VERSION "lunula 0.8.0 (self-hosted; octagon verifier; arm64, llvm, wasm32)")
 
 (defn has-std [dir str] -> bool (fs/exists (str dir "/std/core.lun")))
 (defn home-of [exe str] -> str                             ; exe can be a symlink into bin/

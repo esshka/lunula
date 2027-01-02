@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.8.0] - 2027-01-02
+
+This version reads lines fast, protects a `Map` against prepared keys, and proves more index checks. **Three things can stop what worked before:** commands
+that now read all that you give them, WebAssembly modules with a `Map`, and programs that use a variable of the library.
+
 **A command that was green can fail now.** `lunula check`, `verify`, `audit` and `expand` did not read all that you gave them, and said `ok` also for what they did
 not check. If a script or a CI job fails after this update, it tested less than it looked:
 
@@ -13,11 +18,16 @@ not check. If a script or a CI job fails after this update, it tested less than 
 - `lunula check a.lun b.lun` read only `a.lun`. Now a second file is an error: run the command one time for each file. `lunula build a.lun b.lun` built
   only `b.lun`, and is refused too.
 - A folder, and a file without permission to read it, counted as an empty program, and an empty program is correct. Now they are errors, also for `use`, `include` and `read-file`.
+- `lunula repl` and `lunula lsp` refuse what they do not know. `lsp` still takes `--stdio` and `--clientProcessId=...`, which some editors add.
+- A file whose name starts with `-` needs its folder, as in `lunula run ./-a.lun`.
 
 What comes after the file of `lunula run` and `lunula watch` still goes to your program. An empty file is still a correct program.
 
-**A WebAssembly module that uses a `Map` needs one more import, `env.lunula_random`.** A host that gives only `lunula_write` can no longer load such a module:
-add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to its `env`. `web/host.js` and `web/lunula.js` have it. Modules without a `Map` do not change.
+**A WebAssembly module that uses a `Map`, or `std/lisp`, which has one inside, needs one more import, `env.lunula_random`.** A host that gives only `lunula_write` can no longer load such a module:
+add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to its `env`. `web/host.js` and `web/lunula.js` have it. `lunula build` prints a note for each such module. Other modules do not change.
+
+**The variables of the library are private.** A program can no longer read or change a `var` of `std/`, such as `core/out-len` or `ui/next-id`: the error is
+`private_symbol`. No document named them. `core/hash-str` and `core/hash-i64` are gone: use `hash/of-str` and `hash/mix`, which give the same numbers.
 
 ### Security
 
@@ -26,6 +36,7 @@ add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to it
   the same. Each run draws a new secret from the system (`getentropy`), and a program with a `Map` stops if the system gives none. The environment
   variable `LUNULA_HASH_SEED` sets the secret, for tests. The order of a `Map` is the same as before, and a `Map` still needs no capability.
   `hash/of-str` and `hash/mix` give the same numbers as before. The form `hash-of` gives a different number in each run: do not store it.
+- A function `:with [pure]` could change the variables of the library. With `core/out-len`, it could print old memory, or write over other values.
 
 ### Added
 
@@ -41,12 +52,13 @@ add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to it
   guess of the processor: a range such as `(and (>= c 65) (<= c 90))`, two ranges that differ in one bit, as `a` to `z` and `A` to `Z`, and three or more
   numbers that are at most 63 apart, as in `(or (= c 32) (= c 9) (= c 10) (= c 13))`. It works with `or`, `and`, `not`, `if`, `cond` and `match`, also if the tests are in a
   function of their own. A loop that counts letters does several trips at once now. Counting the letters of 40 million numbers took 495 million cycles on an Apple M1 Max and takes
-  62 million now; the spaces, 169 and 119. The results are the same. Builds through LLVM and for wasm32 do not change.
+  62 million now; the spaces, 169 and 119. The results are the same. Only a long run of the number that
+  you test first, such as thousands of spaces, can need about 30% more time than before. Builds through LLVM and for wasm32 do not change.
 - The compiler proves `a[i + c]` after the test `(< (+ i c) (.len a))`, if `i` is at most a length, as in a loop from 0. So loops over pairs, loops that
   take four elements for each trip, and parsers that look ahead lose these checks, and `--strict` accepts them. If `i + c` can wrap, the check stays.
 - `new` and `Bytes/zeroed` stop with `allocation size out of range` for more than 2^57 bytes. The limit was 2^60, and no computer has so much memory.
-- The new hash of a `Map` needs 8% more instructions in `bench/hashmap.lun` (11% as wasm), and 4% less in `bench/words.lun`. The other programs in `bench/` did not change
-  by more than 0.2%, and the compiler needs 2% more.
+- The new hash of a `Map` needs 8% more instructions in `bench/hashmap.lun` (11% as wasm), and 4% less in `bench/words.lun`. The other programs in `bench/` that were there before
+  need the same or up to 1.3% less, and the compiler needs about 2.5% more to build itself.
 
 ### Fixed
 

@@ -10,7 +10,7 @@ The language is complete and tested. The open steps are in
 
 ## 0.2 — no LLVM on ARM64, effects, memory that comes back
 
-Released. The [changelog](../CHANGELOG.md) has the list, and 0.8 and 0.9 below have the open parts of the first two.
+Released. The [changelog](../CHANGELOG.md) has the list, and 0.9 and 0.10 below have the open parts of the first two.
 
 ## 0.3 — easy to start, weak references
 
@@ -29,13 +29,18 @@ source. The [changelog](../CHANGELOG.md) has the list. The tools for editors mov
 ## 0.6 — tools, and a larger library
 
 Released. Editors show errors and types with `lunula lsp`, `std/net` can be a server, programs start without a shell, and `defer`, `derive` and
-`--checked-arith` are there. The [changelog](../CHANGELOG.md) has the list. What was still open moved to 0.8.
+`--checked-arith` are there. The [changelog](../CHANGELOG.md) has the list. What was still open moved to 0.9.
 
 ## 0.7 — stricter capabilities
 
 Released. Five ways around `:with` are closed, and `=` compares structs. The [changelog](../CHANGELOG.md) has the list.
 
-## 0.8 — no LLVM
+## 0.8 — safe input
+
+Released. Lines come in blocks, prepared keys do not make a `Map` slow, `lunula check` says `ok` only for what it read, and the prover follows `a[i + c]`.
+The [changelog](../CHANGELOG.md) has the list.
+
+## 0.9 — no LLVM
 
 `lunula build` makes a native program with no other tool: no `clang`, `as`, `ld` or `codesign`.
 On ARM64, for macOS and Linux, this works. [Architecture](ARCHITECTURE.md) has the parts.
@@ -85,7 +90,7 @@ Windows needs PE files and x86-64. It is easier after step 8, and it is not a pa
 | HTTPS | `std/net` reaches an `https://` address; choose first: system library or own code |
 | Separate compilation | a small edit in a large program does not compile everything again |
 
-## 0.9 — effects
+## 0.10 — effects
 
 `defeffect`, `handle` and `resume` work on all native targets. The continuation runs at most one time.
 What is still open:
@@ -98,7 +103,7 @@ What is still open:
 | A fast path | a handler that only answers makes no stack switch, and costs not more than 2 times a call of a closure |
 | `std/async` | timers and sockets as effects, in a program with 10,000 tasks |
 
-## 0.10 — a small core
+## 0.11 — a small core
 
 The syntax that the compiler knows becomes as small as in Clojure. All other forms are macros in `std/`, so a person can read
 them and write new ones.
