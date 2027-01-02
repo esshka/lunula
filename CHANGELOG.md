@@ -6,16 +6,46 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.7.1] - 2027-01-02
+
+This version repairs a wrong proof, and errors of the code generator for ARM64 that could crash a program or give a wrong result. **Build your programs again with it.**
+If you come from 0.7.0, these things can stop a program or a script that worked before:
+
+- An index check that was removed without a right is back. The program stops there, and `--strict` refuses it: test the length again after the change.
+- A build that would write over its own source is refused. Give a different name with `-o`.
+- The name of a file, a host, a variable or a command with a byte 0 is refused.
+- In rare cases a right program needs the test of a length one more time, because the compiler is more careful about containers with two names.
+
+### Added
+
+- `(fs/same-file a b)`: do two paths lead to one file? `(fs/write-temp start end text)` makes a new private file and gives its path.
+
 ### Fixed
 
-- A file is one module, also if other files load it through different paths, such as `(use ../lib/a)` and `(use a)`. Before, it was loaded one time for
-  each path, with its own globals, and modules that load each other through `..` did not compile. This is also true for the file that you run.
-  So `(use main [name])` in a module that `main.lun` loads is an error from each folder now, and not only from some: write `(use main)` and `main/name`.
-- A build through LLVM, the normal way on x86-64, wrote over your file `<out>.ll` and then removed it. Now its temporary file has a name of its own in `TMPDIR`
-  (or `/tmp`), so two builds with the same `-o` do not mix their files. `LUNULA_KEEP=1` keeps this file and prints its path.
+- An index check could go away when it was necessary, so a program could read memory outside of a `Vec` or a `Bytes`, and `--strict` said `ok`. It occurred
+  when a container had two names, and one name changed what a test of the other name proved. After `(set! v w)`, the compiler did not know that `v` is a second
+  name of `w`. It also did not see the change in `(.clear (if a v w))` and `(.clear (f v))`, and in a function that first gives its parameter a second name, such as
+  `(defn wipe [v (Vec i64)] (def x v) (.clear x))` or `(do (def x v) (take x))`. Now these programs stop at the check, and `--strict` refuses them.
+  The compiler is more careful, so a right program can need its test one more time: after a call that changes a container which it got from
+  another call, such as `(.push (row g i) x)`, the compiler knows less about the lengths of all containers that have two names.
+- A `match` in a loop on an enum from outside of the loop, for example on an `Option` that is `None`, could crash the program with no message. The program
+  read what is inside the enum before it tested which variant it is. The same is fixed for a null value of a struct type, which `as` can make from a `Ptr`,
+  if the program tests it before it uses it. Only programs from our own code generator, the default on ARM64, had this error. A loop that uses a struct
+  which the program made from a `Ptr` can need more time now. Under `lunula watch`, the first edit that makes such a struct restarts the program.
+- On ARM64, code after a loop could see an old value of a variable that each trip sets. This was possible after nested loops over rows, sums and other
+  loops that run several trips at once, if a `panic` comes next, and after a search such as `(while (< (at v i) x) (set! last i) (inc! i))`. After such
+  a search, a value that was read from the first place, `(def first (at v i))`, could also be wrong.
+  If the code in front of such a search reads the first element too, the search could read one element after the end of the array and not stop,
+  stop because of the length of another array, or show the wrong line.
+- On ARM64, a loop could give a wrong result if its counter went past the largest or the smallest `i64`, for example with `(!= i end)` as its test or with a
+  very large step. With a very large step it could also read outside of a `Vec`. Now all backends give the same result, and the index check stops the program.
+- On ARM64, a field of a struct had an old value if a loop changed it and then ended with `panic` or with an effect that never returns. The error message
+  or the handler read the value from before the loop.
 - `lunula build` and `lunula emit-llvm` stop with an error if the output would replace a file that the program is made from: its source, a module, a file
   for `include` or `read-file`, or a library for `extern`. Before, they wrote over it with no message. For a source without an extension, such as `mine`,
   this was the default: use `-o`. Other names of the same file, such as a link, are found too. In a program, `(fs/same-file a b)` asks this.
+- A build through LLVM, the normal way on x86-64, wrote over your file `<out>.ll` and then removed it. Now its temporary file has a name of its own in `TMPDIR`
+  (or `/tmp`), so two builds with the same `-o` do not mix their files. `LUNULA_KEEP=1` keeps this file and prints its path.
 - A byte 0 in the name of a file, a host, a variable or a command is refused. Before, `fs/read-text`, `fs/write-text`, `net/listen`, `sys/env`, `sys/exec`
   and others used only the text before it: a name that ends with `.png` could open the file `private`. Each `Err` for such a name now says
   `the name has a byte 0`, and not `No such file or directory`; in an `os/Error` its `code` is 22 and not 2.
@@ -23,24 +53,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `{"a":2,"b":3}`, and `.has` and the `.get-...` methods gave a wrong answer. If a program takes keys from outside, build it again with this version.
 - On wasm32, `str/to-f64`, `str/f64-bits`, `std/json` and the compiler in the browser read each decimal number exactly as a native program does. Before, the last bit
   could be wrong, very small numbers such as `5e-324` became 0, and a short text such as `1e99999999999` in JSON could block a page for minutes.
-  `inf` and `nan` are read there too. A module that reads `f64` from text is 2 to 3 KB larger; others do not change.
-  Numbers with more than 15 digits or an exponent above 22 need more time there than before, for example 30 times more for `1e-300`.
-- An index check could go away when it was necessary, so a program could read memory outside of a `Vec` or a `Bytes`, and `--strict` said `ok`. It occurred
-  when a container had two names, and one name changed what a test of the other name proved. After `(set! v w)`, the compiler did not know that `v` is a second
-  name of `w`. It also did not see the change in `(.clear (if a v w))` and `(.clear (f v))`, and in a function that first gives its parameter a second name, such as
-  `(defn wipe [v (Vec i64)] (def x v) (.clear x))`. Now these programs stop at the check, and `--strict` refuses them. Build your programs again with this version.
-- On ARM64, a loop could give a wrong result if its counter went past the largest or the smallest `i64`, for example with `(!= i end)` as its test or with a
-  very large step. With a very large step it could also read outside of a `Vec`. Now all backends give the same result, and the index check stops the program.
-- On ARM64, code after a loop could see an old value of a variable that each trip sets. This was possible after nested loops over rows, sums and other
-  loops that run several trips at once, if a `panic` comes next, and after a search such as `(while (< (at v i) x) (set! last i) (inc! i))`. After such
-  a search, a value that was read from the first place, `(def first (at v i))`, could also be wrong.
-  If the code in front of such a search reads the first element too, the search could read one element after the end of the array and not stop,
-  stop because of the length of another array, or show the wrong line.
-- A `match` in a loop on an enum from outside of the loop, for example on an `Option` that is `None`, could crash the program with no message. The program
-  read what is inside the enum before it tested which variant it is. The same is fixed for a null value of a struct type, which `as` can make from a `Ptr`,
-  if the program tests it before it uses it. Only programs from our own code generator, the default on ARM64, had this error.
-- On ARM64, a field of a struct had an old value if a loop changed it and then ended with `panic` or with an effect that never returns. The error message
-  or the handler read the value from before the loop.
+  `inf` and `nan` are read there too. A module that reads `f64` from text is 2 to 3 KB larger; others do not change. To read a number needs more
+  time there than before: about 5 times more for `1.5`, 35 times more for 17 digits, and 500 times more for `1e-300`. Native programs do not change.
+  `str/to-f64-soft`, which had these errors, is gone: use `str/to-f64`.
+- The compiler stopped with an error of its own if a loop that can never run has a closure in it, for example after a `(while true ...)` without `break`.
+- `lunula build f.lun -o /dev/null` as root replaced the device `/dev/null` with the program.
+- A file is one module, also if other files load it through different paths, such as `(use ../lib/a)` and `(use a)`. Before, it was loaded one time for
+  each path, with its own globals, and modules that load each other through `..` did not compile. This is also true for the file that you run.
+  So `(use main [name])` in a module that `main.lun` loads is an error from each folder now, and not only from some: write `(use main)` and `main/name`.
 
 ## [0.7.0] - 2027-01-01
 
