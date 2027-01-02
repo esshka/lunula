@@ -670,6 +670,7 @@ Without a library name, `extern` finds only functions of the C library. `:from` 
 - Such a function needs `ffi/Raw`, as each `extern` does. `lunula audit` lists the libraries of a program and the functions from them.
 - wasm32 has no shared libraries: such a call is a compile error there. Put it into `(if-target wasm32 other-code (call))`.
 
+- The name of a library or of a C function cannot have a byte 0, because C ends the name there. It is an error also if nobody calls the function.
 ### WebAssembly
 
 With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s

@@ -201,8 +201,9 @@
            (err f "syntax" "impl holds only (defn ...) forms"))))
     ((= h "defcap") (declare-cap e m pre))
     ((= h "extern")
-     ;; (extern name ...) or (extern (local-name "c_symbol") ...)
      (def x (kid e 1))
+     (refuse-nul (c-name-of e))
+     (for [i 3 n] (when (= (.tag (kid e i)) S-STR) (refuse-nul (kid e i)))) ; its library
      (add-def D-EXTERN (str pre (.s (if (is-list x) (kid x 0) x))) m e false tps g-nosx -1 0) (do))
     ((or (= h "def") (= h "var"))
      (when (!= n 3) (err e "syntax" (str "expected (" h " name value)")) (return))
