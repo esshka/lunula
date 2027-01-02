@@ -180,6 +180,8 @@
 (var go-gseen (new (Vec bool)))
 (var go-fseen (new (Vec bool)))
 (var go-early (new (Vec i64)))                             ; globals that code reads which runs before all of them have a value
+(var go-step -1)                                           ; the place in go-out of the first value that is calculated now; -1: there is no order yet
+(var go-place (new (Vec i64)))                             ; global -> its place in go-out
 
 (defn const-init [gi i64] -> bool
   (def b (.body (at g-fns (.init (at g-globals gi)))))
@@ -200,7 +202,8 @@
     (for [j 0 (.len hs)] (go-fn (at hs j)))))
 (defn go-node [f Fn, n Node]
   (def k (.k n))
-  (cond ((= k N-GLOBAL) (bit-add go-early (.x n)) (go-global (.x n)))
+  (cond ((and (= k N-GLOBAL) (>= go-step 0)) (when (>= (at go-place (.x n)) go-step) (can-be-null (.ty n))))
+        ((= k N-GLOBAL) (bit-add go-early (.x n)) (go-global (.x n)))
         ((or (= k N-CALL) (= k N-FNREF) (= k N-CLOS)) (go-fn (.x n)))
         (else (do)))
   (releases f n)
@@ -220,4 +223,15 @@
     (def g (at g-globorder i))
     (when (const-init g) (set! (at go-gseen g) true) (.push go-out g)))
   (for [i 0 (.len g-globorder)] (go-global (at g-globorder i)))
-  (set! g-globorder go-out))
+  (set! g-globorder go-out)
+  (find-too-early))
+
+;; A global in a circle is null for code that runs before it has its first value, and that code can give the null to others.
+;; A function runs at the earliest in the step that first reaches it, also if somebody stored it and calls it later.
+(defn find-too-early []
+  (for [i 0 (.len g-globals)] (.push go-place -1))
+  (for [i 0 (.len go-out)] (set! (at go-place (at go-out i)) i))
+  (for [i 0 (.len g-fns)] (set! (at go-fseen i) false))
+  (for [i 0 (.len go-out)]
+    (set! go-step i)
+    (go-fn (.init (at g-globals (at go-out i))))))
