@@ -6,16 +6,75 @@ on:
 permissions:
   contents: read
 jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: 24
-      - run: make test
+      - name: Full native suites and randomized comparisons
+        run: make test
+        env:
+          BACKENDS: '300'
+          LOOPS: '300'
+          NAMES: '300'
+          MEMORY: '300'
+      - name: Record reproducible Linux executable sizes
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export LUNULA_HOME=.
+          bin/lunula build examples/hello.lun -o build/hello
+          PATH=/nonexistent bin/lunula build examples/hello.lun -o build/hello-again
+          cmp build/hello build/hello-again
+          wc -c bin/lunula build/hello | tee build/sizes.txt
+          python3 tests/hello-size.py | tee -a build/sizes.txt
+          cat build/sizes.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: Run standalone Linux programs in scratch
+        if: runner.os == 'Linux'
+        run: python3 tests/standalone.py --scratch
+      - name: Measure the native benchmarks
+        shell: bash
+        run: make bench | tee build/bench.txt
+      - name: Compare Linux benchmarks with huge pages off and on
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        shell: bash
+        run: python3 -u bench/hugepages.py 2>&1 | tee build/hugepages.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: measurements-${{ matrix.os }}
+          path: |
+            build/sizes.txt
+            build/bench.txt
+            build/hugepages.txt
+          if-no-files-found: warn
+  linux-x64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Bootstrap and reproduce the compiler without tools
+        run: |
+          test "$(uname -m)" = x86_64
+          make
+          LUNULA_HOME="$PWD" PATH=/nonexistent bin/lunula build compiler/main.lun -o build/no-path
+          cmp bin/lunula build/no-path
+      - name: Check instruction bytes with clang
+        run: |
+          python3 tests/x64.py --clang
+          python3 tests/x64-elf.py
+      - name: Run every group with an empty compiler PATH and the LLVM oracle
+        run: tests/no-path.sh

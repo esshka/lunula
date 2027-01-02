@@ -3,11 +3,13 @@
 ;;   bin/lunula run tests/soundness.lun
 
 (def CC "bin/lunula")
-(def T (str "/tmp/lunula-audit-" (sys/pid) "-"))
+(def T (str (if-target windows "tmp//" "/tmp/") "lunula-audit-" (sys/pid) "-"))
 (var g-count 0)
 (var g-failed 0)
 
-(defn sh [cmd str] -> i64 (sys/exec cmd))
+;; Git Bash supplies the same pipelines and redirections on the Windows test runner.
+(defn sh [cmd str] -> i64
+  (if-target windows (win/run [(sys/env "LUNULA_TEST_BASH") "-c" cmd]) (sys/exec cmd)))
 (defn check! [ok bool, what str]
   (inc! g-count)
   (unless ok (inc! g-failed) (println "    FAIL: " what)))
@@ -19,8 +21,8 @@
 
 ;; the program p.bin must not need more memory than this
 (defn memory-below [tag str, p str, mib i64]
-  (def m (src (str tag "meter") "(defn main [] (sys/exec (sys/arg 1)) (println (sys/child-max-rss)))"))
-  (sh (str CC " build " m " -o " m ".bin && " m ".bin " p ".bin | tail -1 > " m ".out")) (do)
+  (def m (src (str tag "meter") "(defn main [] (assert= (if-target windows (win/run [(sys/arg 1)]) (sys/exec (sys/arg 1))) 0) (println (sys/child-max-rss)))"))
+  (sh (str CC " build " m " -o " m ".bin.exe && " m ".bin.exe " p ".bin.exe | tail -1 > " m ".out")) (do)
   (def used (str/to-i64 (fs/read-text (str m ".out"))))
   (def kib (if (str/starts-with (sys/host) "darwin") (/ used 1024) used))
   (check! (and (> kib 0) (< kib (* mib 1024))) (str tag " needs " (/ kib 1024) " MiB")))
@@ -47,7 +49,7 @@
 ;; the build must stop with this text
 (defn refuses [tag str, code str, want str]
   (def p (src tag code))
-  (def rc (sh (str CC " build " p " -o " p ".bin 2>" p ".err")))
+  (def rc (sh (str CC " build " p " -o " p ".bin.exe 2>" p ".err")))
   (check! (and (!= rc 0) (str/contains (fs/read-text (str p ".err")) want)) (str tag ": wanted `" want "`, got rc=" rc " " (fs/read-text (str p ".err")))))
 
 ;; must compile and print exactly this
@@ -60,10 +62,10 @@
 ;; must compile and then stop at a check the verifier did NOT claim to have proved
 (defn traps [tag str, code str]
   (def p (src tag code))
-  (check! (= (sh (str CC " build " p " -o " p ".bin")) 0) (str tag ": build failed"))
-  (check! (!= (sh (str p ".bin >/dev/null 2>&1")) 0) (str tag ": should have trapped"))
-  (check! (= (sh (str CC " build --paranoid " p " -o " p ".par")) 0) (str tag ": paranoid build failed"))
-  (def rc (sh (str p ".par >/dev/null 2>" p ".err")))
+  (check! (= (sh (str CC " build " p " -o " p ".bin.exe")) 0) (str tag ": build failed"))
+  (check! (!= (sh (str p ".bin.exe >/dev/null 2>&1")) 0) (str tag ": should have trapped"))
+  (check! (= (sh (str CC " build --paranoid " p " -o " p ".par.exe")) 0) (str tag ": paranoid build failed"))
+  (def rc (sh (str p ".par.exe >/dev/null 2>" p ".err")))
   (def e (fs/read-text (str p ".err")))
   (check! (and (!= rc 0) (str/contains e "out of bounds") (not (str/contains e "VERIFIER BUG"))) (str tag ": unsound proof: " e)))
 
@@ -216,7 +218,7 @@
     ;; the main file is the same module too, however its path is written
     (src "main-user" (str "(use " name "main-file) (defn bump [] (set! (at " name "main-file/cell 0) 7))")) (do)
     (prints "main-file" (str "(use " name "main-user :as u) (def cell [1]) (defn main [] (u/bump) (println (at cell 0)))") "7")
-    (check! (= (sh (str "L=$PWD/" CC "; cd /tmp && $L run " name "main-file.lun | grep -qx 7")) 0) "the main file by its name only"))
+    (check! (= (sh (str "L=$PWD/" CC "; cd " (if-target windows "tmp" "/tmp") " && $L run " name "main-file.lun | grep -qx 7")) 0) "the main file by its name only"))
 
   (audit "programs of several files, and releases in the middle form"
     (check! (= (sh (str CC " run tests/modules/main.lun | grep -q 'modules: all ok'")) 0) "modules")
@@ -246,7 +248,7 @@
       (proves (str "ahead" i) p.code (str "bounds_elided=" p.count " "))
       (strict (str "ahead" i) p.code "")
       (prints (str "ahead" i) p.code p.out)
-      (check! (= (sh (str CC " build --paranoid " T "ahead" i ".lun -o " T "ahead" i ".par && " T "ahead" i ".par > " T "ahead" i ".out")) 0) (str "ahead" i ": paranoid")))
+      (check! (= (sh (str CC " build --paranoid " T "ahead" i ".lun -o " T "ahead" i ".par.exe && " T "ahead" i ".par.exe > " T "ahead" i ".out")) 0) (str "ahead" i ": paranoid")))
     (def MAX "(str/to-i64 \"9223372036854775807\")") (def MIN "(str/to-i64 \"-9223372036854775808\")")
     (def CLEAR " (defn wipe [v (Vec i64)] (.clear v)) ")
     (def IN "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 1) (.len a))) (do ")
@@ -432,7 +434,7 @@
   (audit "each way out of a loop releases what it leaves"
     (def p (src "ways" (str "(defn pick [n i64] -> i64 (for [i 0 10] (def b (Bytes/zeroed 50000)) (set! (at b i) 1) (set! (at b 40000) 1) (when (= i (% n 10)) (return (+ i (at b i))))) 0)\n"
                             "(defn main [] (var t 0) (for [n 0 6000] (def v (new (Vec i64) 8000)) (.push v n) (when (= (% n 3) 0) (continue)) (when (= n 5999) (break)) (+= t (pick (at v 0)))) (println t))")))
-    (check! (= (sh (str CC " build " p " -o " p ".bin && " p ".bin > " p ".out")) 0) "ways: build and run")
+    (check! (= (sh (str CC " build " p " -o " p ".bin.exe && " p ".bin.exe > " p ".out")) 0) "ways: build and run")
     (check! (= (str/trim (fs/read-text (str p ".out"))) "21990") "ways: sum") ; 200 times 110, less 10 for the last one
     (memory-below "ways" p 64)
     ;; values inside values: each trip replaces a tree, a table and closures
@@ -440,7 +442,7 @@
                             "(defn grow [d i64, i i64] -> N (def n (N (str \"node \" i) (new (Vec N)) (fn [x i64] -> str (str x \" of \" i)))) (when (> d 0) (for [k 0 3] (.push n.kids (grow (- d 1) (+ i k))))) n)\n"
                             "(defn size [n N] -> i64 (var s (.len (.f n 1))) (each [k n.kids] (+= s (size k))) s)\n"
                             "(defn main [] (var t 0) (for [i 0 4000] (set! root (grow 4 i)) (.put seen (str \"k\" (% i 10)) (.map root.kids (fn [n N] -> str n.name))) (+= t (size root))) (println t (.len seen)))")))
-    (check! (= (sh (str CC " build " q " -o " q ".bin && " q ".bin > " q ".out")) 0) "m20b build/run")
+    (check! (= (sh (str CC " build " q " -o " q ".bin.exe && " q ".bin.exe > " q ".out")) 0) "m20b build/run")
     (memory-below "m20b" q 64))
 
   (audit "a string can be read at any place"
@@ -474,7 +476,7 @@
     (strict "m24f" "(defn main [] (def v [1 2 3]) (println (.pop v) (.pop v) (.pop v) (.pop v)))" "octagon_contract_violation")
     (strict "m24g" "(defn main [] (def v [1 2]) (def w v) (println (.pop w) (.pop v) (.pop w)))" "octagon_contract_violation")
     (strict "m24e" "(defn main [] (def v [1 2 3]) (println (at v 2) (.pop v) (.last v)))" "")
-    (check! (= (sh (str CC " build --strict examples/strict.lun -o " T "m24 && " T "m24 | grep -q 'buckets used: 64'")) 0) "strict example"))
+    (check! (= (sh (str CC " build --strict examples/strict.lun -o " T "m24.exe && " T "m24.exe | grep -q 'buckets used: 64'")) 0) "strict example"))
 
   (audit "the optimizer knows which fields can share memory"
     (def p (src "m25a" "(defstruct P [x i64, y i64]) (defn main [] (def p (P 1 2)) (set! p.x 3) (println p.y))"))
@@ -551,7 +553,7 @@
     (traps "m26u" (str EFFECTS "(var g [1 2 3]) (defn f [v (Vec i64)] -> i64 (var s 0) (for [i 0 (.len v)] (yield i) (+= s (at v i))) s) (defn main [] (println (handle (f g) (yield [x] k (.clear g) (resume k)))))"))
     (check! (= (sh (str CC " run tests/effects.lun 2>&1 | grep -q 'no (defn main'; " CC " test tests/effects.lun > " T "m26 && grep -q '13 test(s) passed' " T "m26")) 0) "tests/effects.lun")
     ;; no memory is left behind: ten million operations, and 200,000 handlers of which each stops early
-    (check! (= (sh (str "ulimit -v 4000000 2>/dev/null; " CC " build " (src "m26v" (str EFFECTS "(defn main [] (def n [0]) (for [i 0 200000] (handle (do (yield i) (yield i)) (yield [x] k (set! (at n 0) (+ (at n 0) 1)) (when (= x -1) (resume k))))) (println (at n 0)))")) " -o " T "m26v && " T "m26v | grep -q 200000")) 0) "handlers left early")
+    (check! (= (sh (str "ulimit -v 4000000 2>/dev/null; " CC " build " (src "m26v" (str EFFECTS "(defn main [] (def n [0]) (for [i 0 200000] (handle (do (yield i) (yield i)) (yield [x] k (set! (at n 0) (+ (at n 0) 1)) (when (= x -1) (resume k))))) (println (at n 0)))")) " -o " T "m26v.exe && " T "m26v.exe | grep -q 200000")) 0) "handlers left early")
     (check! (< (sys/child-max-rss) 2000000000) "handlers left early keep their memory"))
 
   (audit "a Result that nobody uses"

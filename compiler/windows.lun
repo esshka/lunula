@@ -1,0 +1,53 @@
+;; windows.lun — commands use argument vectors, including empty arguments and shell punctuation.
+(defn windows-run [path str] -> i64
+  (if-target windows
+    (do (def bin (temp-path "run.exe"))
+        (when (!= (native path bin "" false) 0) (return 1))
+        (def args (new (Vec str)))
+        (.push args bin)
+        (for [i (+ g-arg 1) (sys/argc)] (.push args (sys/arg i)))
+        (def status (win/run args))
+        (ignore (fs/remove bin))
+        status)
+    1))
+
+(defn windows-find [path str, with str, out (Vec str)] -> bool
+  (if-target windows
+    (do (def files (new (Vec str)))
+        (unless (win/sources path files) (eprintln "lunula: cannot list " path) (return false))
+        (for [i 0 (.len files)]
+          (def text (new (Vec str)))
+          (def f (at files i))
+          (when (or (not (load-file f text)) (str/contains (at text 0) with)) (.push out f)))
+        true)
+    false))
+
+(defn windows-tests [path str, bin str] -> i64
+  (if-target windows
+    (do (def args (new (Vec str)))
+        (.push args (win/executable)) (.push args "build") (.push args "--test")
+        (when g-checked (.push args "--checked-arith"))
+        (.push args path) (.push args "-o") (.push args bin)
+        (win/run args))
+    1))
+
+(defn windows-watch [path str, bin str] -> i64
+  (if-target windows
+    (do (def dir (temp-path "hot"))
+        (def args (new (Vec str)))
+        (.push args (str bin "/lunula-hot.exe"))
+        (for [i g-arg (sys/argc)] (.push args (sys/arg i)))
+        (unless (and (fs/exists (at args 0)) (fs/exists path) (win/set-env "LUNULA_HOT_TMP" dir)
+                     (win/set-env "LUNULA_HOT_OPTIONS" (if g-checked "--checked-arith" "")) (win/set-env "LUNULA" (win/executable)))
+          (eprintln "lunula: check " path " and " (at args 0)) (return 1))
+        (while true
+          (unless (.ok? (fs/make-folder dir)) (eprintln "lunula: cannot create " dir) (return 1))
+          (def rc (win/run args))
+          (win/clean dir)
+          (when (= rc 0) (return 0))
+          (unless (= rc RESTART)
+            (eprintln "[watch] stopped with status " rc "; waiting for a change")
+            (def old (fs/read-text path))
+            (while (= (fs/read-text path) old) (sys/sleep-ms 100))))
+        0)
+    1))

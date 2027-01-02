@@ -7,9 +7,32 @@
 ;; next new block of each class, the end of its page (from 1024), and the class of each page of 64 KiB (from 2048).
 (extern calloc [i64 i64] -> Ptr)
 (extern madvise [Ptr i64 i32] -> i32)
+(extern (libc-page-size "getpagesize") [] -> i32)
+
+(defn- linux-hint [p Ptr, n i64, fresh bool]
+  (def opt (getenv (cstr "LUNULA_HUGEPAGES")))
+  (when (and (!= opt (raw/null)) (= (raw/load8 opt 0) 48) (= (raw/load8 opt 1) 0)) (return))
+  (def page (as i64 (libc-page-size)))
+  ;; Standalone blocks own the whole mapping, including the 16-byte header. Keep it intact for mremap.
+  (when (= page 0)
+    (madvise (raw/add p -16) (+ n 16) 14)
+    (return))
+  ;; Advice can split a libc mapping and force a copy on the next realloc. Skip growing buffers.
+  (unless fresh (return))
+  ;; Linux rounds the length up. Both partial boundary pages may belong to other allocations.
+  (def mask (- page))
+  (def start (bit-and (+ (as i64 p) (- page 1)) mask))
+  (def end (bit-and (+ (as i64 p) n) mask))
+  (when (> end start) (madvise (as Ptr start) (- end start) 14) (do)))
+
+(defn- small-system-alloc [n i64] -> Ptr
+  (def p (malloc n))
+  (if-target linux (when (and (>= n 2097152) (!= p (raw/null))) (linux-hint p n true)) (do))
+  p)
+
 (var small-base (small-region))                            ; the compiler sets it before every other global
 (defn small-region [] -> Ptr
-  (var n 68719476736)                                      ; addresses only: a page gets memory when it is used
+  (var n (if-target windows 8388608 68719476736))          ; Linux commits pages on first use
   (var p (calloc 1 n))
   (while (and (= p (raw/null)) (> n 65536)) (set! n (/ n 4)) (set! p (calloc 1 n)))
   (when (= p (raw/null)) (panic "out of memory"))
@@ -19,7 +42,12 @@
   (raw/store p 512 (+ (/ (+ 2048 (/ n 65536)) 65536) 1))
   p)
 (defn small-alloc [n i64] -> Ptr
-  (when (or (< n 1) (> n 512)) (return (malloc n)))
+  (when (or (< n 1) (> n 512))
+    ;; A page-aligned Linux region can return unused pages with MADV_DONTNEED.
+    (if-target linux
+      (when (and (> n 512) (<= n 16384) (= (bit-and (as i64 small-base) 4095) 0)) (return (small-medium n)))
+      (do))
+    (return (if-target linux (small-system-alloc n) (malloc n))))
   (def c (* (>> (+ n 15) 4) 8))
   (def p (raw/load Ptr small-base c))
   (when (= p (raw/null)) (return (small-more c)))
@@ -30,13 +58,12 @@
   (var a (raw/load i64 small-base (+ 512 c)))
   (var end (raw/load i64 small-base (+ 1024 c)))
   (when (< (- end a) size)
-    (def page (raw/load i64 small-base 512))
-    (when (>= (* (+ page 1) 65536) (raw/load i64 small-base 0)) (return (malloc size)))
+    (def page (small-page))
+    (when (= page 0) (return (malloc size)))
     (set! a (+ (as i64 small-base) (* page 65536)))
     (set! end (+ a 65536))
     (raw/store small-base (+ 1024 c) end)
-    (raw/store8 small-base (+ 2048 page) (>> c 3))
-    (raw/store small-base 512 (+ page 1)))
+    (raw/store8 small-base (+ 2048 page) (>> c 3)))
   (def first a)
   (var n 1)
   (while (and (< n 32) (<= (+ a (* size 2)) end))
@@ -51,19 +78,92 @@
   (def off (- (as i64 p) (as i64 small-base)))
   (when (or (< off 0) (>= off (raw/load i64 small-base 0))) (free p) (return))
   (def c (* (raw/load8 small-base (+ 2048 (>> off 16))) 8))
+  (if-target linux (when (> c 256) (small-unpool p off c) (return)) (do))
   (raw/store p 0 (raw/load Ptr small-base c))
   (raw/store small-base c p))
 (defn small-realloc [p Ptr, n i64] -> Ptr
   (when (= p (raw/null)) (return (small-alloc n)))
   (def off (- (as i64 p) (as i64 small-base)))
-  (when (or (< off 0) (>= off (raw/load i64 small-base 0))) (return (realloc p n)))
-  (def have (* (raw/load8 small-base (+ 2048 (>> off 16))) 16))
+  (when (or (< off 0) (>= off (raw/load i64 small-base 0)))
+    (def block (realloc p n))
+    ;; Doubling leaves half the buffer unused. At 128 MiB a 2 MiB tail costs at most 1/32 of the old capacity.
+    (if-target linux (when (and (>= n 134217728) (!= block (raw/null))) (linux-hint block n false)) (do))
+    (return block))
+  (def cls (raw/load8 small-base (+ 2048 (>> off 16))))
+  (def have (if (> cls 32) (raw/load i64 small-base (+ (bit-and off -65536) 24)) (* cls 16)))
   (when (<= n have) (return p))
   (def q (small-alloc n))
   (unless (= q (raw/null))
     (raw/copy q p have)
     (small-free p))
   q)
+
+(defn- small-page [] -> i64
+  (def size (raw/load i64 small-base 0))
+  ;; Recycled page numbers grow down from the end. Reserve one word per possible page.
+  (if-target linux
+    (do (def k (raw/load i64 small-base 1536))
+        (when (> k 0)
+          (raw/store small-base 1536 (- k 8))
+          (return (raw/load i64 small-base (- size k)))))
+    (do))
+  (def page (raw/load i64 small-base 512))
+  (when (> (* (+ page 1) 65536) (- size (if-target linux (>> size 13) 8))) (return 0))
+  (raw/store small-base 512 (+ page 1))
+  page)
+
+;; Classes 33..52 have four sizes per doubling. Each list holds pages with room.
+;; Page header: next page, link pointing here, live count, block size, free list, next unused offset.
+(defn- small-link [page Ptr, c i64]
+  (def next (raw/load Ptr small-base c))
+  (raw/store page 0 next)
+  (raw/store page 8 (raw/add small-base c))
+  (unless (= next (raw/null)) (raw/store next 8 page))
+  (raw/store small-base c page))
+(defn- small-unlink [page Ptr]
+  (def next (raw/load Ptr page 0))
+  (def link (raw/load Ptr page 8))
+  (raw/store link 0 next)
+  (unless (= next (raw/null)) (raw/store next 8 link)))
+(defn- small-medium [n i64] -> Ptr
+  (var shift 7) (var base 28)
+  (while (> n (<< 8 shift)) (inc! shift) (+= base 4))
+  (def units (+ 1 (>> (- n 1) shift)))
+  (def cls (+ base units))
+  (def c (* cls 8))
+  (def size (<< units shift))
+  (var page (raw/load Ptr small-base c))
+  (when (= page (raw/null))
+    (def id (small-page))
+    (when (= id 0) (return (malloc n)))
+    (raw/store8 small-base (+ 2048 id) cls)
+    (set! page (raw/add small-base (* id 65536)))
+    (small-link page c)
+    (raw/store page 16 0) (raw/store page 24 size)
+    (raw/store page 32 (raw/null)) (raw/store page 40 48))
+  (var p (raw/load Ptr page 32))
+  (if (= p (raw/null))
+      (do (def at-byte (raw/load i64 page 40))
+          (set! p (raw/add page at-byte))
+          (raw/store page 40 (+ at-byte size)))
+      (raw/store page 32 (raw/load Ptr p 0)))
+  (def count (+ (raw/load i64 page 16) 1))
+  (raw/store page 16 count)
+  (when (> (* (+ count 1) size) 65488) (small-unlink page))
+  p)
+(defn- small-unpool [p Ptr, off i64, c i64]
+  (def page (raw/add small-base (bit-and off -65536)))
+  (def count (raw/load i64 page 16))
+  (when (> (* (+ count 1) (raw/load i64 page 24)) 65488) (small-link page c))
+  (raw/store page 16 (- count 1))
+  (raw/store p 0 (raw/load Ptr page 32)) (raw/store page 32 p)
+  ;; Keep at most one empty page per class, so a loop allocating one buffer needs no system calls.
+  (when (and (= count 1) (or (!= (raw/load Ptr small-base c) page) (!= (raw/load Ptr page 0) (raw/null))))
+    (small-unlink page)
+    (def k (+ (raw/load i64 small-base 1536) 8))
+    (raw/store small-base 1536 k)
+    (raw/store small-base (- (raw/load i64 small-base 0) k) (>> off 16))
+    (madvise page 65536 4) (do)))
 
 ;; The same for tests, in programs that were built with LUNULA_HEAP=check. A block never comes back after its
 ;; release: it is filled with 0xDD, and nobody may write to it. At the end, no block may be in use.

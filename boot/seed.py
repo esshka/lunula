@@ -111,6 +111,7 @@ def ex(f, x):
     if not isinstance(x, L): die(x, 'bad expr')
     h, a = x[0], x[1:]
     if h == 'do': return body(f, a)
+    if h == 'if-target' and a[0] == 'windows': return ex(f, a[2])  # stage zero runs on Unix
     if h == 'let':
         f.scopes.append({}); pre, bs, i = '', a[0], 0
         while i < len(bs):

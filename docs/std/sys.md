@@ -51,7 +51,7 @@
     (defn child-max-rss [] -> i64
       :performs [sys/Exec])
 
-peak memory of finished child processes, in KiB on Linux and bytes on macOS
+peak memory of finished child processes, in KiB on Linux and Windows and bytes on macOS
 
 ## `read-line`
 

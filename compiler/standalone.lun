@@ -1,0 +1,85 @@
+;; standalone.lun — a Linux position-independent executable with no interpreter.
+;; Keep the normal calling convention. Only the last step, binding imports, changes.
+
+(defn linux-helper [name str] -> bool
+  (or (= name "malloc") (= name "realloc") (= name "free") (= name "calloc") (= name "madvise")
+      (= name "memmove") (= name "memset") (= name "strlen") (= name "getenv") (= name "getentropy")
+      (= name "getpagesize") (= name "write") (= name "exit")))
+
+(var linux-live (new (Vec bool)))                          ; reachable data, or empty for dynamic linking
+
+(defn linux-order [order (Vec i64)] -> (Vec i64)
+  (when (or g-hot g-check (< hp-base 0)) (return order))
+  ;; use-small rewrites even user calls with these names, losing their origin.
+  (for [k 0 (.len g-exts)]
+    (def x (at g-exts k))
+    (when (and (not (.std x)) (or (= (.name x) "malloc") (= (.name x) "free") (= (.name x) "realloc"))) (return order)))
+  ;; call-order filled in-fn. Start again at main to omit unused heap functions and dead cycles.
+  (set! oo-seen (falses (.len m-fns)))
+  (def live (new (Vec i64)))
+  (order-sym (sym-find "main") live)
+  (def data (falses (.len m-syms)))
+  (for [j 0 (.len live)]
+    (def f (at m-fns (at live j)))
+    (for [bi 0 (.len (.order f))]
+      (def code (.code (bk f (at (.order f) bi))))
+      (for [k 0 (.len code)]
+        (def i (at code k))
+        (when (= (.op i) M-ADR) (set! (at data (.n i)) true))
+        (when (= (.op i) M-EXT)
+          (def x (at g-exts (.n i)))
+          (when (or (>= (.a i) 0) (not (.std x)) (not (linux-helper (.name x)))) (return order))))))
+  (set! linux-live data)
+  live)
+
+(defn linux-import [name str, pos i64] -> bool
+  (def s (sym-find (str "c " name)))
+  (when (< s 0) (return false))
+  (set! (at g-start s) pos)
+  true)
+
+(defn linux-data [read-only bool, shift i64]
+  (for [s 0 (.len linux-live)]
+    (def y (at m-syms s))
+    (when (and (at linux-live s) (!= (.kind y) Y-FN) (= read-only (= (.kind y) Y-RO)))
+      (pad-to mo 8)
+      (set! (at y-at s) (+ (.len mo) shift))
+      (.append mo (.data y)))))
+
+(defn linux-image [machine i64, start i64, code-size i64, unit i64] -> Bytes
+  (def code-at 240)                                         ; three program headers, then align code to 16
+  (for [s 0 (.len m-syms)]
+    (def pos (at g-start s))
+    (.push y-at (if (< pos 0) -1 (+ code-at (* pos unit)))))
+  (for [i 0 (+ code-at code-size)] (.push mo 0))
+  (linux-data true 0)
+  (pad-to mo 8)
+  (def split (.len mo))
+  (linux-data false EPAGE)
+  (for [s 0 (.len m-syms)]
+    (when (and (= (.kind (at m-syms s)) Y-IMP) (< (at y-at s) 0))
+      (eprintln "internal error: missing Linux helper for " (.name (at m-syms s))) (sys/exit 1)))
+  (if g-x64
+      (do (x-link code-at) (for [i 0 (.len xc)] (set! (at mo (+ code-at i)) (at xc i))))
+      (link-code code-at))
+  (def b (new Bytes))
+  (u32 b 0x464C457F) (.push b 2) (.push b 1) (.push b 1) (for [i 7 16] (.push b 0))
+  (put-n b 3 2) (put-n b machine 2) (u32 b 1) (u64 b (+ code-at start)) (u64 b 64) (u64 b 0)
+  (u32 b 0) (put-n b 64 2) (put-n b 56 2) (put-n b 3 2) (put-n b 0 2) (put-n b 0 2) (put-n b 0 2)
+  (phdr b 1 5 0 split 0 EPAGE)
+  (phdr b 1 6 split (- (.len mo) split) EPAGE EPAGE)
+  (phdr b 0x6474E551 6 0 0 0 16)
+  (for [i 0 (.len b)] (set! (at mo i) (at b i)))
+  mo)
+
+(defn linux-program [] -> Bytes
+  (when (= (.len linux-live) 0) (return (elf g-hot)))
+  ;; Check the encoder's imports too: copy and fill, for example, don't use M-EXT.
+  (for [s 0 (.len m-syms)]
+    (def y (at m-syms s))
+    (when (and (= (.kind y) Y-IMP) (not (linux-helper (.name y)))) (return (elf false))))
+  (def env (if (>= (sym-find "c getenv") 0) (sym-add "envp" "envp" Y-RW) -1))
+  (when (>= env 0) (put-word env 0))
+  (while (< (.len linux-live) (.len m-syms)) (.push linux-live false))
+  (when (>= env 0) (set! (at linux-live env) true) (.push g-start -1))
+  (if g-x64 (x-linux env) (arm-linux env)))

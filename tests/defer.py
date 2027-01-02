@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """`defer` with each backend and heap, as wasm, and the programs that must not compile."""
-import os, platform, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile
+from native import OWN as own
 L = 'bin/lunula'; fails = 0
-own = (platform.system(), platform.machine()) in (('Darwin', 'arm64'), ('Linux', 'aarch64'))
 
 def run(args, **env):
     return subprocess.run(args, capture_output=True, text=True, env={**os.environ, **env}) if os.path.exists(args[0]) or '/' not in args[0] else subprocess.CompletedProcess(args, 127, '', 'no program')

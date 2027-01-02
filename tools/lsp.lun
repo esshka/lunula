@@ -84,7 +84,7 @@
 (defn find-root [path str, depth i64] -> str               ; looks in the folder of the file and in the one above
   (unless (and (str/starts-with path "/") (< depth 8)) (return path))
   (def dir (lunula/quote-arg (lunula/dir-of path)))
-  (def r (in-child (fn [] -> str (sys/exec (str "grep -lsF '(include \"' " dir "/*.lun " dir "/../*.lun")) "")))
+  (def r (in-child (fn [] -> str (sys/exec (str "command -p grep -lsF '(include \"' " dir "/*.lun " dir "/../*.lun")) "")))
   (each [f (str/split r.noise 10)]
     (def file (tidy f))
     (when (and (!= f "") (!= file path) (includes? file path)) (return (find-root file (+ depth 1)))))

@@ -5,10 +5,12 @@
 (defn rnd [n i64] -> i64
   (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647))
   (% (>> seed 7) n))
-(defn tmp [] -> str (str "/tmp/lunula-std-" (sys/pid)))
+(defn tmp [] -> str (str (if-target windows "tmp/" "/tmp/") "lunula-std-" (sys/pid)))
+(defn sh [cmd str] -> i64
+  (if-target windows (win/run [(sys/env "LUNULA_TEST_BASH") "-c" cmd]) (sys/exec cmd)))
 (defn shell [cmd str] -> str
   (def f (tmp))
-  (assert= (sys/exec (str cmd " > " f ".out")) 0)
+  (assert= (sh (str cmd " > " f ".out")) 0)
   (str/trim (fs/read-text (str f ".out"))))
 
 (defn random-bytes [n i64] -> Bytes
@@ -126,11 +128,13 @@
 (defn test-fs []
   (def ln (str (tmp) ".ln"))
   (assert (fs/write-text (tmp) "x"))
-  (assert= (sys/exec (str "ln -sf " (tmp) " " ln)) 0)
+  (if-target windows
+    (assert (.ok? (fs/link (fs/real-path (tmp)) ln)))
+    (assert= (sh (str "ln -sf " (tmp) " " ln)) 0))
   (assert= (fs/real-path ln) (fs/real-path (tmp)))
   (assert (str/ends-with (fs/real-path ln) (tmp)))         ; /tmp itself can be a symlink
   (assert= (fs/real-path "/no/such/file") "")
-  (sys/exec (str "rm -f " ln)) (do))
+  (sh (str "rm -f " ln)) (do))
 
 (defn test-vec []
   (def v [1 2 3 4])
@@ -179,5 +183,5 @@
   (test-vec) (println "vec ok")
   (test-map-random) (println "random map ok")
   (test-fs) (println "fs ok")
-  (sys/exec (str "rm -f " (tmp) " " (tmp) ".out"))
+  (sh (str "rm -f " (tmp) " " (tmp) ".out"))
   (println "stdlib: all ok"))

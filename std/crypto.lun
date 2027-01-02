@@ -118,7 +118,7 @@
   (var at 0)
   (while (< at n)
     (def part (min 256 (- n at)))                          ; the limit of getentropy
-    (when (!= (getentropy (raw/add (.data b) at) part) 0) (panic "crypto/random-bytes: the system gives no random bytes"))
+    (when (!= (if-target windows (win/BCryptGenRandom (raw/null) (raw/add (.data b) at) part 2) (getentropy (raw/add (.data b) at) part)) 0) (panic "crypto/random-bytes: the system gives no random bytes"))
     (+= at part))
   b)
 

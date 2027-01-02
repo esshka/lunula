@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The command line: no command says that all is well if it left out an option, a file or a folder."""
 import os, re, socket, subprocess, sys, tempfile, threading
+from native import OWN
 L = os.path.abspath('bin/lunula'); fails = 0
 ROOT = os.geteuid() == 0                                   # root can read and write each file
 
@@ -119,9 +120,8 @@ def writing():
     outs = ['no/x', 'folder'] + ([] if ROOT else ['shut/x']) + (['/dev/full'] if os.path.exists('/dev/full') else [])
     for o in outs:
         for how in ([], ['--target', 'wasm32'], ['--emit-ir'], ['--emit-mir'], ['--emit-mir-opt']):
-            if how or ARM: bad('build', 'f.lun', *how, '-o', o, err=[f'lunula: cannot write {o}\n'])
+            if how or OWN: bad('build', 'f.lun', *how, '-o', o, err=[f'lunula: cannot write {o}\n'])
         bad('emit-llvm', 'f.lun', o, err=[f'lunula: cannot write {o}\n'])
-ARM = re.search('arm64|aarch64', os.uname().machine)       # LLVM has its own message
 
 with tempfile.TemporaryDirectory() as d:
     put('f.lun', '(defn f [v (Vec i64), i i64] -> i64 (+ (at v i) 1))\n(defn main [] (println (f [1 2] 1)))\n'); put('bad.lun', '(defn main [] (+ 1 "a"))\n')

@@ -4,11 +4,11 @@
 First the shape: the functions in SHAPES have one range test and no branch after the optimizer. Then the results: random chains of tests,
 for values next to each number, from our own backend, LLVM and wasm, against Python. Usage: python3 tests/ranges.py [programs] [seed]
 """
-import os, platform, random, re, resource, subprocess, sys, tempfile
+import os, random, re, resource, subprocess, sys, tempfile
+from native import OWN
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 8
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 MIN, MAX = -1 << 63, (1 << 63) - 1
-OWN = platform.machine() in ('arm64', 'aarch64')
 
 LETTER = '(or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90)))'
 SPACE = '(or (= c 32) (= c 9) (= c 10) (= c 13))'

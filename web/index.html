@@ -202,7 +202,7 @@
       </div>
       <div>
         <p class="lead">Build, test, format, inspect and change a program while it runs. It is all one command.</p>
-        <p class="hint">On ARM64, Lunula writes the program file itself: no C compiler, assembler or linker. On x86&#8209;64, it needs clang. WebAssembly needs nothing else.</p>
+        <p class="hint">Lunula writes native programs for macOS and Linux on ARM64 and for Linux and Windows on x86&#8209;64. These builds and WebAssembly need no C compiler, assembler or linker.</p>
       </div>
     </div>
     <div id="inside" class="split">
@@ -226,7 +226,7 @@
         <h2>From itself</h2>
       </div>
       <div>
-        <p class="lead">The compiler is less than 16,500 lines of Lunula, and it builds itself from text that you can read.</p>
+        <p class="lead">The compiler is less than 18,000 lines of Lunula, and it builds itself from text that you can read.</p>
         <p class="hint">If the last two steps differ by one byte, the build fails. There is no binary that you must trust.</p>
       </div>
     </div>
@@ -257,14 +257,13 @@
       <p class="folio"><b>09</b>Transmitter</p>
       <h2>Install</h2>
       <ol>
-        <li><a href="https://github.com/esshka/lunula/releases/latest">Download the archive</a> for macOS on Apple silicon, or for Linux on ARM64 or x86&#8209;64.</li>
-        <li>Unpack it and run the first example:
+        <li><a href="https://github.com/esshka/lunula/releases/latest">Download the archive</a> for macOS on Apple silicon, Linux on ARM64 or x86&#8209;64, or Windows on x86&#8209;64.</li>
+        <li>On Windows, extract the zip and run <code>.\bin\lunula.exe run examples\hello.lun</code> in the extracted folder. On macOS or Linux, run:
           <pre>tar -xzf lunula-*.tar.gz
 cd lunula-*/
 bin/lunula run examples/hello.lun</pre></li>
         <li>Open the <a href="tutorial.html">tutorial</a>. It has an editor, so you can also start there and install later.</li>
       </ol>
-      <p>On x86&#8209;64, native programs also need <code>clang</code>.</p>
       <h3>Before you depend on it</h3>
       <ul>
         <li>The language can still change between versions.</li>

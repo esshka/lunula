@@ -6,13 +6,13 @@ knows the first operation that does not fit. Our own backend, LLVM and wasm must
 print the same number. A build with --paranoid shows that no check was removed wrongly. Usage: python3 tests/overflow.py [count] [seed]
 """
 import json, os, random, re, subprocess, sys, tempfile
+from native import OWN
 from concurrent.futures import ThreadPoolExecutor
 from calls import no_calls
 N = int(sys.argv[1]) if len(sys.argv) > 1 else 24
 SEED = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 PER = 10                                                   # functions in a program
 MIN, MAX = -2**63, 2**63 - 1
-OWN = (os.uname().sysname, os.uname().machine) in (('Darwin', 'arm64'), ('Linux', 'aarch64'))
 NODE = '''const fs = require('fs'); (async () => { const m = await WebAssembly.compile(fs.readFileSync(process.argv[1])); const out = [];
 for (const [f, ...as] of JSON.parse(process.argv[2])) { let mem, err = '', r = null; const text = ['', '', ''];
   const env = { lunula_write(fd, p, n) { text[fd] += Buffer.from(mem.buffer, Number(p), Number(n)); } };

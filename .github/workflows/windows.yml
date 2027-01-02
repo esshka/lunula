@@ -1,0 +1,54 @@
+name: Windows x86-64
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  cross:
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: make
+      - run: python3 tests/windows.py cross
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-bootstrap
+          path: build/windows/
+          if-no-files-found: error
+  native:
+    needs: cross
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v7
+        env:
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: core.autocrlf
+          GIT_CONFIG_VALUE_0: 'false'
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-bootstrap
+          path: build/windows
+      - name: Compare the Windows compiler, watch runner and example with the cross-build
+        id: bootstrap
+        run: python tests/windows.py bootstrap
+      - name: Run native Windows tests and check the extracted archive
+        run: python tests/windows.py acceptance
+      - name: Measure native Windows programs
+        if: "!cancelled() && steps.bootstrap.outcome == 'success'"
+        run: python tests/windows.py bench
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-windows-x86_64
+          path: build/lunula-*-windows-x86_64.zip*
+          if-no-files-found: error

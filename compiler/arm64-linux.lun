@@ -1,0 +1,144 @@
+;; arm64-linux.lun — Linux entry point and leaf functions for the imports of standalone programs.
+;; The kernel keeps all registers except x0. Stay within the caller-saved registers of the C ABI.
+
+(defn arm-sys [number i64] (a-int 8 number) (w 0xD4000001)) ; svc #0
+(defn arm-fwd [cc i64] -> i64
+  (def here (.len ac))
+  (w (bit-or 0x54000000 cc))
+  here)
+(defn arm-here [at-word i64] (set! (at ac at-word) (a-near (at ac at-word) at-word (.len ac))))
+(defn arm-back [cc i64, to i64] (w (a-near (bit-or 0x54000000 cc) (.len ac) to)))
+(defn arm-import [name str] -> bool (linux-import name (.len ac)))
+
+(defn arm-map []                                          ; mmap, private anonymous, read and write
+  (a-int 0 0) (a-int 2 3) (a-int 3 34) (a-int 4 -1) (a-int 5 0)
+  (arm-sys 222))
+
+(defn arm-heap []
+  ;; small-region uses calloc. mmap gives zeroed pages; refuse a product that wraps.
+  (when (arm-import "calloc")
+    (a3 0x9BC07C00 2 0 1)                                  ; umulh
+    (a3 MUL 1 0 1)
+    (a-cmpi 2 0)
+    (def valid (arm-fwd EQ))
+    (a-int 0 0) (a-ret)
+    (arm-here valid)
+    (arm-map)
+    (a-cmpi 0 0) (a-csel CSEL 0 0 ZR GE) (a-ret))
+  (when (arm-import "madvise") (arm-sys 233) (a-ret))
+  (when (arm-import "getpagesize") (a-int 0 0) (a-ret))    ; no libc, see linux-hint in core/heap.lun
+  ;; Blocks outside the small region have their own mapping, with its length 16 bytes before the result.
+  (when (arm-import "free")
+    (a-cmpi 0 0) (def empty (arm-fwd EQ))
+    (a-addi 0 0 -16) (a-mem true 1 0 0 8 15)
+    (arm-sys 215)                                         ; munmap
+    (arm-here empty) (a-ret))
+  (def resize (arm-import "realloc"))
+  (var mapped -1) (var bad-size -1)
+  (when resize
+    (a-cmpi 1 0) (set! bad-size (arm-fwd LT))
+    (a-cmpi 0 0) (def fresh (arm-fwd EQ))
+    (a-addi 0 0 -16) (a-addi 2 1 16) (a-mem true 1 0 0 8 15)
+    (a-int 3 1) (arm-sys 216)                             ; mremap, may move; failure leaves the old block alone
+    (a-mov 1 2)
+    (set! mapped (.len ac)) (w 0x14000000)
+    (arm-here fresh) (a-mov 0 1))
+  (when (or (arm-import "malloc") resize)
+    (a-cmpi 0 0) (def negative (arm-fwd LT))
+    (a-addi 1 0 16)
+    (arm-map)
+    (when resize (arm-here mapped))
+    (a-cmpi 0 0) (def failed (arm-fwd LT))
+    (a-mem false 1 0 0 8 15) (a-addi 0 0 16) (a-ret)
+    (when resize (arm-here bad-size))
+    (arm-here negative) (arm-here failed) (a-int 0 0) (a-ret)))
+
+(defn arm-copy [back bool]                                 ; x3 = dst, x1 = src, x2 = remaining
+  (for [pass 0 3]
+    (def n (if (= pass 0) 64 (if (= pass 1) 16 1)))
+    (a-cmpi 2 n) (def tail (arm-fwd LO))
+    (def loop-at (.len ac))
+    (when back (a-addi 1 1 (- n)) (a-addi 3 3 (- n)))
+    (if (= n 64)
+        (do                                                ; ldp/stp Q pairs scale offsets by 16, twice the scale of a-pair
+          (a-pair 0xAD400000 0 1 1 0) (a-pair 0xAD400000 2 3 1 16)
+          (a-pair 0xAD000000 0 1 3 0) (a-pair 0xAD000000 2 3 3 16))
+        (do (def r (if (= n 16) 32 4))
+            (a-mem true r 1 0 n 15) (a-mem false r 3 0 n 15)))
+    (unless back (a-addi 1 1 n) (a-addi 3 3 n))
+    (a-addi 2 2 (- n)) (a-cmpi 2 n) (arm-back HS loop-at)
+    (arm-here tail))
+  (a-ret))
+
+(defn arm-bytes []
+  (when (arm-import "memmove")
+    (a3 SUB 3 0 1) (a3 SUBS ZR 3 2)                      ; unsigned dst - src < len needs a backward copy
+    (def forward (arm-fwd HS))
+    (a3 ADD 3 0 2) (a3 ADD 1 1 2) (arm-copy true)
+    (arm-here forward) (a-mov 3 0) (arm-copy false))
+  (when (arm-import "memset")
+    (a-cmpi 2 0) (def empty (arm-fwd EQ))
+    (def next (.len ac))
+    (a-addi 2 2 -1) (a-memx false 1 0 2 false 1)
+    (a-cmpi 2 0) (arm-back NE next)
+    (arm-here empty) (a-ret))
+  (when (arm-import "strlen")
+    (a-mov 1 0) (a-int 0 -1)
+    (def next (.len ac))
+    (a-addi 0 0 1) (a-memx true 2 1 0 false 1)
+    (a-cmpi 2 0) (arm-back NE next) (a-ret)))
+
+(defn arm-env [env i64]
+  (when (arm-import "getenv")
+    (a-addr 1 env) (a-mem true 1 1 0 8 15)
+    (def next (.len ac))
+    (a-mem true 2 1 0 8 15) (a-addi 1 1 8)
+    (a-cmpi 2 0) (def absent (arm-fwd EQ))
+    (a-int 3 0)
+    (def byte (.len ac))
+    (a-memx true 4 0 3 false 1) (a-memx true 5 2 3 false 1)
+    (a-cmpi 4 0) (def end (arm-fwd EQ))
+    (a-addi 3 3 1) (a3 SUBS ZR 4 5) (arm-back EQ byte) (w (a-near 0x14000000 (.len ac) next))
+    (arm-here end)
+    (a-cmpi 5 61) (arm-back NE next)                      ; '=' after the name
+    (a3 ADD 0 2 3) (a-addi 0 0 1) (a-ret)
+    (arm-here absent) (a-int 0 0) (a-ret))
+  (when (arm-import "getentropy")
+    (a-cmpi 1 256) (def large (arm-fwd 8))                 ; unsigned higher
+    (a-mov 3 0) (a-int 2 0)
+    (def again (.len ac))
+    (a-mov 0 3) (arm-sys 278)                             ; getrandom, no flags
+    (a-cmpi 0 -4) (arm-back EQ again)                     ; EINTR
+    (a-cmpi 0 0) (def failed (arm-fwd LT))
+    (a3 ADD 3 3 0) (a3 SUBS 1 1 0) (def complete (arm-fwd EQ))
+    (a-cmpi 0 0) (arm-back NE again)
+    (arm-here large) (arm-here failed) (a-int 0 -1) (a-ret)
+    (arm-here complete) (a-int 0 0) (a-ret)))
+
+(defn arm-linux [env i64] -> Bytes
+  (def start (.len ac))
+  (a-int FP 0)
+  ;; The only pointers in static data are closures and the trace table. Fill them at the load address.
+  (for [s 0 (.len linux-live)]
+    (when (at linux-live s)
+      (def y (at m-syms s))
+      (for [k 0 (.len (.roff y))]
+        (a-addr 2 s) (a-addr 3 (at (.rsym y) k))
+        (a-mem false 3 2 (at (.roff y) k) 8 15))))
+  (a-mem true 0 SP 0 8 15) (a-addi 1 SP 8)                ; main(argc, argv)
+  (when (>= env 0)
+    (a-addr 2 env)
+    (a3 (a-shift ADD 3) 3 1 0) (a-addi 3 3 8)             ; envp follows the null after argv
+    (a-mem false 3 2 0 8 15))
+  (a-call (sym-find "main"))
+  (arm-import "exit")
+  (arm-sys 94) (a-brk)                                    ; exit_group
+  (when (arm-import "write")
+    (a-mov 3 0)
+    (def again (.len ac))
+    (a-mov 0 3) (arm-sys 64)
+    (a-cmpi 0 -4) (arm-back EQ again) (a-ret))             ; write-all handles short writes
+  (arm-heap)
+  (arm-bytes)
+  (arm-env env)
+  (linux-image 183 (* 4 start) (* 4 (.len ac)) 4))

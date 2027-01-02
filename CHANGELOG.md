@@ -13,6 +13,29 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Linux programs request transparent huge pages for fresh buffers of 2 MiB or more.
+  Standalone programs request them on resize only from 128 MiB up. Libc resizes get no new hint.
+  Set `LUNULA_HUGEPAGES=0` to skip the hints.
+
+- Linux x86-64 now defaults to Lunula's own code generator and ELF writer, including hot reload and source traces.
+  `lunula build --target linux-x86_64` works from other hosts too. Linux and macOS host builds can still select LLVM with `LUNULA_BACKEND=llvm`.
+- On Linux ARM64 and x86-64, `lunula build` automatically makes [standalone executables](docs/LANGUAGE.md#linux-executables)
+  for programs that calculate and print. They run in an empty container. Programs that need the system C library still load it.
+  Standalone executables pool medium buffers and copy large ranges in wider chunks, including overlapping slices.
+  We built `examples/hello.lun` from the repository root with the built-in generator. The dynamic comparison used
+  the same compiler sources with automatic standalone selection disabled in a temporary copy. The call table records
+  source paths, so each row uses the same library path for both builds. Sizes are in bytes.
+
+  | Linux target | Library path | Dynamic | Standalone | Change |
+  | --- | --- | ---: | ---: | ---: |
+  | ARM64 | `LUNULA_HOME=.` | 17,784 | 16,720 | −1,064 |
+  | x86-64 | `LUNULA_HOME=.` | 22,288 | 21,112 | −1,176 |
+  | ARM64 | `bin/..` (default for `bin/lunula`) | 17,872 | 16,792 | −1,080 |
+  | x86-64 | `bin/..` (default for `bin/lunula`) | 22,376 | 21,184 | −1,192 |
+
+- Windows x86-64 support for PE executables and hot DLLs, wide-character file names and arguments, child processes, clocks and Winsock.
+  Use `(if-target windows a b)` to select Windows code.
+
 - `lunula doc file.lun` prints a Markdown API reference with signatures, contracts, capabilities and comments.
   `lunula doc std` regenerates the [standard library pages](docs/std/). See [API reference](docs/LANGUAGE.md#api-reference).
 - `args` parses flags, values, commands and positional arguments. It builds `--help` from the same declarations and suggests the nearest name for a misspelled option.
@@ -31,6 +54,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Windows file operations report consistent error codes. Console key input and window size use Windows console APIs.
+  Local socket errors distinguish a missing path from a closed listener.
+  Direct process launches reject batch files and keep argument boundaries. Windows decimal parsing now matches wasm32.
 - `args` reports that `--help=x` gives a value to a flag. `log/Json` returns `Err` without writing a line when the message contains invalid UTF-8.
 - On macOS, a build with `-o /dev/stdout` could write over its own source, if the standard output was this file. `fs/same-file` did not see that `/dev/stdout` or
   `/dev/fd/1` leads to it. Now the build is refused, as on Linux.

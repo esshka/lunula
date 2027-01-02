@@ -38,10 +38,11 @@
   (when (< (sym-find "calls") 0) (put-word (sym-add "calls" "lunula.calls" Y-RW) 0))
   (sym-find "calls"))
 
-(var tb-at (new (Vec i64))) (var tb-place (new (Vec i64))) ; the word after each call, in order, and the place of the call
+(var tb-at (new (Vec i64))) (var tb-place (new (Vec i64))) ; the byte after each call, in order, and the place of the call
+(defn code-size-bytes [] -> i64 (if g-x64 (.len xc) (* 4 (.len ac))))
 (defn note-call [p i64]
   (when (and (> p 0) (not (is-stop-fn (.name (at m-syms (at pl-fn (- p 1)))))))
-    (.push tb-at (.len ac)) (.push tb-place p)))
+    (.push tb-at (code-size-bytes)) (.push tb-place p)))
 
 (var tb-text (new Bytes)) (var tb-texts (new (Map str i64)))
 (defn text-at [s str, file i64] -> i64                     ; a constant string, as str-const makes it, behind a word for its file
@@ -55,7 +56,7 @@
   here)
 
 ;; The address of the code; its size and where the strings start, both in bytes; a word for the reader. Then numbers (uleb) for each call:
-;; the distance from the call before it, in instructions, and one or more places: the name of the function / 4, + 1 if
+;; the distance from the call before it, in bytes, and one or more places: the name of the function / 4, + 1 if
 ;; another place follows; line; column. The name is 8 bytes behind the distance of the name of its file.
 (defn fill-trace [first i64]                               ; first: the symbol of the first function in the code
   (def s (sym-find "calls"))
@@ -75,6 +76,6 @@
   (def y (at m-syms s))
   (.clear (.data y))
   (put-addr s first)
-  (u64 (.data y) (* 4 (.len ac))) (u64 (.data y) (+ 32 (.len b))) (u64 (.data y) 0)
+  (u64 (.data y) (code-size-bytes)) (u64 (.data y) (+ 32 (.len b))) (u64 (.data y) 0)
   (.append (.data y) b)
   (.append (.data y) tb-text))

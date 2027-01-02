@@ -1,0 +1,177 @@
+;; x64-abi.lun — calls, frames and stack switches. See docs/X64.md.
+;; AX, CX, DX have implicit uses. R10 and R11 hold temporaries and indirect targets.
+(var g-win64 false)
+(var x-pop 0)                                              ; incoming area to discard on return
+
+(defn x-regs []
+  (bits-init)
+  (set! ra-all-i 0xF3C8) (set! ra-call-i (if g-win64 0x300 0x3C0))
+  (set! ra-all-f 0xFFF) (set! ra-call-f (if g-win64 0x3F 0xFFF))
+  (for [r 0 16]
+    (when (!= (bit-and ra-all-i (<< 1 r)) 0) (.push ra-first-i r))
+    (when (< r 12) (.push ra-first-f r))))
+
+(defn x-arg [n i64] -> i64
+  (if g-win64 (cond ((= n 0) CX) ((= n 1) DX) (else (+ 6 n)))
+      (cond ((= n 0) DI) ((= n 1) SI) ((= n 2) DX) ((= n 3) CX) (else (+ 4 n)))))
+(defn x-places [args (Vec i64)] -> (Vec i64)
+  (def pl (new (Vec i64)))
+  (var ni 0) (var nf 0) (var ns 0)
+  (for [k 0 (.len args)]
+    (def fl (is-flt (at args k)))
+    (cond ((and g-win64 (< k 4)) (.push pl (if fl (+ 32 k) (x-arg k))))
+          ((and (not g-win64) fl (< nf 8)) (.push pl (+ 32 nf)) (inc! nf))
+          ((and (not g-win64) (not fl) (< ni 6)) (.push pl (x-arg ni)) (inc! ni))
+          (else (inc! ns) (.push pl (- ns)))))
+  pl)
+(defn x-home [] -> i64 (if g-win64 32 0))
+(defn x-stack [pl (Vec i64)] -> i64
+  (var size (x-home))
+  (for [k 0 (.len pl)] (when (< (at pl k) 0) (+= size 8)))
+  (bit-and (+ size 15) -16))
+(defn x-offset [p i64] -> i64 (+ (x-home) (* 8 (- -1 p))))
+(defn x-slot [v i64] -> i64 (- (+ (* 8 (at ra-s v)) (slot-size v))))
+(defn x-put [r i64, v i64]
+  (cond ((at ra-isc v)
+         (def i (at ra-c v))
+         (if (= (.op i) M-INT) (x-int r (.n i)) (x-addr r (.n i))))
+        ((>= (at ra-r v) 0) (x-mov r (at ra-r v)))
+        ((>= (at ra-s v) 0) (x-mem true r BP (x-slot v) (slot-size v)))
+        (else (eprintln "internal error: missing x86-64 operand " v) (sys/exit 1))))
+(defn x-use [v i64, tmp i64] -> i64
+  (if (>= (at ra-r v) 0) (at ra-r v) (do (x-put tmp v) tmp)))
+(defn x-result [v i64, r i64]
+  (when (>= v 0)
+    (cond ((>= (at ra-r v) 0) (x-mov (at ra-r v) r))
+          ((>= (at ra-s v) 0) (x-mem false r BP (x-slot v) (slot-size v))))))
+(defn x-rare [i Ins, store bool]
+  (when (= (.k i) 0) (return))
+  (def vs (new (Vec i64)))
+  (saved-by i vs)
+  (for [k 0 (.len vs)]
+    (def v (at vs k))
+    (x-mem (not store) (at ra-r v) BP (- (+ (* 8 rc-slots) (* 16 (+ k 1)))) (slot-size v))))
+
+(defn x-saves [store bool]
+  (var pos (* 8 ra-slots))
+  (for [k 0 (.len g-saved)]
+    (def r (at g-saved k))
+    (def size (if (>= r 32) 16 8))
+    (+= pos size)
+    (x-mem (not store) r BP (- pos) size)))
+(defn x-reserve [size i64]
+  (var n size)
+  (when g-win64                                            ; touch each guard page before growing farther
+    (while (>= n 4096) (x-imm 5 RSP 4096) (x-mem false AX RSP 0 8) (-= n 4096)))
+  (when (> n 0) (x-imm 5 RSP n)))
+(defn x-enter [f MFn, pl (Vec i64)]
+  (set! x-pop (if (or (= (.kind f) MK-C) (= (.kind f) MK-MAIN)) 0 (x-stack pl)))
+  (.clear g-saved)
+  (def kept (bit-and ra-used-i (bit-not ra-call-i)))
+  (for [r 0 16] (when (!= (bit-and kept (<< 1 r)) 0) (.push g-saved r)))
+  (var size (* 8 (+ ra-slots (.len g-saved))))
+  (when g-win64
+    (for [r 6 16]
+      (when (or (>= r 12) (!= (bit-and ra-used-f (<< 1 r)) 0)) (.push g-saved (+ 32 r)) (+= size 16))))
+  (set! g-frame (bit-and (+ size 15) -16))
+  (xb 0x55) (x-mov BP RSP)
+  (x-reserve g-frame)
+  (x-saves true)
+  (for [k 0 (.len pl)]
+    (def v (at (.params f) k)) (def r (at pl k))
+    (when (>= r 0)
+      (cond ((>= (at ra-s v) 0) (x-result v r))
+            ((>= (at ra-r v) 0) (.push pm-d (at ra-r v)) (.push pm-s r)))))
+  (move-all)
+  (for [k 0 (.len pl)]
+    (when (< (at pl k) 0)
+      (def v (at (.params f) k))
+      (def r (if (is-flt v) 44 AX))
+      (x-mem true r BP (+ 16 (x-offset (at pl k))) 8)
+      (x-result v r))))
+(defn x-leave []
+  (x-saves false)
+  (when (> g-frame 0) (x-mov RSP BP))
+  (xb 0x5D))
+(defn x-return []
+  (x-leave)
+  ;; The hot runner and the library exchange closures. LLVM tailcc pops one extra word on System V.
+  (def c-entry (or (= (.kind gf) MK-C) (= (.kind gf) MK-MAIN)))
+  (x-ret (+ x-pop (if (or g-win64 c-entry) 0 8))))
+
+(defn x-pass [args (Vec i64), pl (Vec i64), variadic bool]
+  (for [k 0 (.len args)]
+    (def v (at args k)) (def r (at pl k))
+    (cond ((< r 0) (x-mem false (x-use v (if (is-flt v) 44 AX)) RSP (x-offset r) 8))
+          ((>= (at ra-r v) 0) (.push pm-d r) (.push pm-s (at ra-r v)))))
+  (move-all)
+  (var nf 0)
+  (for [k 0 (.len args)]
+    (def v (at args k)) (def r (at pl k))
+    (when (and (>= r 0) (< (at ra-r v) 0)) (x-put r v))
+    (when (>= r 32)
+      (inc! nf)
+      (when (and variadic g-win64) (x-rr 0x660F7E true r (x-arg k)))))
+  (when (and variadic (not g-win64)) (x-int AX nf)))
+
+;; Stage outgoing arguments below the frame. Slide them up, highest first, after restoring registers.
+(defn x-slide [size i64]
+  (when (= size x-pop)
+    (when (= size (x-home)) (x-leave) (return)))
+  (x-saves false)
+  (x-mem true 10 BP 0 8)
+  (x-mem true AX BP 8 8)
+  (def top (+ 16 (- x-pop size)))
+  (xb 0x50)
+  (var k (- size 8))
+  (while (>= k (x-home))
+    (x-mem true AX RSP (+ k 8) 8) (x-mem false AX BP (+ top k) 8)
+    (-= k 8))
+  (xb 0x58)
+  (x-lea RSP BP top) (xb 0x50)
+  (x-mov BP 10))
+
+(defn x-invoke [i Ins]
+  (def op (.op i))
+  (def tail (or (= op M-TAIL) (= op M-TAILI)))
+  (def ext (= op M-EXT))
+  (def libc (or (= op M-COPY) (= op M-FILL)))
+  (def by-reg (or (= op M-ICALL) (= op M-TAILI) (and ext (>= (.a i) 0))))
+  (def args (if libc (two (.a i) (.b i)) (.args i)))
+  (when libc (.push args (.c i)))
+  (def pl (x-places args))
+  (def size (x-stack pl))
+  (unless tail (x-rare i true))
+  (when by-reg (x-put 11 (.a i)))
+  (unless (and tail (= size x-pop) (= size (x-home))) (x-reserve size))
+  (x-pass args pl (and ext (.variadic (at g-exts (.n i)))))
+  (when tail
+    (x-slide size)
+    (if by-reg (x-indirect true 11) (x-jump (.n i)))
+    (return))
+  (cond (by-reg (x-indirect false 11))
+        (ext (x-call (imp-sym (.name (at g-exts (.n i))))))
+        (libc (x-call (imp-sym (if (= op M-COPY) "memmove" "memset"))))
+        (else (x-call (.n i))))
+  (if (or ext libc)
+      (do (when (> size 0) (x-imm 0 RSP size))
+          (when (and ext (= (.ret (at g-exts (.n i))) TY-I32)) (x-rr 0x63 true AX AX)))
+      (do (note-call (.w i))
+          (unless g-win64 (x-imm 5 RSP 8))))
+  (when (>= (.d i) 0) (x-result (.d i) (if (is-flt (.d i)) 32 AX)))
+  (x-rare i false))
+
+(defn x-switch [i Ins]                                     ; see make in std/effect.lun and the frame chain in std/core/trace.lun
+  (x-put 10 (.a i)) (x-put 11 (.b i))
+  (def pc (x-rip AX))
+  (xb 0x53) (xb 0x55) (xb 0x6A) (xb 0) (xb 0x50)
+  (x-mem false RSP 10 0 8)
+  (x-mov RSP 11)
+  (xb 0x58) (xb 0x59) (xb 0x5D) (xb 0x5B)
+  (x-rr 0x85 true CX CX)
+  (def resume (x-jcc X-E))
+  (x-reserve (x-home))
+  (xb 0x51)                                               ; synthetic return address 1 at the bottom of a new stack
+  (x-fix resume (.len xc))
+  (x-indirect true AX)
+  (x-fix pc (.len xc)))

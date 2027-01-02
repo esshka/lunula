@@ -1,0 +1,124 @@
+;; x64-linux.lun — Linux entry and standalone helpers for System V x86-64.
+;; syscall clobbers AX, CX and R11. The fourth argument goes in R10.
+
+(defn x-sys [number i64] (x-int AX number) (xb 15) (xb 5))
+(defn x-here [p i64] (x-fix p (.len xc)))
+(defn x-back [cc i64, pos i64] (x-fix (x-jcc cc) pos))
+(defn x-import [name str] -> bool (linux-import name (.len xc)))
+
+(defn x-map []                                            ; anonymous, private, read and write
+  (x-int DI 0) (x-int DX 3) (x-int 10 34) (x-int 8 -1) (x-int 9 0)
+  (x-sys 9))
+
+(defn x-heap []
+  (when (x-import "calloc")
+    (x-mov AX DI) (x-rr 0xF7 true 4 SI)                   ; unsigned product in DX:AX
+    (x-test DX) (def overflow (x-jcc X-NE))
+    (x-mov SI AX) (x-map)
+    (x-test AX) (def valid (x-jcc X-GE))
+    (x-here overflow) (x-int AX 0)
+    (x-here valid) (xb 0xC3))
+  (when (x-import "madvise") (x-sys 28) (xb 0xC3))
+  (when (x-import "getpagesize") (x-int AX 0) (xb 0xC3))   ; no libc, see linux-hint in core/heap.lun
+  ;; Large allocations keep the length of their mapping at offset -16.
+  (when (x-import "free")
+    (x-test DI) (def empty (x-jcc X-E))
+    (x-imm 5 DI 16) (x-mem true SI DI 0 8) (x-sys 11)    ; munmap
+    (x-here empty) (xb 0xC3))
+  (def resize (x-import "realloc"))
+  (var mapped -1) (var bad-size -1)
+  (when resize
+    (x-test SI) (set! bad-size (x-jcc X-L))
+    (x-test DI) (def fresh (x-jcc X-E))
+    (x-imm 5 DI 16) (x-lea DX SI 16) (x-mem true SI DI 0 8)
+    (x-int 10 1) (x-sys 25)                              ; mremap, may move
+    (x-mov SI DX) (set! mapped (x-jcc -1))
+    (x-here fresh) (x-mov DI SI))
+  (when (or (x-import "malloc") resize)
+    (x-test DI) (def negative (x-jcc X-L))
+    (x-lea SI DI 16) (x-map)
+    (when resize (x-here mapped))
+    (x-test AX) (def failed (x-jcc X-L))
+    (x-mem false SI AX 0 8) (x-imm 0 AX 16) (xb 0xC3)
+    (when resize (x-here bad-size))
+    (x-here negative) (x-here failed) (x-int AX 0) (xb 0xC3)))
+
+(defn x-bytes []
+  (when (x-import "memmove")
+    (x-mov AX DI) (x-mov CX DX)
+    (x-mov 8 DI) (x-rr 0x29 true SI 8)
+    (x-rr 0x39 true DX 8) (def backward (x-jcc X-B))      ; unsigned dst - src < len
+    (x-cmp CX 64) (def tail (x-jcc X-B))
+    (def next (.len xc))
+    (for [i 0 4] (x-mem true (+ 32 i) SI (* 16 i) 16))
+    (for [i 0 4] (x-mem false (+ 32 i) DI (* 16 i) 16))
+    (x-imm 0 SI 64) (x-imm 0 DI 64) (x-imm 5 CX 64)
+    (x-cmp CX 64) (x-back X-AE next)
+    (x-here tail) (xb 0xF3) (xb 0xA4) (xb 0xC3)           ; rep movsb
+    (x-here backward)
+    (x-ea 0x8D true DI DI CX 1 -8) (x-ea 0x8D true SI SI CX 1 -8)
+    (x-shift 5 CX 3) (xb 0xFD)                            ; std
+    (xb 0xF3) (xb 0x48) (xb 0xA5)                         ; rep movsq
+    (x-imm 0 DI 7) (x-imm 0 SI 7) (x-mov CX DX) (x-imm 4 CX 7)
+    (xb 0xF3) (xb 0xA4) (xb 0xFC) (xb 0xC3)) ; rep movsb, restore forward direction
+  (when (x-import "memset")
+    (x-mov 8 DI) (x-mov AX SI) (x-mov CX DX)
+    (xb 0xF3) (xb 0xAA) (x-mov AX 8) (xb 0xC3))          ; rep stosb
+  (when (x-import "strlen")
+    (x-int AX -1)
+    (def next (.len xc))
+    (x-imm 0 AX 1) (x-memx true DX DI AX 1 0 1)
+    (x-test DX) (x-back X-NE next) (xb 0xC3)))
+
+(defn x-env [env i64]
+  (when (x-import "getenv")
+    (x-addr SI env) (x-mem true SI SI 0 8)
+    (def next (.len xc))
+    (x-mem true AX SI 0 8) (x-imm 0 SI 8)
+    (x-test AX) (def absent (x-jcc X-E))
+    (x-int CX 0)
+    (def byte (.len xc))
+    (x-memx true DX DI CX 1 0 1) (x-memx true 8 AX CX 1 0 1)
+    (x-test DX) (def end (x-jcc X-E))
+    (x-imm 0 CX 1) (x-rr 0x39 true DX 8) (x-back X-E byte) (x-back -1 next)
+    (x-here end)
+    (x-cmp 8 61) (x-back X-NE next)                       ; '=' after the name
+    (x-ea 0x8D true AX AX CX 1 1)
+    (x-here absent) (xb 0xC3))
+  (when (x-import "getentropy")
+    (x-cmp SI 256) (def large (x-jcc X-A))
+    (x-int DX 0)
+    (def again (.len xc))
+    (x-sys 318)                                           ; getrandom, no flags
+    (x-cmp AX -4) (x-back X-E again)
+    (x-test AX) (def failed (x-jcc X-L))
+    (x-rr 0x01 true AX DI) (x-rr 0x29 true AX SI)
+    (def complete (x-jcc X-E))
+    (x-test AX) (x-back X-NE again)
+    (x-here large) (x-here failed) (x-int AX -1) (xb 0xC3)
+    (x-here complete) (x-int AX 0) (xb 0xC3)))
+
+(defn x-linux [env i64] -> Bytes
+  (def start (.len xc))
+  (x-int BP 0)
+  (for [s 0 (.len linux-live)]
+    (when (at linux-live s)
+      (def y (at m-syms s))
+      (for [k 0 (.len (.roff y))]
+        (x-addr DX s) (x-addr AX (at (.rsym y) k))
+        (x-mem false AX DX (at (.roff y) k) 8))))
+  (x-mem true DI RSP 0 8) (x-lea SI RSP 8)
+  (when (>= env 0)
+    (x-addr DX env)
+    (x-ea 0x8D true AX SI DI 8 8)
+    (x-mem false AX DX 0 8))
+  (x-call (sym-find "main"))
+  (x-mov DI AX)
+  (x-import "exit") (x-sys 231) (xb 15) (xb 11)           ; exit_group
+  (when (x-import "write")
+    (def again (.len xc))
+    (x-sys 1) (x-cmp AX -4) (x-back X-E again) (xb 0xC3))
+  (x-heap)
+  (x-bytes)
+  (x-env env)
+  (linux-image 62 start (.len xc) 1))

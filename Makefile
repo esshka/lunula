@@ -19,7 +19,7 @@ fuzz: bin/lunula           ## fuzz the verifier longer: make fuzz N=10000
 	python3 tests/fuzz.py $(N)
 
 bench: bin/lunula          ## time the benchmarks
-	@for f in bench/*.lun; do b=build/$$(basename $$f .lun); bin/lunula build $$f -o $$b && echo "== $$f" && (time -p $$b) 2>&1 | grep -v '^sys'; done
+	@set -eo pipefail; for f in bench/*.lun; do b=build/$$(basename $$f .lun); bin/lunula build $$f -o $$b; echo "== $$f"; (time -p $$b) 2>&1 | grep -v '^sys'; done
 
 bench-rust: bin/lunula     ## compare the benchmarks with Rust (needs rustc)
 	python3 bench/compare.py

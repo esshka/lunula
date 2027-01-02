@@ -58,6 +58,7 @@
 (extern malloc [i64] -> Ptr)
 (extern free [Ptr])
 (extern realloc [Ptr i64] -> Ptr)
+(extern _write [i32 Ptr i32] -> i32)
 (extern write [i32 Ptr i64] -> i64)
 (extern exit [i32])
 (extern lunula_write [i32 Ptr i64])      ; wasm import, only when a program prints
@@ -339,6 +340,7 @@
   (when (!= v v) (return (str-dup "nan")))
   (when (= v (/ 1.0 0.0)) (return (str-dup "inf")))
   (when (= v (/ -1.0 0.0)) (return (str-dup "-inf")))
+  (if-target windows (return (str/f64->text-exact v)) (do))
   (if-target wasm32
     (f64->str-soft v)
     (do
@@ -390,7 +392,7 @@
 (defn write-all [fd i64, p Ptr, n i64]
   (var off 0)
   (while (< off n)
-    (def k (write fd (raw/add p off) (- n off)))
+    (def k (if-target windows (_write fd (raw/add p off) (min (- n off) 1073741824)) (write fd (raw/add p off) (- n off))))
     (when (<= k 0) (return))
     (+= off k)))
 (defn flush-out []
@@ -432,7 +434,7 @@
   (when (< (raw/argc) 2) (return 0))
   (def p (raw/load Ptr (raw/argv) 8))
   (var n 0) (var i 0)
-  (while (!= (raw/load8 p i) 0) (set! n (+ (* n 10) (- (raw/load8 p i) 48))) (inc! i))
+  (while (!= (raw/load8 p i) 0) (set! n (+ (* n 10) (- (raw/load8 p i) 48))) (+= i (if-target windows 2 1)))
   n)
 
 ;; ============================================================================

@@ -1,0 +1,8 @@
+;; The runner calls tick, then the library calls back into the runner on the same stack.
+(var ticks 0)
+(defn main [] (do))
+(defn tick [] -> bool
+  (hot/poll)
+  (inc! ticks)
+  (when (= ticks 8) (println "eight ticks"))
+  (< ticks 8))

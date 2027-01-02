@@ -1,0 +1,174 @@
+4d89fd | mov r13, r15
+440f28e0 | movaps xmm12, xmm0
+b800000000 | mov eax, 0
+41b9ffffffff | mov r9d, 4294967295
+49c7c200000080 | mov r10, -2147483648
+49bb0000000000000080 | movabs r11, -9223372036854775808
+4d01cf | add r15, r9
+4883c480 | add rsp, -128
+4981c280000000 | add r10, 128
+48057fffffff | add rax, -129
+4d09cf | or r15, r9
+4883cc80 | or rsp, -128
+4981ca80000000 | or r10, 128
+480d7fffffff | or rax, -129
+4d21cf | and r15, r9
+4883e480 | and rsp, -128
+4981e280000000 | and r10, 128
+48257fffffff | and rax, -129
+4d29cf | sub r15, r9
+4883ec80 | sub rsp, -128
+4981ea80000000 | sub r10, 128
+482d7fffffff | sub rax, -129
+4d31cf | xor r15, r9
+4883f480 | xor rsp, -128
+4981f280000000 | xor r10, 128
+48357fffffff | xor rax, -129
+4d39cf | cmp r15, r9
+4883fc80 | cmp rsp, -128
+4981fa80000000 | cmp r10, 128
+483d7fffffff | cmp rax, -129
+4d85c0 | test r8, r8
+4c0fafd6 | imul r10, rsi
+49f7eb | imul r11
+48f7d8 | neg rax
+4899 | cqo
+49f7fb | idiv r11
+4963c7 | movsxd rax, r15d
+490fbcc2 | bsf rax, r10
+49d1e2 | shl r10, 1
+49c1e33f | shl r11, 63
+48d3e6 | shl rsi, cl
+49d1ea | shr r10, 1
+49c1eb3f | shr r11, 63
+48d3ee | shr rsi, cl
+49d1fa | sar r10, 1
+49c1fb3f | sar r11, 63
+48d3fe | sar rsi, cl
+b8000000000f90c0 | mov eax, 0; seto al
+490f40c2 | cmovo rax, r10
+0f8000000000 | jo target
+b8000000000f91c0 | mov eax, 0; setno al
+490f41c2 | cmovno rax, r10
+0f8100000000 | jno target
+b8000000000f92c0 | mov eax, 0; setb al
+490f42c2 | cmovb rax, r10
+0f8200000000 | jb target
+b8000000000f93c0 | mov eax, 0; setae al
+490f43c2 | cmovae rax, r10
+0f8300000000 | jae target
+b8000000000f94c0 | mov eax, 0; sete al
+490f44c2 | cmove rax, r10
+0f8400000000 | je target
+b8000000000f95c0 | mov eax, 0; setne al
+490f45c2 | cmovne rax, r10
+0f8500000000 | jne target
+b8000000000f96c0 | mov eax, 0; setbe al
+490f46c2 | cmovbe rax, r10
+0f8600000000 | jbe target
+b8000000000f97c0 | mov eax, 0; seta al
+490f47c2 | cmova rax, r10
+0f8700000000 | ja target
+b8000000000f98c0 | mov eax, 0; sets al
+490f48c2 | cmovs rax, r10
+0f8800000000 | js target
+b8000000000f99c0 | mov eax, 0; setns al
+490f49c2 | cmovns rax, r10
+0f8900000000 | jns target
+b8000000000f9ac0 | mov eax, 0; setp al
+490f4ac2 | cmovp rax, r10
+0f8a00000000 | jp target
+b8000000000f9bc0 | mov eax, 0; setnp al
+490f4bc2 | cmovnp rax, r10
+0f8b00000000 | jnp target
+b8000000000f9cc0 | mov eax, 0; setl al
+490f4cc2 | cmovl rax, r10
+0f8c00000000 | jl target
+b8000000000f9dc0 | mov eax, 0; setge al
+490f4dc2 | cmovge rax, r10
+0f8d00000000 | jge target
+b8000000000f9ec0 | mov eax, 0; setle al
+490f4ec2 | cmovle rax, r10
+0f8e00000000 | jle target
+b8000000000f9fc0 | mov eax, 0; setg al
+490f4fc2 | cmovg rax, r10
+0f8f00000000 | jg target
+be00000000400f94c6 | mov esi, 0; sete sil
+41bf00000000410f95c7 | mov r15d, 0; setne r15b
+4c8b5d00 | mov r11, [rbp]
+4d894d00 | mov [r13], r9
+40883424 | mov [rsp], sil
+410fb67c247f | movzx edi, byte ptr [r12+127]
+44895e80 | mov [rsi-128], r11d
+448b817fffffff | mov r8d, [rcx-129]
+4f8b04e2 | mov r8, [r10+r12*8]
+47894c9d00 | mov [r13+r11*4], r9d
+470fb60c14 | movzx r9d, byte ptr [r12+r10]
+43887c1004 | mov [r8+r10+4], dil
+f2470f10a4da80000000 | movsd xmm12, [r10+r11*8+128]
+f2450f116c24f0 | movsd [r12-16], xmm13
+450f106500 | movups xmm12, [r13]
+450f11a200000100 | movups [r10+65536], xmm12
+488d6518 | lea rsp, [rbp+24]
+41ffd3 | call r11
+41ffe3 | jmp r11
+ffe1 | jmp rcx
+e800000000 | call target
+e900000000 | jmp target
+4c8d0d00000000 | lea r9, [rip+target]
+ff2562000000 | jmp qword ptr [rip+98]
+50515354556a00 | push rax; push rcx; push rbx; push rsp; push rbp; push 0
+58595b5d5e | pop rax; pop rcx; pop rbx; pop rbp; pop rsi
+c20800 | ret 8
+c30f0b | ret; ud2
+664d0f6ee2 | movq xmm12, r10
+664d0f7ee2 | movq r10, xmm12
+f24d0f2ae2 | cvtsi2sd xmm12, r10
+f24d0f2cd4 | cvttsd2si r10, xmm12
+f2450f58e5 | addsd xmm12, xmm13
+f2450f5ce5 | subsd xmm12, xmm13
+f2450f59e5 | mulsd xmm12, xmm13
+f2450f5ee5 | divsd xmm12, xmm13
+f2450f51e5 | sqrtsd xmm12, xmm13
+66450f2ee5 | ucomisd xmm12, xmm13
+66450f58e5 | addpd xmm12, xmm13
+66450f5ce5 | subpd xmm12, xmm13
+66450f59e5 | mulpd xmm12, xmm13
+66450f5ee5 | divpd xmm12, xmm13
+66450f51e5 | sqrtpd xmm12, xmm13
+66450f14e5 | unpcklpd xmm12, xmm13
+66450f15e5 | unpckhpd xmm12, xmm13
+66450ffcf7 | paddb xmm14, xmm15
+66450ffdf7 | paddw xmm14, xmm15
+66450ffef7 | paddd xmm14, xmm15
+66450fd4f7 | paddq xmm14, xmm15
+66450ff8f7 | psubb xmm14, xmm15
+66450ff9f7 | psubw xmm14, xmm15
+66450ffaf7 | psubd xmm14, xmm15
+66450ffbf7 | psubq xmm14, xmm15
+66450fd5f7 | pmullw xmm14, xmm15
+66450ff4f7 | pmuludq xmm14, xmm15
+66450fdbf7 | pand xmm14, xmm15
+66450febf7 | por xmm14, xmm15
+66450feff7 | pxor xmm14, xmm15
+66450fdff7 | pandn xmm14, xmm15
+66450f60f7 | punpcklbw xmm14, xmm15
+66450f61f7 | punpcklwd xmm14, xmm15
+66450f64f7 | pcmpgtb xmm14, xmm15
+66450f65f7 | pcmpgtw xmm14, xmm15
+66450f66f7 | pcmpgtd xmm14, xmm15
+66450f74f7 | pcmpeqb xmm14, xmm15
+66450f75f7 | pcmpeqw xmm14, xmm15
+66450f76f7 | pcmpeqd xmm14, xmm15
+f2450fc2e504 | cmpsd xmm12, xmm13, 4
+66450fc2e502 | cmppd xmm12, xmm13, 2
+66450fc6e501 | shufpd xmm12, xmm13, 1
+66450f70f4f5 | pshufd xmm14, xmm12, 245
+66410f71f403 | psllw xmm12, 3
+66410f71d507 | psrlw xmm13, 7
+66410f72f403 | pslld xmm12, 3
+66410f72d507 | psrld xmm13, 7
+66410f73f403 | psllq xmm12, 3
+66410f73d507 | psrlq xmm13, 7
+66410f72e61f | psrad xmm14, 31
+e8fbffffff4c8d15f4ffffff | here: call here; lea r10, [rip+here]

@@ -149,6 +149,9 @@
   (gen-args n 0 vals)
   (end-held mark)
   (def x (at g-exts (.x n)))
+  ;; LLVM and hot builds bypass small-alloc, which normally handles the Linux hint after optimization.
+  (when (and (not g-small) (on-target "linux") (= (.name x) "malloc") (= (.name (at g-fns g-fi)) "core/mem-alloc"))
+    (return (call-v (fsym (core-fn "small-system-alloc")) T-P vals)))
   (def r (c-call-at (.x n) (if (= (.lib x) "") -1 (library-addr n x)) vals))
   (after-call (.ty n) r)
   (free-args n 0 vals 0)

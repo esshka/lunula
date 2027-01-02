@@ -50,8 +50,8 @@
 (def X-SIZE 35)
 
 (defn sp [name str, id i64] (.put g-special name id))
-(defn on-target [s str] -> bool                            ; darwin and linux are native targets
-  (or (= s g-target) (and (= g-target "native") (or (= s "darwin") (= s "linux")) (str/starts-with g-host s))))
+(defn on-target [s str] -> bool                            ; native system names
+  (or (= s g-target) (and (= g-target "native") (or (= s "darwin") (= s "linux") (= s "windows")) (str/starts-with g-host s))))
 (defn check-init []
   (sp "do" X-DO) (sp "let" X-LET) (sp "if" X-IF) (sp "while" X-WHILE) (sp "for" X-FOR) (sp "loop" X-LOOP)
   (sp "break" X-BREAK) (sp "continue" X-CONT) (sp "return" X-RET) (sp "become" X-BECOME) (sp "set!" X-SET)

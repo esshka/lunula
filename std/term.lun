@@ -6,8 +6,32 @@
 (extern select [i32 Ptr Ptr Ptr Ptr] -> i32)
 (extern (c-read "read") [i32 Ptr i64] -> i64)
 
+(extern GetStdHandle [i32] -> i64)
+(extern GetConsoleScreenBufferInfo [i64 Ptr] -> i32)
+(extern GetConsoleMode [i64 Ptr] -> i32)
+(extern SetConsoleMode [i64 i32] -> i32)
+(extern ReadConsoleInputW [i64 Ptr i32 Ptr] -> i32)
+(extern _onexit [Ptr] -> Ptr)
+
 (defstruct Size [cols i64, rows i64])
+(defn- console-size [] -> (Result Size os/Error)
+  (def b (Bytes/zeroed 24))
+  (def p (.data b))
+  (when (= (GetConsoleScreenBufferInfo (GetStdHandle -11) p) 0)
+    ;; A program can redirect stdout and still take keys from the console.
+    (when (= (GetConsoleMode (GetStdHandle -10) p) 0)
+      (return (Err (win/failure (win/GetLastError) "cannot find the size of the window"))))
+    (def name (win/wide "CONOUT$"))
+    (def h (win/CreateFileW (.data name) 0x80000000 3 (raw/null) 3 0 0))
+    (when (= h -1) (return (Err (win/failure (win/GetLastError) "cannot find the size of the window"))))
+    (def code (if (= (GetConsoleScreenBufferInfo h p) 0) (win/GetLastError) 0))
+    (win/CloseHandle h)
+    (when (!= code 0) (return (Err (win/failure code "cannot find the size of the window")))))
+  (def left (bit-and (raw/load32 p 10) 65535)) (def top (bit-and (raw/load32 p 12) 65535))
+  (Ok (Size (+ 1 (- (bit-and (raw/load32 p 14) 65535) left)) (+ 1 (- (bit-and (raw/load32 p 16) 65535) top)))))
+
 (defn size [] -> (Result Size os/Error) :performs [fs/Read] ; of the window that shows the output, or gives the input
+  (if-target windows (return (console-size)) (do))
   (def b (Bytes/zeroed 8))
   (def ask (if-target darwin 1074295912 21523))            ; TIOCGWINSZ
   (when (and (< (ioctl 1 ask (.data b)) 0) (< (ioctl 0 ask (.data b)) 0))
@@ -18,15 +42,36 @@
 (var before (new Bytes))                                   ; the mode of the terminal without any Keys
 (var open 0)                                               ; how many Keys there are
 (var hooked false)
-(defn- set-mode [mode Bytes] (tcsetattr 0 1 (.data mode)) (do)) ; 1: first show what was printed
+(defn- set-mode [mode Bytes]
+  (if-target windows (SetConsoleMode (GetStdHandle -10) (raw/load32 (.data mode) 0)) (tcsetattr 0 1 (.data mode)))
+  (do))
 (defn- at-exit [p Ptr] (when (> open 0) (set-mode before)))
+(defn- restore [] -> i64 (at-exit (raw/null)) 0)
 (defn- hook []                                             ; `drop` does not run after a panic or sys/exit
-  (unless hooked (__cxa_atexit (raw/callback at-exit [Ptr]) (raw/null) (raw/null)))
+  (unless hooked
+    (if-target windows
+      (when (= (_onexit (raw/callback restore [] -> i32)) (raw/null)) (panic "cannot register terminal cleanup"))
+      (do (__cxa_atexit (raw/callback at-exit [Ptr]) (raw/null) (raw/null)) (do))))
   (set! hooked true))
 
 ;; As long as this value lives, keys come at once and the terminal does not show them. Ctrl-C still stops the program
 (defstruct Keys [])
+(defn- console-keys [] -> (Result Keys os/Error)
+  (when (= open 0)
+    (def h (GetStdHandle -10))
+    (def saved (Bytes/zeroed 4))
+    (when (= (GetConsoleMode h (.data saved)) 0)
+      (return (Err (win/failure (win/GetLastError) "cannot read single keys"))))
+    (hook)
+    (core/flush-out)
+    ;; Keep processed input for Ctrl-C. Read key events without line editing or echo.
+    (when (= (SetConsoleMode h (bit-and (raw/load32 (.data saved) 0) (bit-not 6))) 0)
+      (return (Err (win/failure (win/GetLastError) "cannot read single keys"))))
+    (set! before saved))
+  (inc! open)
+  (Ok (Keys)))
 (defn keys [] -> (Result Keys os/Error) :performs [fs/Read]
+  (if-target windows (return (console-keys)) (do))
   (def old (Bytes/zeroed 72))
   (when (< (tcgetattr 0 (.data old)) 0) (return (Err (os/error (os/errno) "cannot read single keys"))))
   (def new (.slice old 0 72))
@@ -54,10 +99,42 @@
   (when (<= k 0) (return (- k 1)))
   (.append to b)
   (at b 0))
+(var repeats 0)
+(var repeated "")
+(defn- special [key i64, flags i64] -> str
+  (def end (cond ((= key 37) "D") ((= key 38) "A") ((= key 39) "C") ((= key 40) "B")
+                 ((= key 36) "H") ((= key 35) "F") (else "")))
+  (when (!= end "")
+    (def mod (+ 1 (if (!= (bit-and flags 16) 0) 1 0) (if (!= (bit-and flags 3) 0) 2 0) (if (!= (bit-and flags 12) 0) 4 0)))
+    (return (str "\x1b[" (if (= mod 1) "" (str "1;" mod)) end)))
+  (cond ((= key 112) "\x1bOP") ((= key 113) "\x1bOQ") ((= key 114) "\x1bOR") ((= key 115) "\x1bOS")
+        ((= key 45) "\x1b[2~") ((= key 46) "\x1b[3~") ((= key 33) "\x1b[5~") ((= key 34) "\x1b[6~") (else "")))
+(defn- console-read [] -> (Result str os/Error)
+  (when (> repeats 0) (dec! repeats) (return (Ok repeated)))
+  (def event (Bytes/zeroed 20)) (def count (Bytes/zeroed 4))
+  (def p (.data event))
+  (def units (Bytes/zeroed 8))
+  (var high 0)
+  (while true
+    (when (= (ReadConsoleInputW (GetStdHandle -10) p 1 (.data count)) 0)
+      (return (Err (win/failure (win/GetLastError) "cannot read a key"))))
+    (when (= (raw/load32 (.data count) 0) 0) (return (Ok "")))
+    (unless (and (= (bit-and (raw/load32 p 0) 65535) 1) (!= (raw/load32 p 4) 0)) (continue))
+    (def c (bit-and (raw/load32 p 14) 65535))
+    (when (and (>= c 0xD800) (< c 0xDC00)) (set! high c) (continue))
+    (raw/store32 (.data units) 0 (if (and (> high 0) (>= c 0xDC00) (< c 0xE000)) (+ high (<< c 16)) c))
+    (def text (cond ((= c 0) (special (bit-and (raw/load32 p 10) 65535) (raw/load32 p 16)))
+                    ((= c 13) "\n") (else (win/utf8 (.data units)))))
+    (when (= text "") (continue))
+    (set! repeats (max 0 (- (bit-and (raw/load32 p 8) 65535) 1)))
+    (set! repeated text)
+    (return (Ok text))))
+
 (impl Keys
   ;; Waits for a key and gives its bytes: a character, "\n", or a sequence such as "\e[A" for the arrow up. "" at the end of input
   (defn read [self] -> (Result str os/Error) :performs [fs/Read]
     (core/flush-out)
+    (if-target windows (return (console-read)) (do))
     (def out (new Bytes 8))
     (def c (next-byte out -1))
     (when (= c -2) (return (Err (os/error (os/errno) "cannot read a key"))))
@@ -70,4 +147,4 @@
     (Ok (.to-str out)))
   (defn drop [self] :performs [fs/Read]
     (dec! open)
-    (when (= open 0) (set-mode before))))
+    (when (= open 0) (set-mode before) (if-target windows (set! repeats 0) (do)))))

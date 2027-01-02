@@ -22,10 +22,11 @@
 ;; Modules and declarations
 ;; ============================================================================
 
+(defn last-slash [p str] -> i64 (if-target windows (omax (str/last-index p 47) (str/last-index p 92)) (str/last-index p 47)))
 (defn dir-of [p str] -> str
-  (def i (str/last-index p 47))
+  (def i (last-slash p))
   (if (< i 0) "." (if (= i 0) "/" (str/slice p 0 i))))
-(defn base-of [p str] -> str (str/slice p (+ (str/last-index p 47) 1) (str/len p)))
+(defn base-of [p str] -> str (str/slice p (+ (last-slash p) 1) (str/len p)))
 
 (defn add-def [kind i64, name str, m i64, sx Sexp, pub bool, tps (Vec str), own Sexp, x i64, y i64] -> i64
   (when (.has g-early name)
