@@ -32,6 +32,10 @@ with tempfile.TemporaryDirectory(dir='/tmp') as d:        # a socket path is sho
         finally: p.kill()
         if len(talk) != 4 or talk[0] != 'you said hello' or len(talk[1]) != 9009 or talk[2] != 'you said stop' or served != '4 clients\n' or p.returncode:
             ok = False; print('server and client', where, talk, served, p.returncode)
+    open(f'{d}/in.lun', 'w').write('(defn main [] (net/close 0) (match (.line (fs/stdin)) ((Ok l) (println (.or-else l "end"))) ((Err e) (println e))))')
+    open(f'{d}/in.txt', 'w').write('the input\n'); build(f'{d}/in.lun')
+    with open(f'{d}/in.txt') as file: got = [subprocess.run([f'{d}/p'], capture_output=True, text=True, **i).stdout for i in ({'stdin': file}, {'input': 'the input\n'})]
+    if got != ['the input\n'] * 2: ok = False; print('net/close 0 closed the input, a file or a pipe:', got)
     build('examples/server.lun')
     p, url = server(f'{d}/p')
     try:

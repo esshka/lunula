@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A build never writes over a file that it reads: each command that writes, each name that one file can have, each kind of file."""
-import os, stat, subprocess, sys, tempfile
+import os, pty, select, signal, stat, subprocess, sys, tempfile, time
 L = os.path.abspath('bin/lunula'); fails = 0
 MAC = sys.platform == 'darwin'
 LIB = 'nat.dylib' if MAC else 'nat.so'
@@ -59,6 +59,53 @@ with tempfile.TemporaryDirectory() as d:
     for how, _ in WAYS:                        # a device stays a device, also for root
         r = run(['build', *how, 'a.lun', '-o', '/dev/null'], d)
         if r.returncode or not stat.S_ISCHR(os.stat('/dev/null').st_mode): fail(f'{how} -o /dev/null: status {r.returncode}\n{r.stdout[-500:]}')
+
+    # the numbers of open files: the source behind one is safe, and a terminal is no file that a build can replace
+    os.symlink('/dev/stdout', f'{d}/to-stdout')
+    def through(source, out, given, mode='r+'):
+        """a build whose standard output, and perhaps input, is the source"""
+        before = tree(d)
+        with open(f'{d}/{given}', mode) as o, open(f'{d}/{given}') as i:
+            r = subprocess.run([L, 'build', '--emit-mir', source, '-o', out], cwd=d, stdin=i, stdout=o, stderr=subprocess.PIPE, text=True)
+        if r.returncode != 1 or 'different name' not in r.stderr: fail(f'{source} -o {out}, and {out} is {given}: status {r.returncode}\n{r.stderr}')
+        for n, b in before.items():
+            if isinstance(b, bytes) and open(f'{d}/{n}', 'rb').read() != b: fail(f'{source} -o {out} changed {n}'); open(f'{d}/{n}', 'wb').write(b)
+    for out in ('/dev/stdout', '/dev/fd/1', 'to-stdout'):
+        for mode in ('r+', 'a'):
+            for source in ('a.lun', 'link', 'hard', '/dev/stdin'): through(source, out, 'a.lun', mode)
+            through('mod.lun', out, 'part.lun', mode); through('a.lun', out, 'link', mode)
+    with open(f'{d}/other.mir', 'w+') as o:    # a different file with that number is no problem
+        r = subprocess.run([L, 'build', '--emit-mir', 'a.lun', '-o', '/dev/stdout'], cwd=d, stdout=o, stderr=subprocess.PIPE, text=True)
+    if r.returncode or not open(f'{d}/other.mir').read().startswith('\nfn '): fail('-o /dev/stdout into another file', r.stderr)
+    def in_terminal(*args, limit=30):
+        """types HELLO into a terminal; the status, or None if the command did not end in time, and what the terminal shows"""
+        pid, tty = pty.fork()
+        if pid == 0:
+            try: os.chdir(d); os.execv(L, [L, *args])
+            finally: os._exit(127)
+        text, status, end = b'', None, time.monotonic() + limit
+        try:
+            os.write(tty, HELLO.encode() + b'\x04')
+            while (left := end - time.monotonic()) > 0:
+                if not select.select([tty], [], [], left)[0]: break
+                try: part = os.read(tty, 65536)
+                except OSError: part = b''     # Linux: the other side is gone
+                if not part: break
+                text += part
+            while status is None and time.monotonic() < end:
+                done, code = os.waitpid(pid, os.WNOHANG)
+                if done: status = os.waitstatus_to_exitcode(code)
+                else: time.sleep(.01)
+        finally:
+            if status is None: os.kill(pid, signal.SIGKILL)
+            os.close(tty)                      # first: on macOS, a process can wait for its terminal when it ends
+            if status is None: os.waitpid(pid, 0)
+        return status, text
+    for how in ('--emit-ir', '--emit-mir', '--emit-mir-opt'):
+        for out in ('/dev/stdout', 'to-stdout'):
+            if how != '--emit-mir' and out == 'to-stdout': continue
+            status, text = in_terminal('build', how, '/dev/stdin', '-o', out)
+            if status != 0 or b'different name' in text or b'main' not in text.split(b'"src"))', 1)[-1]: fail(f'{how} /dev/stdin -o {out} in a terminal: status {status}\n{text[-500:]}')
 
     # the name without -o
     refused(d, 'build', 'mine', names='mine'); refused(d, 'build', '../mine', '-o', '../mine', names='mine', cwd='sub')

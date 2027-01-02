@@ -470,7 +470,7 @@
      (def v (gen (nk n 0)))
      (if (= (.ty n) TY-F64) (un-v U-FNEG T-F v) (gen-arith n (int-v 0) v)))
     ((= k N-BITNOT) (bin-v O-XOR (gen (nk n 0)) (int-v -1)))
-    ((= k N-CAST) (kept n (gen-cast n)))
+    ((= k N-CAST) (if (= (.x n) CALLBACK) (adr-v (callback-sym n)) (kept n (gen-cast n))))
     ((= k N-IF) (gen-if n))
     ((= k N-WHILE) (gen-while n) -1)
     ((= k N-DO) (gen-do n))

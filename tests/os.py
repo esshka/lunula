@@ -65,7 +65,7 @@ def terminal(d):
     check(re.fullmatch('cannot find the size of the window: .+\nerror: cannot read single keys: .+\n', r.stdout), 'without a terminal', r.stdout)
 
 # one call of each function, and the capability that `lunula audit` must show for it
-CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd', 'same-file "a" "b"', 'reader "a"', 'read-into "a" (new Bytes)')},
+CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd', 'same-file "a" "b"', 'is-device "a"', 'reader "a"', 'read-into "a" (new Bytes)')},
          **{f'(ignore (.{c}))': 'fs/Read' for c in ('line (fs/stdin)', 'line-max (fs/stdin) 9', 'bytes (fs/stdin) 9')},
          **{f'(ignore (.{c}))': 'net/Connect' for c in ('line (net/reader 0)', 'line-max (net/reader 0) 9', 'bytes (net/reader 0) 9')},
          **{f'(ignore (fs/{c}))': 'fs/Write' for c in ('make-folder "a"', 'remove "a"', 'rename "a" "b"', 'link "a" "b"', 'set-cwd "a"', 'write-temp "a" "b" "c"')},
@@ -76,7 +76,7 @@ def rules(d):
         open(f'{d}/a.lun', 'w').write(f'(defn use-it [] {call})\n(defn main [] (use-it))\n')
         r = subprocess.run([L, 'audit', f'{d}/a.lun'], capture_output=True, text=True)
         check(f'use-it: undeclared -> {cap}\n' in r.stdout, f'the capability of {call}', r.stdout, r.stderr)
-        if any(f in call for f in ('same-file', 'read-into', 'write-temp')): continue # the first two work there; the host can have the third
+        if any(f in call for f in ('same-file', 'is-device', 'read-into', 'write-temp')): continue # the first three work there; the host can have the third
         r = subprocess.run([L, 'build', '--target', 'wasm32', f'{d}/a.lun', '-o', f'{d}/a.wasm'], capture_output=True, text=True)
         check(r.returncode == 1 and 'error[wasm_unsupported]' in r.stderr and not os.path.exists(f'{d}/a.wasm'), f'wasm32 and {call}', r.stderr)
     open(f'{d}/a.lun', 'w').write('(defn main [] :with [pure] (ignore (proc/run ["a"] "")))')

@@ -2,7 +2,6 @@
 (extern signal [i32 Ptr] -> Ptr)
 (extern siginterrupt [i32 i32] -> i32)
 (extern setitimer [i32 Ptr Ptr] -> i32)
-(extern dlsym [Ptr Ptr] -> Ptr)
 
 (defn (must T) [r (Result T os/Error)] -> T (match r ((Ok v) v) ((Err e) (panic e.text))))
 (defn (ok T) [r (Result T str)] -> T (match r ((Ok v) v) ((Err e) (panic e))))
@@ -139,8 +138,9 @@
   (def f (open "/dev/null"))                               ; net/Connect does not read files
   (assert (str/contains (text (.line (net/reader f.fd))) "ocket operation on non-socket")))
 
+(defn on-alarm [n i64])
 (defn alarms []                                            ; 100 signals in a second, each of which stops a system call that waits
-  (signal 14 (dlsym (as Ptr (if-target darwin -2 0)) (core/cstr "getpid"))) ; a C function that does nothing: on x86-64, C cannot call ours
+  (signal 14 (raw/callback on-alarm [i32]))
   (siginterrupt 14 1)
   (def t (Bytes/zeroed 32))
   (raw/store t.data 8 10000) (raw/store t.data 24 10000)

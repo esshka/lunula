@@ -137,6 +137,14 @@ refused('(extern f [] -> i64 :form "libprobe") (defn main [] (println (f)))', 's
 rc, out = lunula('(extern f) (defn main [] (println (f)))', 'check', '@'); ok(rc == 1 and 'incomplete (extern)' in out and 'out of bounds' not in out, 'an extern without types', out)
 refused('(extern f [] :from "") (defn main [] (f))', 'syntax', [':from'])
 refused('(extern f [] -> i64 :from lib) (defn main [] (println (f)))', 'syntax', [':from'])
+for form, col in (('(extern foo [] -> i64 :from "li\\0b")', 29), ('(extern (foo "fo\\0o") [] -> i64 :from "libprobe")', 14),
+                  ('(extern (foo "getpid\\0x") [] -> i64)', 14), ('(extern (foo "fo\\0o") [])', 14)):   # C would end the name at the byte 0
+    for main in '(defn main [] (ignore (foo)))' if '->' in form else '(defn main [] (foo))', '(defn main [] (println 1))':   # called, and not called
+        for b in OWN + ['llvm', 'wasm']:
+            target = ('--target', 'wasm32') if b == 'wasm' else ()
+            rc, out = lunula(f'{form}\n{main}', 'build', *target, '@', '-o', f'{D}/nul', env={} if b == 'wasm' else {'LUNULA_BACKEND': b})
+            ok(rc == 1 and f'p.lun:1:{col}: error[syntax]' in out and 'byte 0' in out and out.count('error') == 1, f'a byte 0 in {form}, {main}, with {b}', out)
+        refused(f'{form}\n{main}', 'syntax', [f'p.lun:1:{col}:', 'byte 0'])
 refused(E + '(defn main [] (println (half 1.0)))', 'wasm_unsupported', ['half', 'libprobe'], 'build', '--target', 'wasm32', '@', '-o', f'{D}/p.wasm')
 rc, out = lunula(E + '(defn main [] (println (if-target wasm32 0.5 (half 1.0))))', 'build', '--target', 'wasm32', '@', '-o', f'{D}/p.wasm')
 ok(rc == 0, 'if-target keeps the library out of wasm', out)

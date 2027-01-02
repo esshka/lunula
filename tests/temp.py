@@ -56,7 +56,7 @@ with tempfile.TemporaryDirectory() as D:
         same('LUNULA_KEEP=1')
 
     # Ctrl-C while clang runs: the terminal sends the signal to each process of the group
-    slow = script('slow', f'touch {D}/started; exec sleep 300\n')
+    slow = script('slow', f': > {D}/started; exec sleep 300\n') # no `touch`: a signal while sh waits for it can be lost
     p = subprocess.Popen([L, 'build', 'n.lun', '-o', 'out'], cwd=W, env=env(T, {'CC': slow}), start_new_session=True, stderr=subprocess.DEVNULL,
                          preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)) # sh ignores it in a job with `&`, as in all.sh
     ok(wait(lambda: os.path.exists(f'{D}/started')) and len(os.listdir(T)) == 1, 'clang has a temporary file')

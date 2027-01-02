@@ -85,6 +85,7 @@
             (set! (.order f) (put-before (.order f) t e))))))))
 ;; After an effect that never returns, the program goes on in its handler. So "the code after it never runs" is not sufficient.
 (defn only-stops [b Blk] -> bool                           ; does b only print a text that is ready, and end the program?
+  (when (or g-hot g-callback) (return false))              ; an older version of the program, or C code that got a function, can have a hook for the end
   (for [k 0 (.len g-exts)] (when (or (= (.name (at g-exts k)) "atexit") (= (.name (at g-exts k)) "__cxa_atexit")) (return false))) ; its hook can read all
   (for [k 0 (.len (.code b))]
     (def i (at (.code b) k))

@@ -1,0 +1,25 @@
+;; callbacks.lun — the address of a function for C: (raw/callback f [i32 Ptr] -> i64).
+;; C cannot call a closure, whose code gets the closure itself first, and LLVM gives our functions rules that C does not
+;; know. So C calls a small function with the rules of C, and this one calls f.
+
+(defn callback-sym [n Node] -> i64                         ; the function that C calls
+  (def fi (.x (nk n 0)))
+  (def f (at g-fns fi))
+  (var key (str "callback " fi))
+  (for [i 0 (.len (.ids n))] (set! key (str key " " (at (.ids n) i))))
+  (when (>= (sym-find key) 0) (return (sym-find key)))
+  (def outer mf) (def ob mb) (def od m-depth) (def on m-named) (def op m-pos)
+  (def s (sym-add key (str "callback:" (.name f)) Y-FN))
+  (def c (cls-of (.ret f)))
+  (m-start s MK-C c)
+  (def as (new (Vec i64)))
+  (for [i 0 (.len (.ids n))] (.push as (param (cls-of (at (.ids n) i)))))
+  (for [i 0 (.len as)]                                     ; C leaves anything in the upper half of an int
+    (when (= (at (.ids n) i) TY-I32) (set! (at as i) (un-v U-SX32 T-I (at as i)))))
+  (def r (if (has-slot fi)
+             (call-code M-ICALL (ld-v T-P (adr-v (slot-sym fi)) 0 8 A-ANY) c as)
+             (call-v (fsym fi) c as)))
+  (ins M-RET -1 r -1 -1 0 0)
+  (m-finish)
+  (set! mf outer) (set! mb ob) (set! m-depth od) (set! m-named on) (set! m-pos op)
+  s)
