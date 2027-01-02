@@ -105,7 +105,7 @@ with tempfile.TemporaryDirectory() as d:
         for out in ('/dev/stdout', 'to-stdout'):
             if how != '--emit-mir' and out == 'to-stdout': continue
             status, text = in_terminal('build', how, '/dev/stdin', '-o', out)
-            if status or b'different name' in text or b'main' not in text.split(b'"src"))', 1)[-1]: fail(f'{how} /dev/stdin -o {out} in a terminal: status {status}\n{text[-500:]}')
+            if status != 0 or b'different name' in text or b'main' not in text.split(b'"src"))', 1)[-1]: fail(f'{how} /dev/stdin -o {out} in a terminal: status {status}\n{text[-500:]}')
 
     # the name without -o
     refused(d, 'build', 'mine', names='mine'); refused(d, 'build', '../mine', '-o', '../mine', names='mine', cwd='sub')
