@@ -89,6 +89,7 @@ The module does not have the name in the list of `use`.
 ### `module_not_found`
 
 `(use shapes)` looks for `shapes.lun` in the folder of the file. Modules of the library load without `use`.
+You get this error also if `shapes.lun` is a folder or you have no permission to read it, and for the file of an `include`. The message has the reason.
 
 ```lisp
 (use maths)

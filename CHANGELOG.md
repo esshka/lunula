@@ -6,11 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+**A command that was green can fail now.** `lunula check`, `verify`, `audit` and `expand` did not read all that you gave them, and said `ok` also for what they did
+not check. If a script or a CI job fails after this update, it tested less than it looked:
+
+- `lunula check f.lun --strict` ignored the option, because it came after the file. Now an option counts at each place, and an unknown one is an error.
+- `lunula check a.lun b.lun` read only `a.lun`. Now a second file is an error: run the command one time for each file. `lunula build a.lun b.lun` built
+  only `b.lun`, and is refused too.
+- A folder, and a file without permission to read it, counted as an empty program, and an empty program is correct. Now they are errors, also for `use`, `include` and `read-file`.
+
+What comes after the file of `lunula run` and `lunula watch` still goes to your program. An empty file is still a correct program.
+
 ### Added
 
 - A reader gives the lines of the input, a file or a connection, and takes them from the system in blocks: `(fs/stdin)`, `(fs/reader path)` and
   `(net/reader socket)`, each with `.line`, `.line-max` and `.bytes`. A filter that reads 300,000 lines with 3.3 MB needs about 100 times fewer
   instructions than with `sys/read-line`, which does one system call for each byte and does not change. See [Lines](docs/LANGUAGE.md#lines).
+- `(fs/read-into path b)` adds a file to a `Bytes` and tells if that worked, so a program can tell an empty file from one that it cannot read.
+- `lunula test` takes `--checked-arith` also after the files.
+
+### Fixed
+
+- `lunula check`, `verify`, `audit`, `expand` and `build` say `ok`, or nothing, only if they read the file and obeyed each option: see above.
+- `lunula test` with a folder says which file it cannot read, and its status is 1. Before, it left this file out with no message.
+- An output that cannot be written has a message for `--target wasm32`, `--emit-ir`, `--emit-mir`, `--emit-mir-opt` and `lunula emit-llvm` too. Before, only the
+  status was 1.
+- The message names the right reason: `unknown command` for `lunula frob`, and `unknown option` for `lunula run --frob f.lun`. Before, it was about a missing file.
+- `lunula expand /dev/stdin` prints the program. Before, it printed nothing.
 
 ## [0.7.1] - 2027-01-02
 

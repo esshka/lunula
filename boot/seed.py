@@ -55,7 +55,7 @@ def ty(x):
 BUILTIN = {
  'str/len': 'i64', 'str/slice': 'str', 'str/byte-at': 'i64', 'str/from-i64': 'str', 'str/to-i64': 'i64',
  'str/concat': 'str', 'str/trim': 'str', 'str/starts-with': 'bool', 'str/contains': 'bool', 'str/last-index': 'i64',
- 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/write-temp': 'str', 'fs/exists': 'bool', 'fs/real-path': 'str', 'fs/same-file': 'bool',
+ 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/read-into': 'bool', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/write-temp': 'str', 'fs/exists': 'bool', 'fs/real-path': 'str', 'fs/same-file': 'bool',
  'sys/arg': 'str', 'sys/argc': 'i64', 'sys/exec': 'i64', 'sys/env': 'str', 'sys/exit': 'never', 'sys/pid': 'i64', 'sys/host': 'str',
  'sys/read-line': 'str', 'panic': 'never', 'print-raw': 'void', 'eprint-raw': 'void',
 }
@@ -190,7 +190,7 @@ def ex(f, x):
              ('Map', 'put'): 'void', ('Map', 'get-or'): t[2] if k == 'Map' else 0, ('Map', 'has'): 'bool',
              ('StringBuilder', 'push'): 'void', ('StringBuilder', 'push-byte'): 'void', ('StringBuilder', 'push-i64'): 'void',
              ('StringBuilder', 'finish'): 'str', ('StringBuilder', 'clear'): 'void',
-             ('Bytes', 'push'): 'void', ('Bytes', 'append'): 'void', ('Bytes', 'clear'): 'void'}
+             ('Bytes', 'push'): 'void', ('Bytes', 'append'): 'void', ('Bytes', 'clear'): 'void', ('Bytes', 'to-str'): 'str'}
         if (k, m) not in T: die(x, f'no method {m} on {t}')
         fn = {'StringBuilder': 'sb', 'Bytes': 'by'}.get(k, k.lower())
         return f'{fn}_{mang(m)}({", ".join([o] + r)})', T[(k, m)]
@@ -281,6 +281,8 @@ static I sb_fin(I b) { I s = sb_finish(b); free((void*)P(b)[0]); free((void*)b);
 static void by_push(I b, I c) { sb_push_2d_byte(b, c); }
 static void by_clear(I b) { P(b)[1] = 0; }
 static void by_append(I b, I c) { sb_room(b, P(c)[1]); memcpy((char*)P(b)[0] + P(b)[1], (char*)P(c)[0], P(c)[1]); P(b)[1] += P(c)[1]; }
+static I by_to_2d_str(I b) { return sb_finish(b); }
+static I f_fs_2f_read_2d_into(I p, I b) { FILE* f = fopen(cs(p), "rb"); if (!f) return 0; I n; do { sb_room(b, 65536); n = fread((char*)P(b)[0] + P(b)[1], 1, 65536, f); P(b)[1] += n; } while (n); I ok = !ferror(f); fclose(f); return ok; }
 static I bytes_at(I b, I i) { if ((uint64_t)i >= (uint64_t)P(b)[1]) abort(); return ((unsigned char*)P(b)[0])[i]; }
 static void bytes_set(I b, I i, I v) { if ((uint64_t)i >= (uint64_t)P(b)[1]) abort(); ((unsigned char*)P(b)[0])[i] = (unsigned char)v; }
 static I map_new(void) { I* m = calloc(4, 8); m[2] = 16; m[3] = (I)calloc(16, 16); return (I)m; }

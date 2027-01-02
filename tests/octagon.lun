@@ -5,6 +5,7 @@
 (include "../compiler/macro.lun")
 (include "../compiler/types.lun")
 (include "../compiler/spot.lun")
+(include "../compiler/source.lun")
 (include "../compiler/modules.lun")
 (include "../compiler/instance.lun")
 (include "../compiler/check.lun")

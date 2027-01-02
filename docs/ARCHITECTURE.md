@@ -13,6 +13,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 2 | `macro.lun` | the compile-time Lisp that runs macros |
 | 3 | `types.lun` | the tables above, and the typed AST (`Node`, `N-...`) |
 | 3 | `spot.lun` | only for `lunula lsp`: texts that are not saved, and what the name under the cursor means |
+| 4 | `source.lun` | the text of a file of the program, from the editor or the disk; why it cannot be read |
 | 4 | `modules.lun` | load modules, declare names, resolve names |
 | 5 | `instance.lun` | types and functions for each set of type arguments; scopes |
 | 6 | `check.lun`, `forms.lun` | S-expressions to typed AST: names, calls, methods; then the built-in forms |
@@ -163,7 +164,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 |---|---|
 | `examples` | the examples run; the benchmarks compile; a build through LLVM leaves the files of the user alone |
 | `fmt` | all files of the repository are formatted and keep their tokens; random spaces come back; a file with errors does not change |
-| `runner` | `lunula test` with folders and failures; a build never writes over a file that it reads |
+| `runner` | `lunula test` with folders and failures; a build never writes over a file that it reads; each option, file and folder on the command line counts, or there is an error |
 | `calls` | the calls that a program shows when it stops: closures, handlers, tests, hot builds, deep recursion |
 | `errors` | each code has a section in `ERRORS.md`, and the programs there do what the page says |
 | `wasm` | native and wasm print the same; exports work |

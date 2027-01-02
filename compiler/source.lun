@@ -1,0 +1,18 @@
+;; source.lun — reads a file of the program. A folder or a file without permission is an error, and not an empty text.
+
+(defn load-file [path str, out (Vec str)] -> bool          ; adds the text of the file to `out`; false if nobody can read it
+  (def b (new Bytes 4096))
+  (def ok (fs/read-into path b))
+  (.push out (.to-str b))
+  ok)
+(defn load-text [path str, out (Vec str)] -> bool          ; the same, but a text in the editor is newer than the file
+  (when (in-editor path) (.push out (file-text path)) (return true))
+  (load-file path out))
+
+(defn cannot-read [path str] -> str                        ; asked only after an error
+  (str "cannot read " path
+       (cond ((= path "") ": the name is empty")
+             ((fs/exists (str path "/.")) ": it is a folder")
+             ((fs/exists path) ": there is no permission to read it, or it is not a normal file")
+             ((and (fs/exists (dir-of path)) (not (fs/exists (str (dir-of path) "/.")))) (str ": `" (dir-of path) "` is not a folder that you can open"))
+             (else ": there is no such file"))))

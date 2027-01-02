@@ -49,14 +49,16 @@
 (defn module-key [path str, std bool] -> str (str (if std "std:" "use:") (open-key path)))
 (defn load-module [path str, name str, std bool, site Sexp] -> i64
   (when (.has g-modkey path) (return (.get-or g-modkey path 0)))
-  (unless (or (in-editor path) (fs/exists path))
-    (err site "module_not_found" (str "cannot find module `" name "` (looked for " path ")"))
-    (return -1))
   (def key (module-key path std))
   (when (.has g-modkey key)
     (def old (.get-or g-modkey key 0))
     (.put g-modkey path old)
     (return old))
+  (def text (new (Vec str)))
+  (unless (load-text path text)
+    (err site "module_not_found" (if (fs/exists path) (str "module `" name "`: " (cannot-read path))
+                                     (str "cannot find module `" name "` (looked for " path ")")))
+    (return -1))
   (var uniq name)
   (for [i 0 (.len g-mods)]
     (when (= (.name (at g-mods i)) uniq) (set! uniq (str name "@" (.len g-mods)))))
@@ -66,7 +68,7 @@
   (.put g-modkey key m)
   (def around c-around)
   (set! c-around (new (Vec str)))
-  (declare-all (read-source path (file-text path)) m)
+  (declare-all (read-source path (at text 0)) m)
   (set! c-around around)
   m)
 
@@ -153,13 +155,14 @@
     ((= h "include")
      (def from (at g-files (.file e)))
      (def p (str (dir-of from) "/" (.s (kid e 1))))
-     (unless (or (in-editor p) (fs/exists p)) (err e "module_not_found" (str "cannot find " p)) (return))
      (.push c-around (open-key from))
      (var again (> (.len c-around) 200))                   ; a file that is only in the editor can have many names
      (for [i 0 (.len c-around)] (when (= (at c-around i) (open-key p)) (set! again true)))
-     (if again
-         (err e "circular_include" (str "`" (.s (kid e 1)) "` is the file that this `include` is in, or one that includes it. To share names in both directions, make it a module and load it with `use`"))
-         (declare-all (read-source p (file-text p)) m))
+     (def text (new (Vec str)))
+     (cond (again
+            (err e "circular_include" (str "`" (.s (kid e 1)) "` is the file that this `include` is in, or one that includes it. To share names in both directions, make it a module and load it with `use`")))
+           ((load-text p text) (declare-all (read-source p (at text 0)) m))
+           (else (err e "module_not_found" (if (fs/exists p) (cannot-read p) (str "cannot find " p)))))
      (.pop c-around) (do))
     ((= h "defmacro")
      (when (< n 4) (err e "syntax" "expected (defmacro name [args] body)") (return))

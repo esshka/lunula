@@ -72,12 +72,21 @@ A `Result` that nobody uses is an error, because a failure would be lost: use `m
 - `break`, `return` with a value and `try!` cannot leave the scope from the code. `:with` counts what the code does.
 - It does not run if the program stops with an error, or if nobody resumes the computation (see [Effects](#effects)).
 
+## Commands
+
+`lunula help` lists the commands. `check`, `verify`, `audit`, `expand` and `build` take one file, and `test` and `fmt` take many files and folders.
+
+- An option can be in front of the file or after it: `lunula check f.lun --strict`. An option that the command does not know is an error. Write `./-a.lun` for a file whose name starts with `-`.
+- `run` and `watch` read options only in front of the file. All that comes after the file goes to your program, also if it starts with `-`.
+- A second file, a folder in place of a file, and a file that cannot be read are errors with status 1. An empty file is a correct program.
+- The source can come from a pipe: `cat f.lun | lunula check /dev/stdin`.
+
 ## Tests
 
 `lunula test a.lun src/` runs each `(deftest "name" ...)` of these files, and of the `.lun` files in these folders and the folders inside
 them. Folders whose name starts with a dot are left out. Each test is a run of its own: it starts with new globals, and if it stops or
-crashes, the others still run. The last line has the counts. The status is 1 if a test failed, if a file does not compile, or if there
-was no test.
+crashes, the others still run. The last line has the counts. The status is 1 if a test failed, if a file does not compile or cannot be read,
+or if there was no test.
 
 ## Format
 
@@ -205,7 +214,7 @@ With `--checked-arith` (on `run`, `watch`, `build`, `test`, `check` and `verify`
 f.lun:1:43: the result of 9223372036854775807 + 1 does not fit in i64
 ```
 
-- In front of the file name, the option belongs to `lunula`; `lunula run f.lun --checked-arith` gives it to your program.
+- With `run` and `watch`, write it in front of the file name: `lunula run f.lun --checked-arith` gives it to your program.
 - The prover removes a check if the result surely fits, as for an index. `lunula verify --checked-arith` adds the count: `overflow_elided=8/11`.
   `--strict` does not ask for these proofs: a sum of unknown numbers has none.
 - Native programs, wasm32 modules and new versions under `lunula watch` stop at the same operation, with the same text.
@@ -480,6 +489,7 @@ program, `an argument has a byte 0`).
 
 | Function | Result | Needs |
 |---|---|---|
+| `(fs/read-into path b)` | adds the file to the `Bytes` `b`. A `bool`: `false` for a folder, and for a file that is missing or cannot be read to its end. So you can tell it from an empty file, for which `fs/read-text` gives `""` too. Also on wasm32 | `fs/Read` |
 | `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
 | `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
 | `(fs/same-file a b)` | a `bool`: do two paths lead to one file? For example through a link, a hard link, or other letters on macOS. `false` if a file is missing. Also on wasm32, but there it does not find hard links | `fs/Read` |
