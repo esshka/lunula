@@ -270,14 +270,20 @@
   (err e "syntax" "expected (extern name [types] -> type), and after that only :from \"library\"")
   "")
 
+(defn c-name-of [e Sexp] -> Sexp                           ; of an extern: (extern name ...) or (extern (local-name "c_symbol") ...)
+  (def en (kid e 1))
+  (if (and (is-list en) (> (nkids en) 1)) (kid en 1) en))
+(defn refuse-nul [e Sexp]                                  ; some callers of C would use only what is before it, and call another function
+  (for [i 0 (str/len (.s e))]
+    (when (= (str/byte-at (.s e) i) 0) (err e "syntax" "a name for C cannot have a byte 0, because C ends the name there") (return))))
+
 (defn ext-index [d i64] -> i64
   (def df (at g-defs d))
   (when (>= (.x df) 0) (return (.x df)))
   (def e (.sx df))
-  (def en (kid e 1))
   (def typed (and (> (nkids e) 4) (is-sym (kid e 3) "->")))
   (def lib (library-of e (if typed 5 3)))
-  (def name (.s (if (and (is-list en) (> (nkids en) 1)) (kid en 1) en)))
+  (def name (.s (c-name-of e)))
   (def x (Ext :name (if (= lib "") name (str lib ":" name)) :args (new (Vec i64)) :ret TY-VOID :variadic false
               :std (.std (at g-mods (.mod df))) :lib lib))
   (when (!= lib "") (core-fn "library-function") (do))
