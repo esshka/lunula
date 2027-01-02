@@ -107,8 +107,8 @@
 (defn first-line [r fs/Reader] -> str
   (match (.line r) ((Ok l) (.or-else l "end")) ((Err e) e.text)))
 (deftest "close takes only sockets"                        ; a file whose number goes to a connection would read from the network
-  (def path (str "/tmp/lunula-file-" (sys/pid)))
-  (fs/write-text path "from the file\n")
+  (def path (fs/write-temp "/tmp/lunula-file-" "" "from the file\n"))
+  (assert (!= path ""))
   (def r (match (fs/reader path) ((Ok r) r) ((Err e) (panic e.text))))
   (def server (local))
   (def client (net/connect "127.0.0.1" (port-of server)))

@@ -124,7 +124,7 @@
       (and (not (sys/has-zero path)) (>= (look path true (.data b)) 0)
            (= (bit-and (raw/load32 (.data b) (if-target darwin 4 28)) 61440) 8192)))))
 ;; On macOS, `stat` gives /dev/stdout and /dev/fd/1 the number of the file behind them, but a different device. The open file has both.
-(defn- look-open [path str, p Ptr] -> bool                 ; p has the result of `look`; only for a normal file, because others can wait
+(defn- look-open [path str, p Ptr] -> bool                 ; p has the result of `look`; only a normal file, because others can wait. Nothing is cut: no O_TRUNC
   (when (!= (bit-and (raw/load32 p 4) 61440) 32768) (return false))
   (def r (open (core/cstr path) 0))
   (def fd (if (< r 0) (open (core/cstr path) 1) r))        ; an output is often open only for writing
@@ -138,12 +138,10 @@
     (do
       (def x (Bytes/zeroed 256)) (def y (Bytes/zeroed 256))
       (def id (if-target darwin 8 32)) (def device (if-target darwin 0 136)) ; on macOS with the mode and the number of links, which are equal too
-      (and (not (sys/has-zero a)) (not (sys/has-zero b)) (>= (look a true (.data x)) 0) (>= (look b true (.data y)) 0)
-           (= (raw/load i64 (.data x) id) (raw/load i64 (.data y) id))
-           (or (= (raw/load i64 (.data x) device) (raw/load i64 (.data y) device))
-               (if-target darwin
-                 (and (look-open a (.data x)) (look-open b (.data y)) (= (raw/load i64 (.data x) device) (raw/load i64 (.data y) device)))
-                 false))))))
+      (def same (fn [at i64] -> bool (= (raw/load i64 (.data x) at) (raw/load i64 (.data y) at))))
+      (and (not (sys/has-zero a)) (not (sys/has-zero b)) (>= (look a true (.data x)) 0) (>= (look b true (.data y)) 0) (same id)
+           (or (same device)
+               (if-target darwin (and (look-open a (.data x)) (look-open b (.data y)) (same id) (same device)) false))))))
 
 (defn make-folder [path str] -> (Result bool os/Error) :performs [fs/Write]
   (try! (os/no-zero path "cannot make the folder" path))

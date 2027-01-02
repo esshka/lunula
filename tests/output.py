@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A build never writes over a file that it reads: each command that writes, each name that one file can have, each kind of file."""
-import os, pty, stat, subprocess, sys, tempfile
+import os, pty, select, signal, stat, subprocess, sys, tempfile, time
 L = os.path.abspath('bin/lunula'); fails = 0
 MAC = sys.platform == 'darwin'
 LIB = 'nat.dylib' if MAC else 'nat.so'
@@ -77,16 +77,35 @@ with tempfile.TemporaryDirectory() as d:
     with open(f'{d}/other.mir', 'w+') as o:    # a different file with that number is no problem
         r = subprocess.run([L, 'build', '--emit-mir', 'a.lun', '-o', '/dev/stdout'], cwd=d, stdout=o, stderr=subprocess.PIPE, text=True)
     if r.returncode or not open(f'{d}/other.mir').read().startswith('\nfn '): fail('-o /dev/stdout into another file', r.stderr)
+    def in_terminal(*args, limit=30):
+        """types HELLO into a terminal; the status, or None if the command did not end in time, and what the terminal shows"""
+        pid, tty = pty.fork()
+        if pid == 0:
+            try: os.chdir(d); os.execv(L, [L, *args])
+            finally: os._exit(127)
+        text, status, end = b'', None, time.monotonic() + limit
+        try:
+            os.write(tty, HELLO.encode() + b'\x04')
+            while (left := end - time.monotonic()) > 0:
+                if not select.select([tty], [], [], left)[0]: break
+                try: part = os.read(tty, 65536)
+                except OSError: part = b''     # Linux: the other side is gone
+                if not part: break
+                text += part
+            while status is None and time.monotonic() < end:
+                done, code = os.waitpid(pid, os.WNOHANG)
+                if done: status = os.waitstatus_to_exitcode(code)
+                else: time.sleep(.01)
+        finally:
+            if status is None: os.kill(pid, signal.SIGKILL)
+            os.close(tty)                      # first: on macOS, a process can wait for its terminal when it ends
+            if status is None: os.waitpid(pid, 0)
+        return status, text
     for how in ('--emit-ir', '--emit-mir', '--emit-mir-opt'):
         for out in ('/dev/stdout', 'to-stdout'):
             if how != '--emit-mir' and out == 'to-stdout': continue
-            pid, tty = pty.fork()
-            if pid == 0: os.chdir(d); os.execv(L, [L, 'build', how, '/dev/stdin', '-o', out])
-            os.write(tty, HELLO.encode() + b'\x04'); text = b''
-            try:
-                while part := os.read(tty, 65536): text += part
-            except OSError: pass               # Linux: the other side is gone
-            if os.waitpid(pid, 0)[1] or b'different name' in text or b'main' not in text.split(b'"src"))', 1)[-1]: fail(f'{how} /dev/stdin -o {out} in a terminal\n{text[-500:]}')
+            status, text = in_terminal('build', how, '/dev/stdin', '-o', out)
+            if status or b'different name' in text or b'main' not in text.split(b'"src"))', 1)[-1]: fail(f'{how} /dev/stdin -o {out} in a terminal: status {status}\n{text[-500:]}')
 
     # the name without -o
     refused(d, 'build', 'mine', names='mine'); refused(d, 'build', '../mine', '-o', '../mine', names='mine', cwd='sub')

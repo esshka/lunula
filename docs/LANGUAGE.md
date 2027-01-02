@@ -509,6 +509,7 @@ program, `an argument has a byte 0`).
 | `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
 | `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
 | `(fs/same-file a b)` | a `bool`: do two paths lead to one file? For example through a link, a hard link, or other letters on macOS. `false` if a file is missing. Also on wasm32, but there it does not find hard links | `fs/Read` |
+| `(fs/is-device path)` | a `bool`: does the path lead to a character device, such as a terminal or `/dev/null`? Writing there replaces nothing. `false` for a file, a folder, a pipe, and a missing path. On wasm32 it compiles, but is always `false` | `fs/Read` |
 | `(fs/write-temp start end text)` | the path of a new file `start??????end` with this text that only you can read, or `""` after an error. Remove it when you are done. Not on wasm32 | `fs/Write` |
 | `(fs/cwd)`, `(fs/read-link path)` | the current folder; the target of a link | `fs/Read` |
 | `(fs/make-folder path)`, `(fs/remove path)`, `(fs/rename from to)` | `remove` takes a file, a link or an empty folder; `rename` replaces a file `to` | `fs/Write` |

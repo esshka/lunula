@@ -6,6 +6,21 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `net/close` closes only a socket, and does nothing for any other number. Before, code with only network rights could close a file or the input of the
+  program. The next connection then got its number, and a reader of the file gave what came from the network.
+
+### Added
+
+- `(fs/is-device path)`: does a path lead to a terminal, `/dev/null` or another character device? On wasm32 it is always `false`.
+
+### Fixed
+
+- On macOS, a build with `-o /dev/stdout` could write over its own source, if the standard output was this file. `fs/same-file` did not see that `/dev/stdout` or
+  `/dev/fd/1` leads to it. Now the build is refused, as on Linux.
+- `lunula build --emit-mir /dev/stdin -o /dev/stdout` works in a terminal again. 0.7.1 and 0.8.0 refused it.
+
 ## [0.8.0] - 2027-01-02
 
 This version reads lines fast, protects a `Map` against prepared keys, and proves more index checks. **Three things can stop what worked before:** commands
