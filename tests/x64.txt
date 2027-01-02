@@ -1,3 +1,11 @@
+0fa2 | cpuid
+0f38cbd1 | sha256rnds2 xmm2, xmm1, xmm0
+0f38ccdc | sha256msg1 xmm3, xmm4
+0f38cdde | sha256msg2 xmm3, xmm6
+660f3800df | pshufb xmm3, xmm7
+660f3a0ffd04 | palignr xmm7, xmm5, 4
+f2490f38f1c2 | crc32 rax, r10
+f2410f38f0c2 | crc32 eax, r10b
 4d89fd | mov r13, r15
 440f28e0 | movaps xmm12, xmm0
 b800000000 | mov eax, 0

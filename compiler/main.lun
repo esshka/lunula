@@ -61,6 +61,9 @@
 (include "x64-abi.lun")
 (include "x64-gen.lun")
 (include "x64-vec.lun")
+(include "cpu.lun")
+(include "arm64-cpu.lun")
+(include "x64-cpu.lun")
 (include "sha256.lun")
 (include "macho.lun")
 (include "elf.lun")
@@ -554,6 +557,7 @@
       (right-count cmd (new (Vec str)) 1)))
 
 (defn main [] -> i64
+  (set! g-portable (= (sys/env "LUNULA_PORTABLE") "1"))
   (set! g-host (sys/host))
   (def argc (sys/argc))
   (def cmd (if (> argc 1) (sys/arg 1) "help"))

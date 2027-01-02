@@ -45,9 +45,23 @@
   (need (str "tb." i) (str "!" id " = !{!\"field " i "\", !1, i64 0}\n!" (+ id 1) " = !{!" id ", !" id ", i64 0}"))
   (str ", !tbaa !" (+ id 1)))
 
+;; Reuse the native, relocation-free leaf bodies. Only their callers depend on LLVM's optimizer.
+(defn llvm-cpu [name str]
+  (def mac (on-target "darwin"))
+  (def b (new StringBuilder))
+  (.push b (str "module asm \".text\\0A.p2align 4\\0A" (if mac "_" "") name ":\\0A"))
+  (if (on-target "x86_64")
+      (do (def start (.len xc)) (x-cpu name)
+          (for [i start (.len xc)] (.push b (str ".byte " (at xc i) "\\0A"))))
+      (do (def start (.len ac)) (arm-cpu name)
+          (for [i start (.len ac)] (.push b (str ".inst " (at ac i) "\\0A")))))
+  (.push b "\"\n")
+  (.push g-decl (.finish b)))
+
 (defn ext-decl [xi i64]
   (def x (at g-exts xi))
   (when (once (str "ext." (.name x)))
+    (when (cpu-ext x) (llvm-cpu (.name x)))
     (def sb (new StringBuilder))
     (.push sb (str "declare " (if (= (.name x) "malloc") "noalias " "") (ll (.ret x)) " @" (.name x) "("))
     (for [i 0 (.len (.args x))] (when (> i 0) (.push sb ", ")) (.push sb (ll (at (.args x) i))))

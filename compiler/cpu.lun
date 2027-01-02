@@ -1,0 +1,17 @@
+;; CPU helpers are leaf functions with the C ABI, so calls already describe every clobber and memory effect.
+(defn cpu-ext [x Ext] -> bool (and (.std x) (str/starts-with (.name x) "lunula.cpu.")))
+
+(defn ext-sym [x Ext] -> i64
+  (unless (cpu-ext x) (return (imp-sym (.name x))))
+  (def name (.name x))
+  (when (< (sym-find name) 0) (sym-add name name Y-FN) (do))
+  (sym-find name))
+
+(defn cpu-leaves []
+  (for [i 0 (.len g-exts)]
+    (def x (at g-exts i))
+    (when (cpu-ext x)
+      (def s (sym-find (.name x)))
+      (when (and (>= s 0) (< (at g-start s) 0))
+        (set! (at g-start s) (if g-x64 (.len xc) (.len ac)))
+        (if g-x64 (x-cpu (.name x)) (arm-cpu (.name x)))))))

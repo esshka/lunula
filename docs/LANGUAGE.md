@@ -519,7 +519,7 @@ first one counts; two equal keys of a `Map` are an error. An `i64` needs a numbe
 (use ops [twice])            ; twice, unprefixed; macros too
 ```
 
-Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash crypto enc
+Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash cpu crypto enc
 net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
 
 A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
@@ -713,6 +713,22 @@ upstream Go encoder harness. The regular `tests/all.sh formats` group runs offli
 - The parts stay encoded too. `/a%2Fb` is one segment with a `/` in it: use `str/split` first, then decode each segment.
 - A decoded text can have any byte, also `/`, a byte 0 and line breaks. So check it before you use it as a path. A path with a byte 0 is refused.
 - To build a URL, encode each piece, connect them with `str`, and give the text to `url/parse`: it checks the result.
+
+### `cpu`
+
+Native programs select library implementations once at startup on the machine that runs them, including after a cross-build.
+`(cpu/sha256?)`, `(cpu/crc32c?)`, `(cpu/base64?)` and `(cpu/simd?)` report which paths are available.
+They need no capability. On wasm32 and on other targets without these instructions, the library uses portable code.
+
+- SHA-256 uses ARM SHA2 or x86 SHA with SSSE3. The same block function serves HMAC and PBKDF2.
+- `hash/crc32c`, `hash/crc32c-str` and `(hash/crc32c-raw p n seed)` use ARM CRC or x86 SSE4.2.
+  The raw form continues a previous checksum. Seeds outside the unsigned 32-bit range retain the table calculation.
+- `enc/base64-encode` uses NEON or SSSE3 for full groups on inputs of at least 48 bytes. The tail, padding and decoder remain portable.
+- `json/parse` can scan 16 bytes of a string at a time with NEON or SSE2. A quote, backslash or control byte returns control to the parser.
+
+Set `LUNULA_PORTABLE=1` **when compiling** to omit the helpers and test the same program with portable library code.
+For example, run `LUNULA_PORTABLE=1 bin/lunula run bench/sha256.lun`. This option leaves the general optimizer and LLVM's `--arch` setting alone.
+The operations `raw/cpuid`, `raw/sha256-block`, `raw/crc32c`, `raw/base64` and `raw/json-scan` are internal to the native library.
 
 ### `crypto`
 
@@ -1010,7 +1026,7 @@ memory of the module. If it gives the same number two times, the module stops. T
 `web/host.js` is a ready browser host, and `web/app.html` is a page for it.
 
 `(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin`, `linux` and `windows` name
-the system of a native build.
+the system of a native build. `x86_64` selects that native architecture. `accelerated` selects builds that include the library's CPU dispatch. The running program checks each instruction set separately.
 
 The functions of `fs` and `sys` that are not in the table of [files and programs](#files-programs-and-the-terminal), and all of `net`, call C
 functions, so a host must have these. `web/lunula.js` has the ones for `fs`, with files that live in

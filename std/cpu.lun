@@ -1,0 +1,28 @@
+;; The bits for SIMD, SHA-256 and CRC-32C follow Linux ARM64 HWCAP.
+(extern getauxval [i64] -> i64)
+(extern sysctlbyname [Ptr Ptr Ptr Ptr i64] -> i32)
+
+(defn- apple [key str, bit i64] -> i64
+  (def buf (Bytes/zeroed 16))
+  (raw/store buf.data 8 4)
+  (def rc (sysctlbyname (core/cstr key) buf.data (raw/add buf.data 8) (raw/null) 0))
+  (if (and (= rc 0) (= (raw/load32 buf.data 0) 1)) bit 0))
+
+(defn- detect [] -> i64
+  (if-target accelerated
+    (if-target x86_64
+      (raw/cpuid)
+      (if-target darwin
+        (bit-or 2 (apple "hw.optional.arm.FEAT_SHA256" 64) (apple "hw.optional.armv8_crc32" 128))
+        (bit-and (getauxval 16) 194)))
+    0))
+(def features (detect))
+
+;; Whether the library can scan strings in groups of sixteen bytes.
+(defn simd? [] -> bool (!= (bit-and features 2) 0))
+;; Whether the library can encode Base64 with NEON or SSSE3.
+(defn base64? [] -> bool (if-target x86_64 (!= (bit-and features 4) 0) (simd?)))
+;; Whether the library can use SHA-256 instructions.
+(defn sha256? [] -> bool (= (bit-and features 66) 66))
+;; Whether the library can use CRC-32C instructions.
+(defn crc32c? [] -> bool (!= (bit-and features 128) 0))

@@ -57,7 +57,8 @@ Test it once, and the proof goes through:
   early exit are [library code](examples/effects.lun), not keywords.
 - **No other tools.** Lunula writes native programs for ARM64 on macOS and Linux, and x86-64 on Linux and Windows.
   The compiler includes the assembler and linker. It also writes standalone `.wasm` files.
-- **Fast programs.** On Apple silicon, the [benchmarks](bench) take less time than their Rust twins. See [Speed](#speed).
+- **Fast programs.** On an M1 Max, 16 of the 17 [benchmarks](bench) took less CPU time than their Rust twins.
+  In the four library benchmarks, Lunula uses CPU extensions when available and the Rust twins use portable code. See [Speed](#speed).
 - **Hot reload.** `lunula watch` puts new code into the running program on each save. State survives.
 - **Small and readable.** The compiler is less than 18,000 lines of Lunula, with the code generators. It builds from source in some
   seconds, with no binary to trust.
@@ -164,22 +165,32 @@ CPU time on an Apple M1 Max, one core, `rustc 1.101 -Copt-level=3`:
 
 | Program | Work | Lunula | Rust | Lunula / Rust |
 |---|---|---|---|---|
+| `base64` | encode and decode 65,537 bytes 256 times | 12 ms | 16 ms | 0.75 |
 | `closures` | `map`, `filter` and `fold` with closures | 72 ms | 77 ms | 0.94 |
+| `crc32c` | checksum 65,537 bytes 1,024 times | 10 ms | 81 ms | 0.13 |
 | `fib` | recursive calls | 240 ms | 326 ms | 0.74 |
 | `hashmap` | count 5M numbers in a map | 133 ms | 173 ms | 0.77 |
+| `json` | validate and index 1,024 objects 256 times | 55 ms | 23 ms | 2.34 |
 | `letters` | find letters and words in a text of 4M bytes, 20 times | 202 ms | 266 ms | 0.76 |
 | `mandelbrot` | `f64` in a loop that ends early | 18 ms | 64 ms | 0.28 |
 | `matmul` | multiply two matrices of 400 x 400 | 11 ms | 13 ms | 0.84 |
 | `nbody` | structs of `f64` | 137 ms | 141 ms | 0.97 |
 | `quicksort` | sort 5M numbers with hand-written code | 279 ms | 374 ms | 0.74 |
+| `sha256` | digest 65,537 bytes 128 times | 6 ms | 42 ms | 0.15 |
 | `sieve` | primes up to 50M | 126 ms | 184 ms | 0.68 |
 | `strings` | make and free 3M short strings | 85 ms | 256 ms | 0.33 |
 | `tailcall` | 50M steps with `become` | 4 ms | 9 ms | 0.39 |
 | `trees` | build, count and release binary trees | 68 ms | 95 ms | 0.71 |
 | `words` | cut a text into 1M words and count them | 45 ms | 56 ms | 0.82 |
 
-Lunula wins most with loops that do several trips at once, searches without wrong guesses of the processor, and its own allocator for small
-blocks. `closures` and `nbody` are almost equal. The default map of Rust also protects against keys that an attacker selects, and so does ours.
+The four library rows use the best CPU time of seven runs, with ratios calculated before rounding.
+The Rust twins implement the portable algorithms without crates. Lunula uses the [instructions available on the CPU](docs/LANGUAGE.md#cpu).
+With `LUNULA_PORTABLE=1`, SHA-256 took 62 ms, CRC-32C 52 ms, Base64 18 ms and JSON 75 ms.
+The vector string scan saves 20 ms on this JSON input. Rust still parses it faster.
+Repeat these measurements with `python3 bench/compare.py 7 sha256 crc32c base64 json` and again with `LUNULA_PORTABLE=1`.
+
+Other gains come from loops that do several trips at once, searches with fewer branches and the allocator for small blocks.
+`closures` and `nbody` are almost equal. The default map of Rust also protects against keys that an attacker selects, and so does ours.
 These programs are small, and a large program can give a different result.
 
 ## Status

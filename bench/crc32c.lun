@@ -1,0 +1,8 @@
+(defn main []
+  (def data (Bytes/zeroed 65537))
+  (for [i 0 (.len data)] (set! (at data i) (bit-and (* i 37) 255)))
+  (var sum 0)
+  (for [i 0 1024]
+    (set! (at data i) (bit-and i 255))
+    (+= sum (hash/crc32c data)))
+  (println sum))

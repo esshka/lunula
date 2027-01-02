@@ -1,0 +1,130 @@
+;; CPUID leaf 1 ECX: SSE4.2 for CRC, SSSE3 for the message shuffles. Leaf 7 EBX: SHA.
+(defn x-id []
+  (x-mov 10 BX)
+  (x-int AX 0) (xb 15) (xb 162)
+  (x-mov 11 AX)
+  (x-int AX 1) (xb 15) (xb 162)
+  (x-mov 8 CX)
+  (x-shift 5 8 13) (x-imm 4 8 128) (x-imm 1 8 2)          ; SSE2 is baseline
+  (x-imm 4 CX 512)
+  (def no-shuffle (x-jcc X-E))
+  (x-imm 1 8 4)                                           ; SSSE3
+  (x-cmp 11 7)
+  (def no-leaf (x-jcc X-B))
+  (x-int AX 7) (x-int CX 0) (xb 15) (xb 162)
+  (x-shift 5 BX 23) (x-imm 4 BX 64) (x-rr 9 true BX 8)
+  (x-fix no-leaf (.len xc)) (x-fix no-shuffle (.len xc))
+  (x-mov AX 8) (x-mov BX 10))
+
+(defn x-crc []
+  (def p (x-arg 0)) (def n (x-arg 1))
+  (x-mov AX (x-arg 2))
+  (for [i 0 2]
+    (def size (if (= i 0) 8 1))
+    (x-cmp n size)
+    (def skip (x-jcc X-L))
+    (def next (.len xc))
+    (x-mem true 10 p 0 size)
+    (x-op3 0xF2 0x38 (if (= i 0) 0xF1 0xF0) (= i 0) AX 10)
+    (x-imm 0 p size) (x-imm 5 n size)
+    (x-cmp n size) (x-fix (x-jcc X-GE) next)
+    (x-fix skip (.len xc))))
+
+(defn x-pshufd [d i64, a i64, mask i64] (x-sse 0x660F70 d a) (xb mask))
+(defn x-splat64 [d i64, value i64]
+  (x-int AX value) (x-rr 0x660F6E true d AX) (x-sse 0x660F6C d d))
+
+(defn x-sha []
+  (def h (x-arg 0))
+  ;; Windows provides 32 bytes of home space. Keep its two nonvolatile XMM registers there.
+  (when g-win64 (x-mem false 38 RSP 8 16) (x-mem false 39 RSP 24 16))
+  (for [i 0 2]
+    (def r (+ 33 i))
+    (x-mem true r h (+ 32 (* i 16)) 16)
+    (x-mem true 32 h (* i 16) 16)
+    (x-pshufd r r 2) (x-pshufd 32 32 2)
+    (x-sse 0x660F6C r 32))                                 ; low to high: FEBA and HGDC
+  (x-constant128 39 0x0405060700010203 0x0C0D0E0F08090A0B)
+  (for [i 0 4]
+    (x-mem true (+ 35 i) (x-arg 1) (* i 16) 16)
+    (x-op3 0x66 0x38 0 false (+ 35 i) 39))                 ; pshufb to big endian
+  (for [i 0 16]
+    (def m (+ 35 (% i 4)))
+    (x-mem true 32 (x-arg 2) (* i 16) 16)
+    (x-sse 0x660FFE 32 m)
+    (x-op3 0 0x38 0xCB false 34 33)                         ; sha256rnds2 consumes xmm0
+    (x-pshufd 32 32 14)
+    (x-op3 0 0x38 0xCB false 33 34)
+    (when (< i 12)
+      (def last (+ 35 (% (+ i 3) 4)))
+      (x-op3 0 0x38 0xCC false m (+ 35 (% (+ i 1) 4)))    ; sha256msg1
+      (x-mov 39 last)
+      (x-op3 0x66 0x3A 15 false 39 (+ 35 (% (+ i 2) 4))) (xb 4) ; palignr for W[t-7]
+      (x-sse 0x660FFE m 39)
+      (x-op3 0 0x38 0xCD false m last)))                    ; sha256msg2
+  (x-sse 0x660FEF 32 32)
+  (for [i 0 4]
+    (x-pshufd 35 (+ 33 (% i 2)) 27)
+    (x-sse (if (< i 2) 0x660F62 0x660F6A) 35 32)         ; widen two words with zeros
+    (x-mem true 36 h (* i 16) 16)
+    (x-sse 0x660FFE 35 36)
+    (x-mem false 35 h (* i 16) 16))
+  (when g-win64 (x-mem true 38 RSP 8 16) (x-mem true 39 RSP 24 16)))
+
+(defn x-json []
+  (def p (x-arg 0)) (def n (x-arg 1))
+  (x-splat64 33 0x1F1F1F1F1F1F1F1F)
+  (x-splat64 34 0x2222222222222222)
+  (x-splat64 35 0x5C5C5C5C5C5C5C5C)
+  (x-int AX 0)
+  (def next (.len xc))
+  (x-cmp n 16) (def tail (x-jcc X-L))
+  (x-memx true 32 p AX 1 0 16)
+  (x-mov 36 32) (x-sse 0x660FDA 36 33) (x-sse 0x660F74 36 32) ; min(x,31) == x
+  (x-mov 37 32) (x-sse 0x660F74 37 34) (x-sse 0x660F74 32 35)
+  (x-sse 0x660FEB 32 36) (x-sse 0x660FEB 32 37)
+  (x-rr 0x660FD7 false 10 32) (x-test 10)
+  (def hit (x-jcc X-NE))
+  (x-imm 0 AX 16) (x-imm 5 n 16) (x-fix (x-jcc -1) next)
+  (x-fix hit (.len xc))
+  (x-rr 0x0FBC true 10 10) (x-rr 1 true 10 AX)
+  (x-fix tail (.len xc)))
+
+(defn x-constant128 [r i64, lo i64, hi i64]
+  (x-int AX lo) (x-rr 0x660F6E true r AX)
+  (x-int AX hi) (x-rr 0x660F6E true 32 AX)
+  (x-sse 0x660F6C r 32))
+
+(defn x-base64 []
+  (def p (x-arg 0)) (def out (x-arg 1)) (def n (x-arg 2))
+  (when g-win64 (x-mem false 38 RSP 8 16) (x-mem false 39 RSP 24 16))
+  (x-constant128 35 0x0405030401020001 0x0A0B090A07080607)     ; a,b,c -> b,a,c,b
+  (x-constant128 36 0xFCFCFCFCFCFC4741 0x0000F0EDFCFCFCFC)     ; ASCII offsets for A..Z, a..z, 0..9, +, /
+  (x-splat64 37 0x0400004004000040)
+  (x-splat64 38 0x0100001001000010)
+  (x-splat64 39 0x003F003F003F003F)
+  (x-int 10 0)
+  (def next (.len xc))
+  (x-memx true 32 p 10 1 0 16)
+  (x-op3 0x66 0x38 0 false 32 35)
+  (x-mov 33 32)
+  (x-sse 0x660FE4 32 37) (x-sse 0x660FDB 32 39)           ; high products shift right by 10 and 6
+  (x-sse 0x660FD5 33 38)                                  ; low products shift left by 4 and 8
+  (x-pshufd 34 39 0) (x-rr 0x660F71 false 6 34) (xb 8)
+  (x-sse 0x660FDB 33 34) (x-sse 0x660FEB 32 33)
+  (x-splat64 34 0x3333333333333333)
+  (x-mov 33 32) (x-sse 0x660FD8 33 34)                    ; saturating subtraction of 51
+  (x-splat64 34 0x1A1A1A1A1A1A1A1A)
+  (x-sse 0x660F64 34 32)                                  ; -1 for indices below 26
+  (x-sse 0x660FFC 33 34)
+  (x-sse 0x660F74 34 34) (x-sse 0x660FF8 33 34)           ; add one except for A..Z
+  (x-mov 34 36) (x-op3 0x66 0x38 0 false 34 33)
+  (x-sse 0x660FFC 32 34) (x-mem false 32 out 0 16)
+  (x-imm 0 10 12) (x-imm 0 out 16) (x-imm 5 n 12)
+  (x-cmp n 16) (x-fix (x-jcc X-GE) next)                  ; load 16 for 12, always inside the input
+  (x-mov AX 10)
+  (when g-win64 (x-mem true 38 RSP 8 16) (x-mem true 39 RSP 24 16)))
+
+(defn x-cpu [name str]
+  (cond ((= name CPU-ID) (x-id)) ((= name CPU-SHA) (x-sha)) ((= name CPU-CRC) (x-crc)) ((= name CPU-B64) (x-base64)) (else (x-json)))
+  (x-ret 0))

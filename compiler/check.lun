@@ -309,6 +309,34 @@
     (.push (.kids n) (check-val (kid e (+ i 1)) (if (= pt TY-I32) TY-I64 pt))))
   n)
 
+;; Type checking an intrinsic needs its C signature even when no native backend is loaded.
+(var g-portable false)
+(defn cpu-target [] -> bool
+  (and (not g-portable) (= g-target "native")
+       (or (= g-host "darwin-arm64") (= g-host "linux-aarch64") (= g-host "linux-x86_64") (= g-host "windows-x86_64"))))
+
+(def CPU-B64 "lunula.cpu.base64")
+(def CPU-ID "lunula.cpu.id") (def CPU-SHA "lunula.cpu.sha") (def CPU-CRC "lunula.cpu.crc") (def CPU-JSON "lunula.cpu.json")
+
+(defn check-cpu [e Sexp, s str] -> Node
+  (unless (and (.std (at g-mods c-mod)) (cpu-target))
+    (return (fail e "syntax" (str s " is internal to the native standard library; use std/crypto, std/hash, std/enc or std/json"))))
+  (def name (cond ((= s "raw/cpuid") CPU-ID) ((= s "raw/sha256-block") CPU-SHA) ((= s "raw/crc32c") CPU-CRC) ((= s "raw/base64") CPU-B64) (else CPU-JSON)))
+  (def ret (if (= name CPU-SHA) TY-VOID TY-I64))
+  (def args (new (Vec i64)))
+  (unless (= name CPU-ID)
+    (.push args TY-PTR)
+    (.push args (if (or (= name CPU-SHA) (= name CPU-B64)) TY-PTR TY-I64))
+    (unless (= name CPU-JSON) (.push args (if (= name CPU-SHA) TY-PTR TY-I64)))
+    (when (= name CPU-B64) (.push args TY-PTR)))
+  (unless (need-args e (.len args) (.len args)) (return (node N-ERR TY-NEVER e)))
+  (def n (node N-EXT ret e))
+  (set! (.kids n) (new (Vec Node)))
+  (for [i 0 (.len args)] (.push (.kids n) (check-val (kid e (+ i 1)) (at args i))))
+  (set! (.x n) (.len g-exts))
+  (.push g-exts (Ext :name name :args args :ret ret :variadic false :std true :lib ""))
+  n)
+
 (def CALLBACK 2)                                           ; field x of an N-CAST from a function to its address for C; ids: the types for C
 
 (defn c-type [e Sexp, t i64] -> i64                        ; the type on our side: an i64 stands for an i32

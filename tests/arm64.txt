@@ -1,3 +1,9 @@
+5e024020 | sha256h q0, q1, v2.4s
+5e025061 | sha256h2 q1, q3, v2.4s
+5e2828a4 | sha256su0 v4.4s, v5.4s
+5e0760c4 | sha256su1 v4.4s, v6.4s, v7.4s
+9ac35c42 | crc32cx w2, w2, x3
+1ac35042 | crc32cb w2, w2, w3
 aa0203e1 | mov x1, x2
 8b030041 | add x1, x2, x3
 cb0600a4 | sub x4, x5, x6

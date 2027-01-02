@@ -1,0 +1,17 @@
+;; Validate an array and retain its top-level offsets.
+(defn main []
+  (def sb (new StringBuilder))
+  (.push sb "[")
+  (for [i 0 1024]
+    (when (> i 0) (.push sb ","))
+    (.push sb "{\"id\":")
+    (.push-i64 sb i)
+    (.push sb ",\"name\":\"A short message with an escaped\\nline\",\"active\":true,\"data\":[null,-2.5e3]}"))
+  (.push sb "]")
+  (def text (.finish sb))
+  (var sum 0)
+  (for [i 0 256]
+    (def doc (json/parse text))
+    (unless (.valid? doc) (panic "invalid JSON"))
+    (+= sum (+ (.count doc) (.elem doc (* i 4)))))
+  (println sum))

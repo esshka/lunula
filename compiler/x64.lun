@@ -23,6 +23,11 @@
 (defn x-rr [op i64, wide bool, reg i64, rm i64]
   (x-head op wide reg rm 0 false)
   (xb (+ 192 (x-mod reg rm))))
+;; Three-byte opcodes. REX follows the mandatory prefix, before the 0F escape.
+(defn x-op3 [prefix i64, map i64, op i64, wide bool, d i64, a i64]
+  (when (!= prefix 0) (xb prefix))
+  (x-head (+ 0x0F00 map) wide d a 0 false)
+  (xb op) (xb (+ 192 (x-mod d a))))
 (defn x-sse [op i64, d i64, a i64] (x-rr op false d a))
 (defn x-mov [d i64, a i64] (when (!= d a) (if (>= d 32) (x-sse 0x0F28 d a) (x-rr 0x89 true a d))))
 (defn x-int [r i64, n i64]

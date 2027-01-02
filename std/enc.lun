@@ -12,6 +12,11 @@
   (def out (core/str-alloc (* (/ (+ n 2) 3) 4)))
   (def o (core/cstr out)) (def p (.data b)) (def t (core/cstr B64))
   (var i 0) (var j 0)
+  (if-target accelerated
+    (when (and (>= n 48) (cpu/base64?))
+      (set! i (raw/base64 p o n t))
+      (set! j (* (/ i 3) 4)))
+    (do))
   (while (<= (+ i 3) n)
     (def v (bit-or (<< (raw/load8 p i) 16) (<< (raw/load8 p (+ i 1)) 8) (raw/load8 p (+ i 2))))
     (raw/store8 o j (raw/load8 t (>> v 18)))

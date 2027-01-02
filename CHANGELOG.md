@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Native SHA-256 and CRC-32C use CPU instructions when available on ARM64 and x86-64.
+  Base64 encoding and JSON string scans use vectors. [`std/cpu`](docs/LANGUAGE.md#cpu) reports support.
+  Build with `LUNULA_PORTABLE=1` to use the portable code. The four benchmarks have Rust twins.
+
 - Linux programs request transparent huge pages for fresh buffers of 2 MiB or more.
   Standalone programs request them on resize only from 128 MiB up. Libc resizes get no new hint.
   Set `LUNULA_HUGEPAGES=0` to skip the hints.

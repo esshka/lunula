@@ -12,6 +12,11 @@
 (def table (make-table))
 
 (defn crc32c-raw [p Ptr, n i64, seed i64] -> i64           ; eight bytes per step
+  ;; A seed with high bits also contributes to bytes 4..7 of the first table lookup.
+  (if-target accelerated
+    (when (and (cpu/crc32c?) (= (>>> seed 32) 0) (> n 0))
+      (return (bit-xor (raw/crc32c p n (bit-xor seed 4294967295)) 4294967295)))
+    (do))
   (var c (bit-xor seed 4294967295))
   (def t (.data table))
   (var i 0)

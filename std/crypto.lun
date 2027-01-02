@@ -16,7 +16,16 @@
 (defmacro m32 [x] `(bit-and ~x 4294967295))
 (defmacro be32 [p] `(bit-or (<< (raw/load8 ~p 0) 24) (<< (raw/load8 ~p 1) 16) (<< (raw/load8 ~p 2) 8) (raw/load8 ~p 3)))
 
+(defn- pack-k [] -> Bytes
+  (def b (Bytes/zeroed 256))
+  (for [i 0 64] (raw/store32 b.data (* i 4) (at K i)))
+  b)
+(def packed-k (pack-k))
+
 (defn- block [h Ptr, w Ptr, p Ptr]
+  (if-target accelerated
+    (when (cpu/sha256?) (raw/sha256-block h p packed-k.data) (return))
+    (do))
   (for [i 0 16]
     (def q (raw/add p (* i 4)))
     (raw/store w (* i 8) (be32 q)))

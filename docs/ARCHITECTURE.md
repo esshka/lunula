@@ -16,7 +16,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 4 | `source.lun` | the text of a file of the program, from the editor or the disk; why it cannot be read |
 | 4 | `modules.lun` | load modules, declare names, resolve names |
 | 5 | `instance.lun` | types and functions for each set of type arguments; scopes |
-| 6 | `check.lun`, `forms.lun` | S-expressions to typed AST: names, calls, methods; then the built-in forms |
+| 6 | `check.lun`, `forms.lun` | type-check names, calls, methods and built-in forms, including the internal CPU operations, to produce the typed AST |
 | 7 | `program.lun` | the driver of steps 4 to 6 |
 | 8 | `own.lun` | use after `take`; which names can reach the same value |
 | 8 | `holds.lun`, `keep.lun` | what is inside each type; who owns each value, and where it is released: see [Memory](#memory) |
@@ -35,6 +35,9 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 12 | `owncheck.lun` | a second look at the releases: see [Memory](#memory) |
 | 13 | `opt.lun` and the files in [The optimizer](#the-optimizer) | faster MIR |
 | 14 | `regs.lun` | a register or a stack slot for each value |
+| 14 | `cpu.lun` | binds internal CPU calls to local symbols and emits only the native helpers the program calls |
+| 14 | `arm64-cpu.lun` | emits ARM64 SHA-256, CRC-32C and NEON helpers for Base64 encoding and JSON string scans |
+| 14 | `x64-cpu.lun` | emits the x86-64 CPUID probe and helpers for SHA-256, CRC-32C, Base64 encoding and JSON string scans |
 | 14 | `arm64.lun`, `arm64-gen.lun`, `arm64-vec.lun` | ARM64 instructions; MIR to these instructions |
 | 14 | `x64.lun`, `x64-abi.lun`, `x64-gen.lun`, `x64-vec.lun` | [x86-64 instructions, calls and relocations](X64.md) |
 | 15 | `macho.lun`, `elf.lun`, `standalone.lun`, `arm64-linux.lun`, `x64-linux.lun`, `sha256.lun` | program files and shared libraries for macOS and Linux, and the signature |
@@ -195,6 +198,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32; readers of lines on files, pipes, a terminal and sockets, and each way around their capability |
 | `libraries` | calls into a shared library, what happens without it, and calls from C to the program, with both native backends and in a hot build |
+| `crypto` | known vectors, observed CPU dispatch and portable results compared across native backends and wasm |
 | `keys` | chosen keys do not make a `Map` slow; each run has a different secret, and the output of programs and of the compiler does not depend on it |
 | `hot` | edits to a running program |
 | `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |

@@ -119,6 +119,7 @@ t_net() {
   python3 tests/net.py; ok $? "std/net: a client, a server, and both together"
 }
 t_crypto() {
+  python3 tests/cpu.py; ok $? "CPU dispatch, portable and wasm results"
   for b in $OWN llvm; do
     LUNULA_BACKEND=$b LUNULA_HEAP=check $L run tests/crypto.lun > /dev/null; ok $? "std/crypto with the vectors of the RFCs, with the backend $b"
     LUNULA_BACKEND=$b $L test tests/secrets.lun > "$T/s" 2>&1; r=$?; [ $r = 0 ] || cat "$T/s"; ok $r "random bytes, and a comparison in constant time, with the backend $b"

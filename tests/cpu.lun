@@ -1,0 +1,39 @@
+;; Compare every result, including high seed bits and unaligned subranges.
+(defn pure [b Bytes] -> str :with [pure]
+  (assert (.valid? (json/parse "\"this is a string long enough to scan\"")))
+  (str (crypto/sha256 b) " " (hash/crc32c b) " " (enc/base64-encode b)))
+
+(defn check [n i64, seed i64]
+  (def b (Bytes/zeroed n))
+  (var x seed)
+  (for [i 0 n]
+    (set! x (wrap+ (wrap* x 1664525) 1013904223))
+    (set! (at b i) (bit-and (>>> x 24) 255)))
+  (def text (enc/base64-encode b))
+  (assert= (enc/hex (crypto/sha256-bytes b)) (crypto/sha256 b))
+  (def value (.to-str b))
+  (def doc (json/parse (str "[" (json/quote-str value) ",123]")))
+  (assert (.valid? doc))
+  (assert= (.at-str doc 0) value)
+  (assert= (.at-i64 doc 1 -1) 123)
+  (match (enc/base64-decode text)
+    ((Some out) (assert (crypto/equal? b out)))
+    (None (panic "decode")))
+  (def half (/ n 2))
+  (def p (raw/add b.data half))
+  (def head (hash/crc32c-raw b.data half 0))
+  (assert= (hash/crc32c-raw p (- n half) head) (hash/crc32c b))
+  (println (pure b) " " (crypto/sha256-raw p (- n half)) " " (hash/crc32c-raw b.data n x) " "
+           (hash/crc32c-raw b.data n (bit-and x 4294967295)) " " (.valid? (json/parse value)))
+  (def prefix (str "\"" (str/slice text 0 n)))
+  (assert (.valid? (json/parse (str prefix "\\u2040\""))))
+  (assert (not (.valid? (json/parse (str prefix "\n\"")))))
+  (assert (not (.valid? (json/parse (str prefix "\\z\"")))))
+  (assert (not (.valid? (json/parse prefix)))))
+
+(defn main []
+  (println cpu/features)
+  (assert= (crypto/sha256-str "abc") "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  (assert= (hash/crc32c-str "123456789") 3808858755)
+  (for [n 0 301] (check n (+ 42 n)))
+  (each [n [511 512 513 1000 4095 4096 4097]] (check n (+ 17 n))))

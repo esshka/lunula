@@ -10,6 +10,14 @@
   (set! from (.len xc)))
 
 (defn main []
+  (xb 15) (xb 162) (is "cpuid")
+  (x-op3 0 0x38 0xCB false 34 33) (is "sha256rnds2 xmm2, xmm1, xmm0")
+  (x-op3 0 0x38 0xCC false 35 36) (is "sha256msg1 xmm3, xmm4")
+  (x-op3 0 0x38 0xCD false 35 38) (is "sha256msg2 xmm3, xmm6")
+  (x-op3 0x66 0x38 0 false 35 39) (is "pshufb xmm3, xmm7")
+  (x-op3 0x66 0x3A 15 false 39 37) (xb 4) (is "palignr xmm7, xmm5, 4")
+  (x-op3 0xF2 0x38 0xF1 true AX 10) (is "crc32 rax, r10")
+  (x-op3 0xF2 0x38 0xF0 false AX 10) (is "crc32 eax, r10b")
   (x-mov 13 15) (is "mov r13, r15")
   (x-mov 44 32) (is "movaps xmm12, xmm0")
   (x-int AX 0) (is "mov eax, 0")
