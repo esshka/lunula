@@ -19,10 +19,9 @@
 (var open 0)                                               ; how many Keys there are
 (var hooked false)
 (defn- set-mode [mode Bytes] (tcsetattr 0 1 (.data mode)) (do)) ; 1: first show what was printed
-(defn- at-exit [] (when (> open 0) (set-mode before)))
+(defn- at-exit [p Ptr] (when (> open 0) (set-mode before)))
 (defn- hook []                                             ; `drop` does not run after a panic or sys/exit
-  (def f at-exit)
-  (unless hooked (__cxa_atexit (raw/load Ptr (as Ptr f) 0) (as Ptr f) (raw/null))) ; a function value starts with its code
+  (unless hooked (__cxa_atexit (raw/callback at-exit [Ptr]) (raw/null) (raw/null)))
   (set! hooked true))
 
 ;; As long as this value lives, keys come at once and the terminal does not show them. Ctrl-C still stops the program
