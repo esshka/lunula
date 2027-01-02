@@ -167,6 +167,7 @@ def acceptance():
         ('platform', lambda: platform_tests(audit)),
         ('cpu', lambda: run(sys.executable, 'tests/cpu.py')),
         ('compress', lambda: (run(compiler, 'run', 'tests/compress.lun'), run(sys.executable, 'tests/compress.py'))),
+        ('regex', lambda: (run(compiler, 'run', 'tests/regex.lun'), run(sys.executable, 'tests/regex.py'))),
         ('soundness', lambda: run(compiler, 'run', 'tests/soundness.lun', env=audit)),
         ('sockets', lambda: run(compiler, 'test', 'tests/sockets.lun')),
         ('net', lambda: run(sys.executable, 'tests/net.py')),

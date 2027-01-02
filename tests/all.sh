@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples standalone runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 x64 pe backends loops overflow net libraries os utilities crypto compress keys hot lsp fuzz"
+ALL="examples standalone runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 x64 pe backends loops overflow net libraries os utilities crypto compress regex keys hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64|Linux-x86_64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -135,6 +135,14 @@ t_compress() {  # natively, as wasm, with a heap that finds leaks, and with Addr
   $L check --strict std/compress.lun > /dev/null; ok $? "check --strict std/compress.lun" # for a client, strict mode skips the library
   tests/asan.sh tests/compress.lun > "$T/za" 2>&1; r=$?; [ $r = 0 ] || cat "$T/za"; ok $r "AddressSanitizer: tests/compress"
   python3 tests/compress.py "${COMPRESS:-2000}"; ok $? "std/compress against zlib and gzip, in both directions"
+}
+t_regex() {  # natively, as wasm, with a heap that finds leaks, and with AddressSanitizer
+  for b in $OWN llvm; do LUNULA_BACKEND=$b $L run tests/regex.lun > "$T/regex"; ok $? "std/regex: each part of a pattern, bad patterns, long texts, with the backend $b"; done
+  LUNULA_HEAP=check $L build --target wasm32 tests/regex.lun -o "$T/regex.wasm" && node tests/run-wasm.mjs "$T/regex.wasm" > "$T/regex.w" && cmp "$T/regex" "$T/regex.w"; ok $? "native == wasm: tests/regex"
+  [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/regex.lun > /dev/null; ok $? "no leak: tests/regex"
+  $L check --strict std/regex.lun > /dev/null; ok $? "check --strict std/regex.lun"
+  tests/asan.sh tests/regex.lun > "$T/ra" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ra"; ok $r "AddressSanitizer: tests/regex"
+  python3 tests/regex.py "${REGEX:-5000}"; ok $? "std/regex against a model, Python and node, and its time"
 }
 t_keys() { python3 tests/keys.py; ok $? "chosen keys do not make a Map slow, and its secret changes nothing else"; }
 t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"

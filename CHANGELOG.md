@@ -13,6 +13,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- [`std/regex`](docs/LANGUAGE.md#regex) searches text with patterns: test, find, find all, replace and split, with groups. The time grows in proportion
+  to the length of the text, whatever the pattern is. A bad pattern gives an error with its position.
+
 - [`std/compress`](docs/LANGUAGE.md#compress) reads and writes DEFLATE, zlib and gzip. Each reader takes a limit for the size of its output and gives a `Result`.
 
 - Native SHA-256 and CRC-32C use CPU instructions when available on ARM64 and x86-64.

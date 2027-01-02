@@ -1,0 +1,239 @@
+;; pattern.lun — from a pattern to code, a part of regex.lun.
+;;
+;; An instruction is arg * 16 + op. Jumps are relative, so a repeat can copy its part. A search has a mode: 0 from the start
+;; of an optional round until it reads a byte, otherwise 1. A round that ends in mode 0 matched no text and fails, so no
+;; search runs in a circle. An inner round also begins in mode 0, but it can only end in mode 1, which is then right outside too.
+(def BYTE 0)                                               ; read the byte arg
+(def SET 1)                                                ; read a byte of the set arg
+(def SPLIT 2)                                              ; first the next instruction, then the one at +arg
+(def LOOP 3)                                               ; first a round in mode 0, then the code at +arg
+(def AGAIN 4)                                              ; the end of a round: only in mode 1, first another round from -arg, then the next instruction
+(def CHECK 5)                                              ; the end of the last round: only in mode 1
+(def JUMP 6)
+(def SAVE 7)                                               ; store the place in slot arg
+(def START 8)
+(def END 9)
+(def DONE 10)
+
+(def MAX-CODE 10000)
+(def MAX-GROUPS 100)
+(def MAX-REPEAT 1000)
+
+;; What is wrong with a pattern. `pos` is the byte of the pattern where it is, from 0.
+(defstruct Error [pos i64, message str])
+(impl Error
+  ;; The position and the message, for example "byte 3: this ( has no )".
+  (defn show [self] -> str (str "byte " self.pos ": " self.message)))
+
+;; A checked pattern. Make it with `compile`, and use it for any number of texts.
+(defstruct Regex [code (Vec i64), sets (Vec i64), groups i64])
+
+;; An open group. `part` is the start of its newest choice, `jumps` has the ends of the others.
+(defstruct Level [pos i64, group i64, from i64, part i64, jumps (Vec i64), empty bool, part-empty bool])
+(defstruct Parser [src str, pos i64, code (Vec i64), sets (Vec i64), levels (Vec Level), groups i64])
+
+(defn- get [v (Vec i64), i i64] -> i64 (raw/load i64 (.data v) (* i 8)))
+(defn- put [v (Vec i64), i i64, x i64] (raw/store (.data v) (* i 8) x))
+(defn- bit? [sets (Vec i64), set i64, c i64] -> bool (= (bit-and (>>> (get sets (+ (* set 4) (>> c 6))) (bit-and c 63)) 1) 1))
+
+(defn- bad [pos i64, message str] -> (Result i64 Error) (Err (Error pos message)))
+(defn- digit? [c i64] -> bool (and (>= c \0) (<= c \9)))
+(defn- letter? [c i64] -> bool (or (and (>= c \a) (<= c \z)) (and (>= c \A) (<= c \Z))))
+(defn- repeat? [c i64] -> bool (or (= c \*) (= c \+) (= c \?) (= c \{)))
+(defn- hex [c i64] -> i64
+  (def low (bit-or c 32))
+  (cond ((digit? c) (- c \0)) ((and (>= low \a) (<= low \f)) (- low 87)) (else -1)))
+
+(impl Parser
+  (defn peek [self] -> i64 (if (and (>= self.pos 0) (< self.pos (.len self.src))) (at self.src self.pos) -1)) ; -1 at the end
+  (defn emit [self, op i64, arg i64] (.push self.code (+ (* arg 16) op)))
+  (defn level [self] -> Level
+    (def n (.len self.levels))
+    (if (> n 0) (at self.levels (- n 1)) (panic "a group without a level")))
+
+  ;; ---- sets of bytes: 4 words each ----
+  (defn new-set [self] -> i64 (for [i 0 4] (.push self.sets 0)) (- (/ (.len self.sets) 4) 1))
+  (defn add-byte [self, set i64, c i64]
+    (def i (+ (* set 4) (>> c 6)))
+    (put self.sets i (bit-or (get self.sets i) (<< 1 (bit-and c 63)))))
+  (defn add-item [self, set i64, item i64]                 ; a byte, or 256 + the letter of \d, \w, \s, \D, \W or \S
+    (when (< item 256) (.add-byte self set item) (return))
+    (def kind (bit-or (- item 256) 32))
+    (def inside (= kind (- item 256)))
+    (for [c 0 256]
+      (def in (cond ((= kind \d) (digit? c))
+                    ((= kind \w) (or (digit? c) (letter? c) (= c \_)))
+                    (else (or (= c 32) (and (>= c 9) (<= c 13))))))
+      (when (= in inside) (.add-byte self set c))))
+  (defn invert [self, set i64]
+    (for [i (* set 4) (+ (* set 4) 4)] (put self.sets i (bit-not (get self.sets i)))))
+
+  (defn escape [self] -> (Result i64 Error)                ; an item for `add-item`
+    (def start self.pos)
+    (inc! self.pos)
+    (def c (.peek self))
+    (inc! self.pos)
+    (cond ((< c 0) (bad start "there is no character after this \\"))
+          ((= c \n) (Ok 10))
+          ((= c \r) (Ok 13))
+          ((= c \t) (Ok 9))
+          ((= c \x)
+           (def high (hex (.peek self)))
+           (inc! self.pos)
+           (def low (hex (.peek self)))
+           (inc! self.pos)
+           (if (or (< high 0) (< low 0)) (bad start "\\x needs two hex digits") (Ok (+ (* high 16) low))))
+          ((or (= (bit-or c 32) \d) (= (bit-or c 32) \w) (= (bit-or c 32) \s)) (Ok (+ c 256)))
+          ((or (letter? c) (digit? c) (> c 127)) (bad start "this escape has no meaning; write \\\\ for the character \\"))
+          (else (Ok c))))
+  (defn class-item [self] -> (Result i64 Error)
+    (def c (.peek self))
+    (when (= c \\) (return (.escape self)))
+    (when (> c 127) (return (bad self.pos "a class holds single bytes; write (é|è) for letters outside ASCII")))
+    (inc! self.pos)
+    (Ok c))
+  (defn class [self] -> (Result i64 Error)                 ; the number of its set
+    (def start self.pos)
+    (def set (.new-set self))
+    (inc! self.pos)
+    (def other (= (.peek self) \^))
+    (when other (inc! self.pos))
+    (when (= (.peek self) \]) (return (bad start "a class needs at least one character; write \\] for the character ]")))
+    (while (!= (.peek self) \])
+      (when (< (.peek self) 0) (return (bad start "this [ has no ]")))
+      (def from self.pos)
+      (def low (try! (.class-item self)))
+      (def after (str/byte-at self.src (+ self.pos 1)))
+      (if (and (= (.peek self) \-) (!= after \]) (< (+ self.pos 1) (.len self.src)))
+          (do (inc! self.pos)
+              (def high (try! (.class-item self)))
+              (when (or (> low 255) (> high 255)) (return (bad from "a range needs one character on each side")))
+              (when (< high low) (return (bad from "the end of this range is before its start")))
+              (for [c low :through high] (.add-byte self set c)))
+          (.add-item self set low)))
+    (inc! self.pos)
+    (when other (.invert self set))
+    (Ok set))
+
+  ;; ---- groups and choices ----
+  (defn open [self] -> (Result i64 Error)
+    (when (> self.groups MAX-GROUPS) (return (bad self.pos (str "a pattern can have " MAX-GROUPS " groups at most"))))
+    (def from (.len self.code))
+    (.emit self SAVE (* self.groups 2))
+    (.push self.levels (Level self.pos self.groups from (+ from 1) (new (Vec i64)) false true))
+    (inc! self.groups)
+    (Ok 0))
+  (defn choice [self]                                      ; the end of a part that has another one after it
+    (def l (.level self))
+    (.emit self JUMP 0)
+    (def start l.part) (def size (- (.len self.code) start))
+    (unless (and (>= start 0) (<= start (.len self.code))) (panic "a choice outside the code"))
+    (.insert self.code start (+ (* (+ size 1) 16) SPLIT))
+    (.push l.jumps (- (.len self.code) 1))
+    (when l.part-empty (set! l.empty true))
+    (set! l.part-empty true)
+    (set! l.part (.len self.code)))
+  (defn close [self] -> bool                               ; can the group match no text?
+    (def l (.level self))
+    (def end (.len self.code))
+    (each [j l.jumps] (put self.code j (+ (* (- end j) 16) JUMP)))
+    (or l.empty l.part-empty))
+
+  ;; ---- repeats ----
+  (defn number [self] -> i64                               ; -1 if there is none; a large one stops above the limit
+    (var n -1)
+    (while (digit? (.peek self))
+      (set! n (min (+ (* (max n 0) 10) (- (.peek self) \0)) (+ MAX-REPEAT 1)))
+      (inc! self.pos))
+    n)
+  (defn repeat [self, from i64, empty bool] -> (Result bool Error) ; of the code after `from`. Can the result match no text?
+    (def start self.pos)
+    (def c (.peek self))
+    (unless (repeat? c) (return (Ok empty)))
+    (inc! self.pos)
+    (var least (if (= c \+) 1 0)) (var most (if (= c \?) 1 -1)) ; -1: no limit
+    (when (= c \{)
+      (set! least (.number self))
+      (set! most least)
+      (var good (>= least 0))
+      (when (= (.peek self) \,)
+        (inc! self.pos)
+        (if (= (.peek self) \}) (set! most -1) (do (set! most (.number self)) (when (< most 0) (set! good false)))))
+      (unless (and good (= (.peek self) \})) (return (Err (Error start "a repeat is {m}, {m,} or {m,n}; write \\{ for the character"))))
+      (inc! self.pos)
+      (when (> (max least most) MAX-REPEAT) (return (Err (Error start (str "a repeat can count to " MAX-REPEAT " at most")))))
+      (when (and (>= most 0) (< most least)) (return (Err (Error start "the repeat {m,n} needs m <= n")))))
+    (when (repeat? (.peek self)) (return (Err (Error self.pos "a repeat cannot follow a repeat; put the first one in ( )"))))
+    (def size (- (.len self.code) from))
+    (def rounds (if (< most 0) 1 (- most least)))          ; optional ones
+    (when (> (+ from (* least size) (* rounds (+ size 2))) MAX-CODE) (return (Err (too-large start))))
+    (def part (new (Vec i64) size))
+    (for [i from (.len self.code)] (.push part (get self.code i)))
+    (.truncate self.code from)
+    (for [i 0 least] (.append self part))
+    (cond ((>= most 0)
+           (for [i 0 rounds]
+             (.emit self LOOP (* (- rounds i) (+ size 2)))
+             (.append self part)
+             (.emit self CHECK 0)))
+          ((and (> least 0) (not empty)) (.emit self AGAIN size)) ; the last copy is also the optional round
+          (else
+           (.emit self LOOP (+ size 2))
+           (.append self part)
+           (.emit self AGAIN size)))
+    (Ok (or empty (= least 0))))
+  (defn append [self, part (Vec i64)] (each [x part] (.push self.code x)))
+
+  (defn single [self] -> (Result i64 Error)                ; a character, an escape or a class
+    (def c (.peek self))
+    (cond ((= c \[) (.emit self SET (try! (.class self))))
+          ((= c \.)
+           (def set (.new-set self))
+           (.add-byte self set 10)
+           (.invert self set)
+           (.emit self SET set)
+           (inc! self.pos))
+          ((= c \\)
+           (def item (try! (.escape self)))
+           (if (< item 256)
+               (.emit self BYTE item)
+               (do (def set (.new-set self)) (.add-item self set item) (.emit self SET set))))
+          (else
+           (.emit self BYTE c)
+           (inc! self.pos)
+           (when (> c 191)                                 ; the other bytes of a letter, so that a repeat takes all of them
+             (while (= (bit-and (.peek self) -64) 128) (.emit self BYTE (.peek self)) (inc! self.pos)))))
+    (Ok 0))
+  (defn piece [self] -> (Result i64 Error)
+    (def c (.peek self)) (def start self.pos) (def from (.len self.code))
+    (cond ((= c \() (try! (.open self)) (inc! self.pos))
+          ((= c \|) (.choice self) (inc! self.pos))
+          ((= c \^) (.emit self START 0) (inc! self.pos))
+          ((= c \$) (.emit self END 0) (inc! self.pos))
+          ((repeat? c) (return (bad start "there is nothing to repeat here")))
+          ((= c \))
+           (when (< (.len self.levels) 2) (return (bad start "this ) has no (; write \\) for the character")))
+           (def empty (.close self))
+           (def l (.level self))
+           (.emit self SAVE (+ (* l.group 2) 1))
+           (.truncate self.levels (- (.len self.levels) 1))
+           (inc! self.pos)
+           (.follow self (try! (.repeat self l.from empty))))
+          (else
+           (try! (.single self))
+           (.follow self (try! (.repeat self from false)))))
+    (if (> (.len self.code) MAX-CODE) (Err (too-large start)) (Ok 0)))
+  (defn follow [self, empty bool]                          ; the newest choice goes on with a part that can or cannot match no text
+    (unless empty (set! (.part-empty (.level self)) false))))
+
+(defn- too-large [pos i64] -> Error (Error pos "the pattern is too large"))
+
+;; Check a pattern and prepare it for searches. The time of a search grows with the size of the pattern and that of the text.
+(defn compile [pattern str] -> (Result Regex Error)
+  (def p (Parser pattern 0 (new (Vec i64)) (new (Vec i64)) (new (Vec Level)) 1))
+  (.push p.levels (Level 0 0 0 0 (new (Vec i64)) false true))
+  (while (>= (.peek p) 0) (try! (.piece p)))
+  (when (> (.len p.levels) 1) (return (Err (Error (.pos (.level p)) "this ( has no )"))))
+  (ignore (.close p))
+  (.emit p DONE 0)
+  (Ok (Regex p.code p.sets p.groups)))
