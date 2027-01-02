@@ -13,6 +13,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- [`std/compress`](docs/LANGUAGE.md#compress) reads and writes DEFLATE, zlib and gzip. Each reader takes a limit for the size of its output and gives a `Result`.
+
 - Native SHA-256 and CRC-32C use CPU instructions when available on ARM64 and x86-64.
   Base64 encoding and JSON string scans use vectors. [`std/cpu`](docs/LANGUAGE.md#cpu) reports support.
   Build with `LUNULA_PORTABLE=1` to use the portable code. The four benchmarks have Rust twins.

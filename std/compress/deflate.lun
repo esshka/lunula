@@ -1,0 +1,216 @@
+;; deflate.lun — writes DEFLATE (RFC 1951), a part of compress.lun. Each token is a byte, or a copy of text up to 32768
+;; bytes back: its length + 512 * its distance.
+(def BLOCK 32768)                                          ; tokens in a block
+(def TRIES 64)                                             ; earlier places that one search compares
+(defn- token-length [t i64] -> i64 (bit-and t 511))
+
+;; `head` has the last place + 1 of each hash of 3 bytes, and `prev` the one before it. A short text gets short tables.
+(defstruct Finder [src Bytes, head Bytes, prev Bytes, mask i64])
+(impl Finder
+  (defn new [src Bytes] -> Finder
+    (var size 256)
+    (while (and (< size (.len src)) (< size 32768)) (*= size 2))
+    (Finder :src src :head (Bytes/zeroed (* size 8)) :prev (Bytes/zeroed (* size 8)) :mask (- size 1)))
+  (defn slot [self, i i64] -> i64
+    (def p (.data self.src))
+    (def x (bit-or (raw/load8 p i) (<< (raw/load8 p (+ i 1)) 8) (<< (raw/load8 p (+ i 2)) 16)))
+    (* (bit-and (>> (* x 2654435761) 17) self.mask) 8))
+  (defn remember [self, i i64]
+    (when (<= (+ i 3) (.len self.src))
+      (def s (.slot self i))
+      (raw/store (.data self.prev) (* (bit-and i self.mask) 8) (raw/load i64 (.data self.head) s))
+      (raw/store (.data self.head) s (+ i 1))))
+  (defn find [self, i i64] -> i64                          ; the token of the longest copy for the text at i, or 0
+    (def most (min 258 (- (.len self.src) i)))
+    (when (< most 3) (return 0))
+    (def p (.data self.src)) (def here (raw/add p i))
+    (var len 2) (var back 0) (var tries TRIES)
+    (var c (- (raw/load i64 (.data self.head) (.slot self i)) 1))
+    (while (and (>= c 0) (> tries 0) (<= (- i c) 32768))
+      (when (= (raw/load8 p (+ c len)) (raw/load8 here len))
+        (def k (same-bytes (raw/add p c) here most))
+        (when (> k len)
+          (set! len k)
+          (set! back (- i c))
+          (when (= k most) (break))))
+      (set! c (- (raw/load i64 (.data self.prev) (* (bit-and c self.mask) 8)) 1))
+      (dec! tries))
+    (if (or (= back 0) (and (= len 3) (> back 4096))) 0 (+ (* back 512) len)))) ; 3 bytes from far away cost more than they save
+(defn- same-bytes [a Ptr, b Ptr, most i64] -> i64
+  (var k 0)
+  (while (and (<= (+ k 8) most) (= (raw/load i64 a k) (raw/load i64 b k))) (+= k 8))
+  (while (and (< k most) (= (raw/load8 a k) (raw/load8 b k))) (inc! k))
+  k)
+
+(defstruct Deflater [src Bytes, out Bytes, to i64, bits i64, have i64, tokens Bytes, count i64, lit Codes, dist Codes, lens Codes,
+                     lit-uses Bytes, dist-uses Bytes, lens-uses Bytes])
+(impl Deflater
+  (defn new [src Bytes] -> Deflater
+    (Deflater :src src :out (new-table 0) :to 0 :bits 0 :have 0 :tokens (Bytes/zeroed (* (min BLOCK (.len src)) 4)) :count 0
+              :lit (new Codes 288) :dist (new Codes 32) :lens (new Codes 19)
+              :lit-uses (Bytes/zeroed 1152) :dist-uses (Bytes/zeroed 128) :lens-uses (Bytes/zeroed 76)))
+  (defn put [self, x i64, k i64]                           ; k is at most 56; `out` has 8 bytes more than the block needs
+    (def bits (bit-or self.bits (<< x self.have))) (def have (+ self.have k))
+    (raw/store (.data self.out) self.to bits)
+    (+= self.to (>> have 3))
+    (set! self.bits (>>> bits (bit-and have 56)))
+    (set! self.have (bit-and have 7)))
+  (defn to-byte [self] (when (> self.have 0) (.put self 0 (- 8 self.have))))
+  (defn add [self, t i64]
+    (set-word self.tokens self.count t)
+    (inc! self.count)
+    (def len (token-length t))
+    (if (< t 512)
+        (ignore (add-word self.lit-uses t 1))
+        (do (ignore (add-word self.lit-uses (length-symbol len) 1))
+            (ignore (add-word self.dist-uses (step (- (>> t 9) 1) 1) 1))))))
+
+;; Lengths and distances share one rule: after 2 << g single values, each power of two has 1 << g symbols.
+(defn- step [x i64, g i64] -> i64
+  (var k 0)
+  (while (>= (>> x k) (<< 2 g)) (inc! k))
+  (+ (<< k g) (>> x k)))
+(defn- extra [s i64, g i64] -> i64 (if (< s (<< 2 g)) 0 (- (>> s g) 1)))
+(defn- length-symbol [len i64] -> i64 (if (= len 258) 285 (+ 257 (step (- len 3) 2))))
+(defn- length-extra [sym i64] -> i64 (if (= sym 285) 0 (extra (- sym 257) 2)))
+
+;; Huffman's algorithm. It gives the longest length. `shift` makes the counts more equal, and so the longest code shorter.
+(defn- huffman [c Codes, uses Bytes, n i64, shift i64] -> i64
+  (def heap (new (Heap i64) n))                            ; the largest first, so the counts are negative
+  (for [i 0 n]
+    (def u (word uses i))
+    (when (> u 0) (.push heap (- 0 (+ (* (max 1 (>> u shift)) 1024) i)))))
+  (def up (Bytes/zeroed (max 0 (* n 8))))                  ; the parent of each node, later its depth
+  (var node n)
+  (while (> (.size heap) 1)
+    (def a (- 0 (.pop heap))) (def b (- 0 (.pop heap)))
+    (set-word up (bit-and a 1023) node)
+    (set-word up (bit-and b 1023) node)
+    (.push heap (- 0 (+ (* (+ (>> a 10) (>> b 10)) 1024) node)))
+    (inc! node))
+  (zero c.lens)
+  (set-word up (- node 1) 0)
+  (var i (- node 2)) (var longest 0)
+  (while (>= i 0)
+    (when (or (>= i n) (> (word uses i) 0))
+      (def depth (+ (word up (word up i)) 1))
+      (set-word up i depth)
+      (when (< i n)
+        (raw/store8 (.data c.lens) i depth)
+        (set! longest (max longest depth))))
+    (dec! i))
+  longest)
+(defn- choose-codes [c Codes, uses Bytes, n i64, limit i64]
+  (var used 0)
+  (for [i 0 n] (when (> (word uses i) 0) (inc! used)))
+  (for [i 0 2] (when (and (< used 2) (= (word uses i) 0)) (set-word uses i 1) (inc! used))) ; some readers want two codes
+  (var shift 0)
+  (while (> (huffman c uses n shift) limit) (inc! shift))
+  (ignore (number-codes c)))
+
+(defn- last-used [c Codes, n i64, least i64] -> i64        ; how many of the first n lengths the block needs
+  (var k n)
+  (while (and (> k least) (= (raw/load8 (.data c.lens) (- k 1)) 0)) (dec! k))
+  k)
+(defn- run-bits [sym i64] -> i64 (cond ((< sym 16) 0) ((= sym 16) 2) ((= sym 17) 3) (else 7)))
+(defn- find-runs [all Bytes, uses Bytes] -> (Vec i64)      ; symbol + 32 * the number after it
+  (def p (.data all)) (def n (.len all))
+  (def runs (new (Vec i64) n))
+  (var i 0)
+  (while (< i n)
+    (def x (raw/load8 p i))
+    (var k 1)
+    (while (and (< (+ i k) n) (< k 138) (= (raw/load8 p (+ i k)) x)) (inc! k))
+    (def again (and (> i 0) (= (raw/load8 p (max 0 (- i 1))) x)))
+    (var run x)
+    (cond ((and (= x 0) (> k 10)) (set! run (+ 18 (* (- k 11) 32))))
+          ((and (= x 0) (> k 2)) (set! run (+ 17 (* (- k 3) 32))))
+          ((and again (> k 2)) (set! k (min k 6)) (set! run (+ 16 (* (- k 3) 32))))
+          (else (set! k 1)))
+    (.push runs run)
+    (ignore (add-word uses (bit-and run 31) 1))
+    (+= i k))
+  runs)
+
+(defn- code-bits [c Codes, uses Bytes, n i64] -> i64
+  (var sum 0)
+  (for [i 0 n] (+= sum (* (word uses i) (raw/load8 (.data c.lens) i))))
+  sum)
+(defn- write-tokens [d Deflater, lit Codes, dist Codes]
+  (for [i 0 d.count]
+    (def t (word d.tokens i))
+    (if (< t 512)
+        (.put d (word lit.codes t) (raw/load8 (.data lit.lens) t))
+        (do (def len (token-length t)) (def s (length-symbol len))
+            (def back (- (>> t 9) 1)) (def r (step back 1))
+            (def ks (raw/load8 (.data lit.lens) s)) (def es (length-extra s))
+            (def kr (raw/load8 (.data dist.lens) r)) (def er (extra r 1))
+            (.put d (bit-or (word lit.codes s) (<< (bit-and (- len 3) (- (<< 1 es) 1)) ks)) (+ ks es))
+            (.put d (bit-or (word dist.codes r) (<< (bit-and back (- (<< 1 er) 1)) kr)) (+ kr er)))))
+  (.put d (word lit.codes 256) (raw/load8 (.data lit.lens) 256)))
+(defn- write-stored [d Deflater, from i64, end i64, last i64]
+  (var i from)
+  (while (< i end)
+    (def n (min 65535 (- end i)))
+    (.put d (if (= (+ i n) end) last 0) 3)
+    (.to-byte d)
+    (.put d (bit-or n (<< (- 65535 n) 16)) 32)
+    (raw/copy (raw/add (.data d.out) d.to) (raw/add (.data d.src) i) n)
+    (+= d.to n)
+    (+= i n)))
+
+(defn- write-block [d Deflater, from i64, end i64, last i64, out Bytes] ; in the shortest of the three forms
+  (ignore (add-word d.lit-uses 256 1))
+  (choose-codes d.lit d.lit-uses 286 15)
+  (choose-codes d.dist d.dist-uses 30 15)
+  (def nlit (last-used d.lit 286 257)) (def ndist (last-used d.dist 30 1))
+  (def all (.slice d.lit.lens 0 nlit))
+  (.append all (.slice d.dist.lens 0 ndist))
+  (def runs (find-runs all d.lens-uses))
+  (choose-codes d.lens d.lens-uses 19 7)
+  (var nlen 19)
+  (while (and (> nlen 4) (= (raw/load8 (.data d.lens.lens) (raw/load i64 (.data ORDER) (* (- nlen 1) 8))) 0)) (dec! nlen))
+  (var more 0)                                             ; the bits after the codes of lengths and distances
+  (for [s 257 286] (+= more (* (word d.lit-uses s) (length-extra s))))
+  (for [s 0 30] (+= more (* (word d.dist-uses s) (extra s 1))))
+  (var own (+ 17 (* nlen 3) more (code-bits d.lit d.lit-uses 286) (code-bits d.dist d.dist-uses 30) (code-bits d.lens d.lens-uses 19)))
+  (for [s 16 19] (+= own (* (word d.lens-uses s) (run-bits s))))
+  (def shared (+ 3 more (code-bits FIXED-LIT d.lit-uses 286) (code-bits FIXED-DIST d.dist-uses 30)))
+  (def stored (* (+ (- end from) (* (+ (/ (- end from) 65535) 1) 5)) 8))
+  (def best (min stored (min own shared)))
+  (when (> (+ (/ best 8) 16) (.len d.out)) (set! d.out (new-table (+ (/ best 8) 16))))
+  (set! d.to 0)
+  (cond ((and (= best stored) (> end from)) (write-stored d from end last))
+        ((= best shared) (.put d (+ last 2) 3) (write-tokens d FIXED-LIT FIXED-DIST))
+        (else
+         (.put d (bit-or (+ last 4) (<< (- nlit 257) 3) (<< (- ndist 1) 8) (<< (- nlen 4) 13)) 17)
+         (for [i 0 nlen] (.put d (raw/load8 (.data d.lens.lens) (raw/load i64 (.data ORDER) (* i 8))) 3))
+         (each [run runs]
+           (def s (bit-and run 31)) (def k (raw/load8 (.data d.lens.lens) s))
+           (.put d (bit-or (word d.lens.codes s) (<< (>> run 5) k)) (+ k (run-bits s))))
+         (write-tokens d d.lit d.dist)))
+  (when (= last 1) (.to-byte d))
+  (.append out (.slice d.out 0 d.to))
+  (set! d.count 0)
+  (zero d.lit-uses) (zero d.dist-uses) (zero d.lens-uses))
+
+(defn- deflate [src Bytes, out Bytes]                      ; adds the stream to `out`
+  (def d (new Deflater src)) (def f (new Finder src))
+  (def n (.len src))
+  (var i 0) (var from 0) (var t (.find f 0))
+  (while (< i n)
+    (.remember f i)
+    (def len (token-length t))
+    (def next (if (< len 64) (.find f (+ i 1)) 0))         ; a longer copy one byte later is better
+    (if (and (> len 0) (<= (token-length next) len))
+        (do (.add d t)
+            (for [k 1 len] (.remember f (+ i k)))
+            (+= i len)
+            (set! t (.find f i)))
+        (do (.add d (raw/load8 (.data src) i))
+            (inc! i)
+            (set! t next)))
+    (when (= d.count BLOCK)
+      (write-block d from i (if (= i n) 1 0) out)
+      (set! from i)))
+  (when (or (> d.count 0) (= n 0)) (write-block d from n 1 out)))

@@ -1,0 +1,69 @@
+;; codes.lun — the Huffman codes of RFC 1951, a part of compress.lun. The stream has the first bit of a code lowest,
+;; so the codes are stored reversed. `lens` has the length of each code, and 0 for a symbol without one.
+(defstruct Codes [lens Bytes, codes Bytes, count Bytes, next Bytes, fast Bytes, syms Bytes])
+(impl Codes
+  (defn new [n i64] -> Codes
+    (Codes :lens (new-table n) :codes (new-table (* n 4)) :count (new-table 64) :next (new-table 64) :fast (new-table 4096) :syms (new-table (* n 4)))))
+
+(defn- new-table [n i64] -> Bytes (Bytes/zeroed (max n 0)))
+(defn- word [b Bytes, i i64] -> i64 (raw/load32 b.data (* i 4)))
+(defn- set-word [b Bytes, i i64, x i64] (raw/store32 b.data (* i 4) x))
+(defn- add-word [b Bytes, i i64, x i64] -> i64 (def old (word b i)) (set-word b i (+ old x)) old)
+(defn- zero [b Bytes] (raw/fill b.data 0 (.len b)))
+
+(defn- reverse [code i64, n i64] -> i64
+  (var c code) (var r 0)
+  (for [i 0 n] (set! r (bit-or (<< r 1) (bit-and c 1))) (set! c (>> c 1)))
+  r)
+;; Number the codes from their lengths. The result is the room for more codes, in codes of 15 bits, or -1 if there are too many.
+(defn- number-codes [c Codes] -> i64
+  (def lens (.data c.lens)) (def n (.len c.lens))
+  (zero c.count)
+  (for [i 0 n] (ignore (add-word c.count (raw/load8 lens i) 1)))
+  (set-word c.count 0 0)
+  (var left 1) (var code 0)
+  (for [k 1 16]
+    (set! left (- (* left 2) (word c.count k)))
+    (when (< left 0) (return -1))
+    (set! code (<< (+ code (word c.count (- k 1))) 1))
+    (set-word c.next k code))
+  (for [i 0 n]
+    (def k (raw/load8 lens i))
+    (when (> k 0) (set-word c.codes i (reverse (add-word c.next k 1) k))))
+  left)
+
+;; For reading: `fast` gives symbol * 16 + length for the next 10 bits, or 0 if the code is longer. `slow` finds the others,
+;; so a small block never pays for a table of all 15 bits.
+(defn- index-codes [c Codes] -> i64
+  (def left (number-codes c))
+  (when (< left 0) (return left))
+  (zero c.fast)
+  (set-word c.next 0 0)
+  (for [k 1 16] (set-word c.next k (+ (word c.next (- k 1)) (word c.count (- k 1)))))
+  (for [i 0 (.len c.lens)]
+    (def k (raw/load8 (.data c.lens) i))
+    (when (> k 0)
+      (set-word c.syms (add-word c.next k 1) i)
+      (when (<= k 10)
+        (var j (word c.codes i))
+        (while (< j 1024) (set-word c.fast j (+ (* i 16) k)) (+= j (<< 1 k))))))
+  left)
+(defn- slow [c Codes, bits i64] -> i64                     ; as `fast`; 0 if no code starts with these bits
+  (var code 0) (var first 0) (var index 0)
+  (for [k 1 16]
+    (set! code (bit-or (<< code 1) (bit-and (>>> bits (- k 1)) 1)))
+    (def n (word c.count k))
+    (when (< (- code first) n) (return (+ (* (word c.syms (+ index (- code first))) 16) k)))
+    (+= index n)
+    (set! first (<< (+ first n) 1)))
+  0)
+
+(defn- fixed [lit bool] -> Codes
+  (def c (new Codes (if lit 288 32)))
+  (for [i 0 (.len c.lens)]
+    (raw/store8 (.data c.lens) i (cond ((not lit) 5) ((< i 144) 8) ((< i 256) 9) ((< i 280) 7) (else 8))))
+  (ignore (index-codes c))
+  c)
+(def FIXED-LIT (fixed true))
+(def FIXED-DIST (fixed false))
+(def ORDER [16 17 18 0 8 7 9 6 10 5 11 4 12 3 13 2 14 1 15]) ; of the lengths of the codes for lengths
