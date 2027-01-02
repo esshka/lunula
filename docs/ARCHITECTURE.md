@@ -183,7 +183,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; reads that only happen after a test; random loops, and random objects with several names, that must do the same as with LLVM; what a message or a handler sees after a loop that stops |
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
-| `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32 |
+| `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32; readers of lines on files, pipes, a terminal and sockets, and each way around their capability |
 | `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
 | `hot` | edits to a running program |
 | `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |

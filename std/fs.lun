@@ -158,3 +158,25 @@
 (defn set-cwd [path str] -> (Result bool os/Error) :performs [fs/Write]
   (try! (os/no-zero path "cannot go to" path))
   (done (chdir (core/cstr path)) "cannot go to" path))
+
+;; ============================================================================
+;; Lines. Not on wasm32
+;; ============================================================================
+
+(defstruct Reader [fd i64, name str, data Ptr, from i64, end i64, cap i64, own bool]) ; see os/lines.lun
+(defn reader [path str] -> (Result Reader os/Error) :performs [fs/Read]
+  (try! (os/no-zero path "cannot open" path))
+  (while true
+    (def fd (open (core/cstr path) (if-target darwin 16777216 524288))) ; O_CLOEXEC: no program that we start gets it
+    (when (>= fd 0) (return (Ok (Reader fd path (core/mem-alloc os/ROOM) 0 0 os/ROOM true))))
+    (when (!= (os/errno) os/EINTR) (return (Err (os/error (os/errno) (str "cannot open " path)))))))
+(var input (new (Vec Reader) 1))
+(defn stdin [] -> Reader :performs [fs/Read]               ; always the same one: a second buffer would miss what the first one took
+  (when (= (.len input) 0) (.push input (Reader 0 "stdin" (core/mem-alloc os/ROOM) 0 0 os/ROOM false)))
+  (at input 0))
+(impl Reader
+  ;; The next line without its \n or \r\n, or None at the end. It waits only until the line is complete
+  (defn line [self] -> (Result (Option str) os/Error) :performs [fs/Read] (os/next-line self os/LONGEST false))
+  (defn line-max [self, most i64] -> (Result (Option str) os/Error) :performs [fs/Read] (os/next-line self most false))
+  (defn bytes [self, n i64] -> (Result Bytes os/Error) :performs [fs/Read] (os/next-bytes self n false)) ; exactly n, or an error
+  (defn drop [self] :performs [fs/Read] (core/mem-free self.data) (when self.own (close self.fd) (do))))

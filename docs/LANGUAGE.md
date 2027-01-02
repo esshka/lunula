@@ -517,6 +517,44 @@ program, `an argument has a byte 0`).
 
 When `t` goes away, also after an early `return`, and when the program ends or panics, the terminal gets its old mode back.
 
+### Lines
+
+A reader takes its input in blocks and gives it line by line:
+
+```lisp
+(defn count [word str] -> (Result i64 os/Error) :with [fs/Read]
+  (def in (fs/stdin))                                  ; or (try! (fs/reader path)) for a file
+  (var n 0)
+  (while true
+    (match (try! (.line in))
+      ((Some l) (when (str/contains l word) (inc! n)))
+      (None (return (Ok n))))))                        ; the end of the input
+```
+
+| Function | Result | Needs |
+|---|---|---|
+| `(fs/stdin)` | the `fs/Reader` of the input of the program, always the same one | `fs/Read` |
+| `(fs/reader path)` | `(Result fs/Reader os/Error)`: opens a file | `fs/Read` |
+| `(net/reader socket)` | a `net/Reader` for a [connection](#network) | `net/Connect` |
+| `(.line r)` | `(Result (Option str) os/Error)`: the next line, or `None` at the end | as its reader |
+| `(.line-max r n)` | the same for a line of at most `n` bytes. `.line` takes 16777216 | as its reader |
+| `(.bytes r n)` | `(Result Bytes os/Error)`: exactly `n` bytes | as its reader |
+
+- A line ends with `\n` or `\r\n`, and the text does not have this end. A `\r` in any other place stays in the text, also one at the end of
+  the input. The last line needs no `\n`. An empty line is `(Some "")`. A byte 0 is a byte like any other.
+- A line comes as soon as it is complete, also on a terminal, or if the other side of a pipe or a connection stays open. Before the reader waits,
+  it writes what the program printed.
+- A failed read is an `Err`, and never the end. If a line is too long, `e.code` is `os/EMSGSIZE`. If the input ends before `n` bytes, it is `os/ENODATA`. After
+  an `Err`, all bytes that came are still in the reader: the next call starts at the same place, for example with a larger limit.
+- For input from outside, give `.line-max` a small limit: a line without an end then needs little memory.
+- After the end, the next call asks the system again. So it finds what was added to a file.
+- A reader from `fs/reader` closes its file when it goes away. The input stays open, and so does a connection: use `net/close`.
+- The reader takes more than one line from the system. What reads the same input in another way does not see these bytes: `sys/read-line`, `term/keys`,
+  a program that you start, `net/recv`, or a second `net/reader` of the same connection. `sys/read-line` takes no byte too many, but it is slow: one
+  system call for each byte.
+- To wait with `os/poll`, use `r.fd`. First look if `(< r.from r.end)`: then there are bytes that came already.
+- On wasm32, a program that opens or reads with a reader does not compile.
+
 ## Network
 
 `std/net` has blocking sockets: TCP, and Unix sockets, which connect programs on one computer through a file. A socket is a number.
@@ -542,6 +580,7 @@ When `t` goes away, also after an early `return`, and when the program ends or p
 | `(net/send socket s)` | `bool`: false if the peer is gone | `net/Connect` |
 | `(net/recv socket max)` | `Bytes`: what is there, at most `max` bytes; empty at the end of the connection | `net/Connect` |
 | `(net/recv-exact socket n)` | `(Result Bytes str)`: `n` bytes, or an `Err` if the connection ends before | `net/Connect` |
+| `(net/reader socket)` | a reader that gives [lines](#lines) and exact numbers of bytes | `net/Connect` |
 | `(net/close socket)` | nothing | `net/Connect` |
 
 - The host of `net/listen` has no default, because it says who can connect: `"127.0.0.1"` is only programs on this computer, and `"0.0.0.0"`

@@ -21,6 +21,8 @@
 (defn- no-zero [name str, what str, path str] -> (Result bool Error) ; what, path: the text of the error
   (if (sys/has-zero name) (Err (Error EINVAL (str what " " path ": " sys/ZERO))) (Ok true)))
 
+(include "os/lines.lun")
+
 ;; struct pollfd: [descriptor, 4 bytes][events we want, 2][events that came, 2]. The system leaves out a descriptor below 0
 (def READ 1)
 (def WRITE 4)

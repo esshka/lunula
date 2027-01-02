@@ -1,0 +1,58 @@
+;; lines.lun — part of std/os: lines and exact numbers of bytes from a file or a socket, with a buffer.
+;;
+;; fs/Reader and net/Reader are two types, because the type says which capability a read needs. R is one of them, with
+;; the fields fd, name, data, from, end and cap: the bytes from `from` to `end` came already, and nobody took them.
+;; `data` is a Ptr, so that code without a capability cannot look at them.
+(extern (c-read "read") [i32 Ptr i64] -> i64)
+(extern (c-recv "recv") [i32 Ptr i64 i32] -> i64)
+
+(def EMSGSIZE (if-target darwin 40 90))
+(def ENODATA (if-target darwin 96 61))
+(def ROOM 65536)                                           ; bytes that a new reader can hold
+(def LONGEST 16777216)                                     ; so a line without an end does not fill the memory
+
+(defn- (more R) [r R, socket bool] -> (Result bool Error)  ; waits until bytes come; false at the end
+  (core/flush-out)
+  (def n (- r.end r.from))
+  (when (> r.from 0)
+    (raw/copy r.data (raw/add r.data r.from) n)
+    (set! r.from 0)
+    (set! r.end n))
+  (when (= n r.cap)
+    (set! r.data (core/mem-realloc r.data n (* n 2)))
+    (set! r.cap (* n 2)))
+  (def to (raw/add r.data n))
+  (def room (min (- r.cap n) 1073741824))                  ; macOS refuses 2 GB
+  (while true
+    (def k (if socket (c-recv r.fd to room 0) (c-read r.fd to room)))
+    (when (>= k 0) (set! r.end (+ n k)) (return (Ok (> k 0))))
+    (when (!= (errno) EINTR) (return (Err (error (errno) (str "cannot read " r.name)))))))
+
+(defn- (take-line R) [r R, n i64, next i64] -> (Result (Option str) Error)
+  (def s (core/str-from (raw/add r.data r.from) n))
+  (set! r.from next)
+  (Ok (Some s)))
+(defn- (too-long R) [r R, most i64] -> (Result (Option str) Error)
+  (Err (Error EMSGSIZE (str "cannot read a line from " r.name ": it has more than " most " bytes"))))
+(defn- (next-line R) [r R, most i64, socket bool] -> (Result (Option str) Error) ; None at the end
+  (var seen 0)                                             ; bytes without a newline
+  (while true
+    (def end (core/find-byte r.data (+ r.from seen) r.end 10))
+    (def n (- end r.from))
+    (def cut (and (> n 0) (= (raw/load8 r.data (- end 1)) 13))) ; of \r\n, or the \n can still come
+    (def size (if cut (- n 1) n))
+    (when (> size most) (return (too-long r most)))
+    (when (< end r.end) (return (take-line r size (+ end 1))))
+    (unless (try! (more r socket))
+      (return (cond ((= n 0) (Ok None)) ((> n most) (too-long r most)) (else (take-line r n n)))))
+    (set! seen n)))
+
+(defn- (next-bytes R) [r R, n i64, socket bool] -> (Result Bytes Error) ; after an error, all bytes that came are still there
+  (when (< n 0) (return (Err (error EINVAL (str "cannot read " n " bytes from " r.name)))))
+  (while (< (- r.end r.from) n)
+    (unless (try! (more r socket))
+      (return (Err (Error ENODATA (str "cannot read " n " bytes from " r.name ": it ended after " r.end))))))
+  (def out (Bytes/zeroed n))
+  (raw/copy out.data (raw/add r.data r.from) n)
+  (+= r.from n)
+  (Ok out))

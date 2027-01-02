@@ -119,3 +119,12 @@
     (set! (.len b) (+ (.len b) k)))
   (Ok b))
 (defn close [fd i64] :performs [net/Connect] (c-close fd) (do))
+
+;; Lines and exact numbers of bytes from a connection: the same as fs/Reader. It does not close the socket
+(defstruct Reader [fd i64, name str, data Ptr, from i64, end i64, cap i64])
+(defn reader [fd i64] -> Reader :performs [net/Connect] (Reader fd "the connection" (core/mem-alloc os/ROOM) 0 0 os/ROOM))
+(impl Reader
+  (defn line [self] -> (Result (Option str) os/Error) :performs [net/Connect] (os/next-line self os/LONGEST true))
+  (defn line-max [self, most i64] -> (Result (Option str) os/Error) :performs [net/Connect] (os/next-line self most true))
+  (defn bytes [self, n i64] -> (Result Bytes os/Error) :performs [net/Connect] (os/next-bytes self n true))
+  (defn drop [self] (core/mem-free self.data)))

@@ -101,7 +101,8 @@ t_crypto() {
   tests/asan.sh tests/crypto.lun > "$T/ca" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ca"; ok $r "AddressSanitizer: crypto"
   python3 tests/secrets.py; ok $? "random bytes come from the system, or the program stops"
 }
-t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"; }
+t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"
+  python3 tests/lines.py; ok $? "fs/Reader and net/Reader: streams that stay open, and their capabilities"; }
 t_libraries() { python3 tests/library.py; ok $? "functions of a shared library, loaded at the first call"; }
 t_hot() { python3 tests/hot.py; ok $? "hot reload"; }
 t_lsp() { python3 tests/lsp.py; ok $? "lunula lsp: errors, definitions, types and names in an editor"; }

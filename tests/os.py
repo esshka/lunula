@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Folders, programs, waiting and the terminal: tests/os.lun, tests/zero.lun and tests/term.lun, their capabilities, and the errors on wasm32."""
+"""Folders, programs, waiting, lines and the terminal: tests/os.lun, tests/zero.lun, tests/lines.lun and tests/term.lun, their capabilities, and the errors on wasm32."""
 import fcntl, itertools, os, platform, pty, re, select, struct, subprocess, sys, tempfile, termios, time
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + '/..')
 L = os.path.abspath('bin/lunula'); fails = 0
@@ -11,7 +11,7 @@ def check(ok, what, *show):
 own = f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64')
 def programs(d):
     backs = ([{'LUNULA_BACKEND': 'own'}, {'LUNULA_HEAP': 'check'}] if own else []) + [{'LUNULA_BACKEND': 'llvm'}]
-    for name, env in itertools.product(('os', 'zero'), backs):
+    for name, env in itertools.product(('os', 'zero', 'lines'), backs):
         src = os.path.abspath(f'tests/{name}.lun')
         r = subprocess.run([L, 'test', src], cwd=d, stdin=subprocess.DEVNULL, env={**os.environ, **env}, capture_output=True, text=True, errors='replace')
         check(r.returncode == 0 and os.listdir(d) == [], f'tests/{name}.lun with {env}', os.listdir(d), r.stdout[-2000:], r.stderr[-2000:])
@@ -65,7 +65,9 @@ def terminal(d):
     check(re.fullmatch('cannot find the size of the window: .+\nerror: cannot read single keys: .+\n', r.stdout), 'without a terminal', r.stdout)
 
 # one call of each function, and the capability that `lunula audit` must show for it
-CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd', 'same-file "a" "b"')},
+CALLS = {**{f'(ignore (fs/{c}))': 'fs/Read' for c in ('list "a"', 'info "a"', 'link-info "a"', 'read-link "a"', 'cwd', 'same-file "a" "b"', 'reader "a"')},
+         **{f'(ignore (.{c}))': 'fs/Read' for c in ('line (fs/stdin)', 'line-max (fs/stdin) 9', 'bytes (fs/stdin) 9')},
+         **{f'(ignore (.{c}))': 'net/Connect' for c in ('line (net/reader 0)', 'line-max (net/reader 0) 9', 'bytes (net/reader 0) 9')},
          **{f'(ignore (fs/{c}))': 'fs/Write' for c in ('make-folder "a"', 'remove "a"', 'rename "a" "b"', 'link "a" "b"', 'set-cwd "a"', 'write-temp "a" "b" "c"')},
          **{f'(ignore (proc/{c}))': 'sys/Exec' for c in ('start ["a"]', 'run ["a"] ""', 'exec ["a"]')},
          '(ignore (os/poll [0] (new (Vec i64)) 0))': 'fs/Read', '(ignore (term/size))': 'fs/Read', '(ignore (term/keys))': 'fs/Read'}

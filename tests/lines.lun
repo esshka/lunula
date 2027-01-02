@@ -1,0 +1,157 @@
+;; lines.lun — fs/Reader and net/Reader. tests/os.py runs the tests in an empty folder; tests/lines.py runs `main` with pipes and a terminal.
+(extern signal [i32 Ptr] -> Ptr)
+(extern siginterrupt [i32 i32] -> i32)
+(extern setitimer [i32 Ptr Ptr] -> i32)
+
+(defn (must T) [r (Result T os/Error)] -> T (match r ((Ok v) v) ((Err e) (panic e.text))))
+(defn (ok T) [r (Result T str)] -> T (match r ((Ok v) v) ((Err e) (panic e))))
+(defn (text T) [r (Result T os/Error)] -> str (match r ((Ok _) "no error") ((Err e) (str e.code " " e.text))))
+(defn show-line [l (Option str)] -> str (match l ((Some s) (str "<" s ">")) (None "end")))
+(defn next [r fs/Reader] -> str (show-line (must (.line r))))
+(defn open [path str] -> fs/Reader (must (fs/reader path)))
+(defn file [s str] -> fs/Reader (assert (fs/write-text "f" s)) (open "f"))
+(defn x [n i64] -> str (def b (new StringBuilder n)) (dotimes [_ n] (.push-byte b \x)) (.finish b))
+(defn open-files [] -> i64 (.len (must (fs/list "/dev/fd"))))
+
+(defn split [s str] -> (Vec str)                           ; the same as the reader, the simple way
+  (def out (new (Vec str)))
+  (var from 0)
+  (for [i 0 (.len s)]
+    (when (= (at s i) 10)
+      (.push out (str/slice s from (if (and (> i from) (= (at s (- i 1)) 13)) (- i 1) i)))
+      (set! from (+ i 1))))
+  (when (< from (.len s)) (.push out (str/slice s from (.len s))))
+  out)
+(defn same [s str]
+  (def r (file s))
+  (each [want (split s)]
+    (match (must (.line r))
+      ((Some got) (assert (= got want)))
+      (None (panic "the end came too early"))))
+  (assert= (next r) "end") (assert= (next r) "end")
+  (must (fs/remove "f")))
+
+(deftest "lines of a file"
+  (def r (file "a\n\n\r\nb\rc\r\n\r\r\n\0 \0\nlast\r"))
+  (each [want ["<a>" "<>" "<>" "<b\rc>" "<\r>" "<\0 \0>" "<last\r>" "end" "end"]] (assert= (next r) want))
+  (each [s ["" "\n" "\n\n\n" "\r\n" "\r" "a" "a\n" "a\r"]] (same s)))
+
+(deftest "lines at the end of the buffer"
+  (for [n 65530 65541]
+    (each [end ["" "\n" "\r\n" "\nb" "\r\nb\r\n" "\rb" "\r" "\n\n" "\r\n\r\n"]]
+      (same (str (x n) end))
+      (same (str "a\n" (x n) end))))
+  (each [n [131071 131072 131073 1000000]] (same (str (x n) "\n" (x n) "\r\n" (x n)))))
+
+(deftest "random files"
+  (var seed 7)
+  (dotimes [_ 60]
+    (def b (new StringBuilder))
+    (dotimes [_ 60]
+      (set! seed (bit-and (+ (wrap* seed 1103515245) 12345) 2147483647))
+      (def k (>> seed 16))
+      (.push b (cond ((= (% k 5) 0) (x (% k 30000))) ((= (% k 5) 1) "\r\n") ((= (% k 5) 2) "\r") (else (str "b" k "\n")))))
+    (same (.finish b))))
+
+(deftest "a line that is too long stays"
+  (def r (file "12345\r\n123456\n"))
+  (assert= (show-line (must (.line-max r 5))) "<12345>")
+  (def want (str os/EMSGSIZE " cannot read a line from f: it has more than 5 bytes"))
+  (assert= (text (.line-max r 5)) want) (assert= (text (.line-max r 5)) want)
+  (assert= (show-line (must (.line-max r 6))) "<123456>")
+  (assert= (next r) "end")
+  (def q (file "\r\n12\r"))
+  (assert= (show-line (must (.line-max q 0))) "<>")
+  (assert (str/contains (text (.line-max q 2)) "more than 2"))
+  (assert= (next q) "<12\r>")
+  (assert (str/contains (text (.line-max (file "a") -1)) "more than -1"))
+  (def zero (open "/dev/zero"))                            ; has no newline and no end
+  (assert (str/contains (text (.line zero)) "more than 16777216 bytes"))
+  (assert (< zero.cap 40000000)))
+
+(deftest "exactly n bytes"
+  (def r (file (str "head\n12345" (x 200000) "\ntail")))
+  (assert= (next r) "<head>")
+  (assert= (.to-str (must (.bytes r 5))) "12345")
+  (assert= (.len (must (.bytes r 0))) 0)
+  (assert (= (.to-str (must (.bytes r 200000))) (x 200000)))
+  (assert= (next r) "<>")
+  (assert= (text (.bytes r 5)) (str os/ENODATA " cannot read 5 bytes from f: it ended after 4"))
+  (assert= (text (.bytes r 1000000000000)) (str os/ENODATA " cannot read 1000000000000 bytes from f: it ended after 4"))
+  (assert= (text (.bytes r -1)) "22 cannot read -1 bytes from f: Invalid argument")
+  (assert= (next r) "<tail>"))                             ; an error takes nothing
+
+(deftest "errors are not the end"
+  (assert= (text (fs/reader "gone")) "2 cannot open gone: No such file or directory")
+  (assert= (text (fs/reader "a\0b")) (str "22 cannot open a\0b: the name has a byte 0"))
+  (def d (open "."))
+  (assert= (text (.line d)) "21 cannot read .: Is a directory")
+  (assert= (text (.bytes d 1)) "21 cannot read .: Is a directory")
+  (assert= (next (fs/stdin)) "end"))                       ; tests/os.py gives /dev/null
+
+(deftest "a file that is removed, and one that grows"
+  (def r (file "a\nb\n"))
+  (must (fs/remove "f"))
+  (assert= (next r) "<a>") (assert= (next r) "<b>") (assert= (next r) "end")
+  (def q (file "a\n"))
+  (assert= (next q) "<a>") (assert= (next q) "end")
+  (assert= (sys/exec "echo b >> f") 0)
+  (assert= (next q) "<b>"))
+
+(deftest "a reader closes its file one time, and a program that we start does not get it"
+  (must (fs/remove "f"))
+  (def before (open-files))
+  (dotimes [_ 20] (next (open "/dev/null")) (ignore (fs/reader "gone")))
+  (assert= (open-files) before)
+  (def r (open "/dev/zero")) (def same-one r)
+  (assert= (open-files) (+ before 1))
+  (assert= (.out (must (proc/run ["sh" "-c" (str "(: <&" r.fd ") 2> /dev/null && echo open; echo end")] ""))) "end\n")
+  (take r)
+  (assert= (.len (must (.bytes same-one 3))) 3)            ; it has one more owner
+  (take same-one)
+  (assert= (open-files) before)
+  (def in (fs/stdin)) (take in)
+  (assert= (next (fs/stdin)) "end")                        ; still open
+  (assert= (open-files) before))
+
+(deftest "lines of a socket"
+  (def server (ok (net/listen "127.0.0.1" 0)))
+  (def client (net/connect "127.0.0.1" (.or-else (net/port server) 0)))
+  (def peer (ok (net/accept server)))
+  (def r (net/reader peer))
+  (net/send client "GET / HTTP/1.1\r\nLength: 5\r\n\r\nhel")
+  (each [want ["<GET / HTTP/1.1>" "<Length: 5>" "<>"]] (assert= (show-line (must (.line-max r 100))) want))
+  (net/send client "loGET")
+  (assert= (.to-str (must (.bytes r 5))) "hello")
+  (net/send client (str (x 200000) "\n"))
+  (assert (str/contains (text (.line-max r 100)) "from the connection: it has more than 100 bytes"))
+  (assert= (.len (.or-else (must (.line r)) "")) 200003)
+  (net/send client "rest")
+  (net/close client)
+  (assert= (text (.bytes r 5)) (str os/ENODATA " cannot read 5 bytes from the connection: it ended after 4"))
+  (assert= (show-line (must (.line r))) "<rest>")
+  (assert= (show-line (must (.line r))) "end")
+  (take r)
+  (assert (net/send server "") "the reader does not close the socket")
+  (net/close peer) (net/close server)
+  (assert= (text (.line (net/reader peer))) "9 cannot read the connection: Bad file descriptor")
+  (def f (open "/dev/null"))                               ; net/Connect does not read files
+  (assert (str/contains (text (.line (net/reader f.fd))) "ocket operation on non-socket")))
+
+(defn on-alarm [])
+(defn alarms []                                            ; 100 signals in a second, each of which stops a system call that waits
+  (def f on-alarm)
+  (signal 14 (raw/load Ptr (as Ptr f) 0))
+  (siginterrupt 14 1)
+  (def t (Bytes/zeroed 32))
+  (raw/store t.data 8 10000) (raw/store t.data 24 10000)
+  (setitimer 0 t.data (raw/null)) (do))
+(defn main []
+  (when (= (sys/arg 1) "alarms") (alarms))
+  (print "ready ")
+  (def count (str/to-i64 (sys/arg 2)))
+  (when (> count 0) (println (.len (must (.bytes (fs/stdin) count)))))
+  (while true
+    (match (.line (fs/stdin))                              ; each call gives the same reader
+      ((Ok l) (println (show-line l)) (unless (.some? l) (return)))
+      ((Err e) (println e) (return)))))

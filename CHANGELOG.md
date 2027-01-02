@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- A reader gives the lines of the input, a file or a connection, and takes them from the system in blocks: `(fs/stdin)`, `(fs/reader path)` and
+  `(net/reader socket)`, each with `.line`, `.line-max` and `.bytes`. A filter that reads 300,000 lines with 3.3 MB needs about 100 times fewer
+  instructions than with `sys/read-line`, which does one system call for each byte and does not change. See [Lines](docs/LANGUAGE.md#lines).
+
 ## [0.7.1] - 2027-01-02
 
 This version repairs a wrong proof, and errors of the code generator for ARM64 that could crash a program or give a wrong result. **Build your programs again with it.**
