@@ -11,7 +11,7 @@
   (unless (str/contains s part) (panic (str "`" s "` does not contain `" part "`"))))
 (defn local [] -> i64 (ok (net/listen "127.0.0.1" 0)))
 (defn port-of [fd i64] -> i64 (.or-else (net/port fd) -1))
-(defn free-path [] -> str (str "/tmp/lunula-socket-" (sys/pid)))
+(defn free-path [] -> str (str (if-target windows "tmp/" "/tmp/") "lunula-socket-" (sys/pid)))
 
 ;; a message is four digits with its length, and its text
 (defn say [fd i64, s str] -> bool
@@ -22,7 +22,7 @@
   (Ok (.to-str (try! (net/recv-exact fd n)))))
 
 (deftest "if-target knows the system"                     ; std/net takes its constants from it
-  (assert (str/starts-with (sys/host) (if-target darwin "darwin" (if-target linux "linux" "neither"))))
+  (assert (str/starts-with (sys/host) (if-target darwin "darwin" (if-target linux "linux" (if-target windows "windows" "neither")))))
   (assert= (if-target native 1 2) 1))
 
 (deftest "port 0 gives a free port"
@@ -33,7 +33,7 @@
 (deftest "a program that we start does not keep our sockets"
   (def server (local)) (def port (port-of server))
   (def client (net/connect "127.0.0.1" port)) (def peer (ok (net/accept server)))
-  (match (proc/start ["sleep" "20"])
+  (match (proc/start (if-target windows ["ping.exe" "-n" "21" "127.0.0.1"] ["sleep" "20"]))
     ((Err e) (panic e.text))
     ((Ok _p)
      (net/close peer) (net/close server)
@@ -107,7 +107,7 @@
 (defn first-line [r fs/Reader] -> str
   (match (.line r) ((Ok l) (.or-else l "end")) ((Err e) e.text)))
 (deftest "close takes only sockets"                        ; a file whose number goes to a connection would read from the network
-  (def path (fs/write-temp "/tmp/lunula-file-" "" "from the file\n"))
+  (def path (fs/write-temp (if-target windows "tmp/lunula-file-" "/tmp/lunula-file-") "" "from the file\n"))
   (assert (!= path ""))
   (def r (match (fs/reader path) ((Ok r) r) ((Err e) (panic e.text))))
   (def server (local))
@@ -151,7 +151,9 @@
   (assert (send-until-gone peer))
   (net/close peer) (net/close server)
   (has (why (net/connect-unix path)) "Connection refused")
-  (sys/exec (str "rm " path)) (do))
+  (assert (.ok? (fs/remove path)))
+  (has (why (net/connect-unix path)) (str "cannot connect to " path ": No such file"))
+  (has (why (net/connect-unix (str path "/missing"))) "No such file"))
 
 (defn long-path [n i64] -> str
   (def sb (new StringBuilder))
@@ -163,7 +165,7 @@
   (def longest (long-path room))
   (net/close (ok (net/listen-unix longest)))
   (assert (fs/exists longest))
-  (sys/exec (str "rm " longest))
+  (assert (.ok? (fs/remove longest)))
   (has (why (net/listen-unix (long-path (+ room 1)))) (str "has 1 to " room " bytes"))
   (has (why (net/listen-unix "")) "a socket path has")
   (def b (Bytes/from-str "/tmp/a b"))
@@ -180,7 +182,7 @@
     (inc! served)
     (when (= text "stop") (println served " clients") (return))))
 (defn ask [to str, text str] -> str :with [net/Connect]
-  (def c (if (str/starts-with to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to))))
+  (def c (if (str/contains to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to))))
   (say c text)
   (def answer (.or-else (hear c) "no answer"))
   (net/close c)
@@ -193,6 +195,6 @@
           (core/flush-out)                                 ; tests/net.py waits for this line
           (serve fd))
       (do (println (ask to "hello"))
-          (net/close (if (str/starts-with to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to)))) ; says nothing
+          (net/close (if (str/contains to "/") (ok (net/connect-unix to)) (net/connect "127.0.0.1" (str/to-i64 to)))) ; says nothing
           (println (ask to (long-path 9000)))
           (println (ask to "stop")))))

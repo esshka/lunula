@@ -24,7 +24,7 @@
   (def to (raw/add r.data n))
   (def room (min (- r.cap n) 1073741824))                  ; macOS refuses 2 GB
   (while true
-    (def k (if socket (c-recv r.fd to room 0) (c-read r.fd to room)))
+    (def k (if socket (if-target windows (net/receive r.fd to room) (c-recv r.fd to room 0)) (if-target windows (win/_read r.fd to room) (c-read r.fd to room))))
     (when (>= k 0) (set! r.end (+ n k)) (return (Ok (> k 0))))
     (when (!= (errno) EINTR) (return (Err (error (errno) (str "cannot read " r.name)))))))
 

@@ -7,6 +7,8 @@ on:
 permissions:
   contents: read
 jobs:
+  windows:
+    uses: ./.github/workflows/windows.yml
   build:
     strategy:
       matrix:
@@ -28,12 +30,12 @@ jobs:
       - run: make dist
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.os }}
+          name: release-${{ matrix.os }}
           path: build/lunula-*.tar.gz*
           if-no-files-found: error
   publish:
     if: github.ref_type == 'tag'
-    needs: build
+    needs: [build, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -41,6 +43,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
       - name: Make a draft release with the notes from CHANGELOG.md

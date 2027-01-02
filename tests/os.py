@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Folders, programs, waiting, lines and the terminal: tests/os.lun, tests/zero.lun, tests/lines.lun and tests/term.lun, their capabilities, and the errors on wasm32."""
-import fcntl, itertools, os, platform, pty, re, select, struct, subprocess, sys, tempfile, termios, time
+import fcntl, itertools, os, pty, re, select, struct, subprocess, sys, tempfile, termios, time
+from native import OWN as own
 os.chdir(os.path.dirname(os.path.abspath(__file__)) + '/..')
 L = os.path.abspath('bin/lunula'); fails = 0
 
@@ -8,7 +9,6 @@ def check(ok, what, *show):
     global fails
     if not ok: fails += 1; print('  FAIL', what, *show)
 
-own = f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64')
 def programs(d):
     backs = ([{'LUNULA_BACKEND': 'own'}, {'LUNULA_HEAP': 'check'}] if own else []) + [{'LUNULA_BACKEND': 'llvm'}]
     for name, env in itertools.product(('os', 'zero', 'lines'), backs):

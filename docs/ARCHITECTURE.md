@@ -36,7 +36,9 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 13 | `opt.lun` and the files in [The optimizer](#the-optimizer) | faster MIR |
 | 14 | `regs.lun` | a register or a stack slot for each value |
 | 14 | `arm64.lun`, `arm64-gen.lun`, `arm64-vec.lun` | ARM64 instructions; MIR to these instructions |
-| 15 | `macho.lun`, `elf.lun`, `sha256.lun` | program files and shared libraries for macOS and Linux, and the signature |
+| 14 | `x64.lun`, `x64-abi.lun`, `x64-gen.lun`, `x64-vec.lun` | [x86-64 instructions, calls and relocations](X64.md) |
+| 15 | `macho.lun`, `elf.lun`, `standalone.lun`, `arm64-linux.lun`, `x64-linux.lun`, `sha256.lun` | program files and shared libraries for macOS and Linux, and the signature |
+| 15 | `pe.lun`, `windows.lun` | Windows executables, hot DLLs and native driver commands |
 | 13 | `llvm.lun` | or LLVM IR from MIR, for `clang` |
 | 11 | `wasm.lun`, `wasm-release.lun` | or a WebAssembly module, with no other tool |
 
@@ -46,11 +48,12 @@ Macros expand during step 6, when the checker finds one. Generic functions are c
 Output starts at `main` and follows calls, so unused code costs nothing.
 
 **MIR is the border.** The passes before it know no target. The code generators after it know no Lunula: they read MIR and
-symbols, never the typed AST. So LLVM is only one generator of two, and a new processor needs no change in the front end.
+symbols, never the typed AST. So LLVM is one of the generators, and a new processor needs no change in the front end.
 `wasm.lun` is older and still reads the typed AST. `lunula build --emit-mir f.lun` shows the MIR of a program, and
 `--emit-mir-opt` the same after the optimizer.
 
-`LUNULA_BACKEND` is `own` or `llvm`. Without it, our own generator makes all native programs on ARM64, and LLVM on x86-64.
+`LUNULA_BACKEND` is `own` or `llvm`. The default is `own` on macOS and Linux ARM64 and on Linux and Windows x86-64.
+Only the built-in generator supports Windows and cross-compilation.
 
 ## Memory
 
@@ -153,7 +156,9 @@ compiler/*.lun --stage 0--> stage 1 = bin/lunula
 compiler/*.lun --stage 1--> stage 2, must be equal to stage 1 byte for byte
 ```
 
-This is on ARM64. Elsewhere, stages 1 and 2 are LLVM IR, and `clang` makes `bin/lunula` from the first.
+This is on macOS ARM64 and Linux ARM64 and x86-64. On other Unix hosts, stages 1 and 2 are LLVM IR, and `clang` makes `bin/lunula` from the first.
+For Windows, `tests/windows.py cross` runs on macOS. The Windows job uses that PE compiler to rebuild itself,
+the watch runner and the first example. It compares all three files byte for byte with the cross-build.
 
 If the last step says that the stages differ, the output depends on something that is not the source,
 or stage 0 and stage 1 compile the same code in different ways.
@@ -169,6 +174,8 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `runner` | `lunula test` with folders and failures; a build never writes over a file that it reads; each option, file and folder on the command line counts, or there is an error |
 | `calls` | the calls that a program shows when it stops: closures, handlers, tests, hot builds, deep recursion |
 | `errors` | each code has a section in `ERRORS.md`, and the programs there do what the page says |
+| `standalone` | Linux ELF headers, startup, output, system calls and automatic dynamic linking |
+| `pe` | Windows executables and hot DLLs, including imports, exports, relocations and reproducibility |
 | `wasm` | native and wasm print the same; exports work |
 | `web` | the compiler as wasm makes the same bytes as the native one; its console; each program of the tutorial, here and natively |
 | `asan` | no memory error under AddressSanitizer |
@@ -181,7 +188,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `soundness` | programs that must be refused, must stop, or must print an exact result |
 | `effects` | generators, early exit, state, tasks and nested handlers, with both native backends |
 | `derive` | what `std/derive` writes, with each target; what it must refuse; `fields` in macros |
-| `arm64` | each instruction form against a table that `clang` made |
+| `arm64`, `x64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
 | `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; reads that only happen after a test; tests of one value that become one test; random loops, and random objects with several names, that must do the same as with LLVM; what a message or a handler sees after a loop that stops |
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |

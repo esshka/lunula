@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
 """Hot reload under `lunula watch`: edits a running program and checks what it prints."""
-import os, re, signal, subprocess, sys, tempfile, threading, time
+import os, shutil, re, signal, subprocess, sys, tempfile, threading, time
 D = os.environ['TMPDIR'] = tempfile.mkdtemp(); fails = 0; lat = []
 
 class App:
     def __init__(s, name, src, extra={}, opts=()):
         s.p = f'{D}/{name}.lun'; s.w(src)
         for f, t in extra.items(): open(f'{D}/{f}', 'w').write(t)
-        s.out = []; s.pr = subprocess.Popen(['bin/lunula', 'watch', *opts, s.p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, preexec_fn=os.setsid)
+        s.out = []; s.pr = subprocess.Popen(['bin/lunula', 'watch', *opts, s.p], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **({} if os.name == 'nt' else {'start_new_session': True}))
         threading.Thread(target=lambda: [s.out.append((time.time(), l.rstrip())) for l in s.pr.stdout], daemon=True).start()
     def w(s, src, f=None): s.t = time.time(); open(f or s.p, 'w').write(src) # in this order: on a busy computer, the new version can be live before the next line
     def want(s, pat, since=None, t=6):
         """first matching line after the last edit; reports it"""
-        global fails; t0 = s.t if since is None else since; end = time.time() + t
+        global fails
+        if os.name == 'nt': t *= 4
+        t0 = s.t if since is None else since; end = time.time() + t
         while time.time() < end:
             for a, l in list(s.out):
                 if a >= t0 and re.search(pat, l): s.at = a; return l
@@ -23,7 +25,12 @@ class App:
         m = re.search(r'\((\d+) ms', l)
         if m: lat.append(int(m.group(1)))
         s.t = s.at if l else s.t; return s.want(pat)
-    def stop(s): os.killpg(s.pr.pid, signal.SIGKILL)
+    def stop(s):
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/T', '/F', '/PID', str(s.pr.pid)], check=True, stdout=subprocess.DEVNULL)
+        else:
+            os.killpg(s.pr.pid, signal.SIGKILL)
+        s.pr.wait(10)
 
 def case(n):
     print('case:', n)
@@ -80,10 +87,14 @@ HOOK = '''(defstruct C [n i64, k i64])
 (defn f [c C, v (Vec i64)] (while true (+= c.n 1) (when (> c.n 50) (panic "x"))))
 (defn main [] (println "start"))
 '''
-h = App('h', HOOK + '''(extern __cxa_atexit [Ptr Ptr Ptr] -> i32)
+register = """(extern _onexit [Ptr] -> Ptr)
+(defn at-end [] -> i64 (println "end n=" all.n) (core/flush-out) 0)
+(defn start [] (_onexit (raw/callback at-end [] -> i32)) (do))
+""" if os.name == 'nt' else '''(extern __cxa_atexit [Ptr Ptr Ptr] -> i32)
 (defn at-end [p Ptr] (println "end n=" all.n) (core/flush-out))
 (defn start [] (__cxa_atexit (raw/callback at-end [Ptr]) (raw/null) (raw/null)) (do))
-(defn tick [] -> i64 (when (= tk 0) (start)) (inc! tk) (println "v1") 1)
+'''
+h = App('h', HOOK + register + '''(defn tick [] -> i64 (when (= tk 0) (start)) (inc! tk) (println "v1") 1)
 '''); h.want('^v1')
 h.w(HOOK + '(defn tick [] -> i64 (inc! tk) (println "v2") (f all [1 2 3]) 1)\n'); h.want('^end n=51$'); h.stop()
 
@@ -139,6 +150,6 @@ case('--checked-arith holds for each new version')
 CHK = '(var n 9223372036854775806) (defn main [] (println "start")) (defn tick [] (println "n " (- n 1)) (sys/sleep-ms 50))'
 e = App('e', CHK, opts=['--checked-arith']); e.want('^n 9223372036854775805')
 e.w(CHK.replace('(- n 1)', '(do (inc! n) n)')); e.want(r'^n 9223372036854775807'); e.want(r'the result of 9223372036854775807 \+ 1 does not fit in i64'); e.want('waiting for a change'); e.stop()
-subprocess.run(f'rm -rf {D}', shell=True)
+shutil.rmtree(D)
 print(f'hot reload: {fails} failed, median {sorted(lat)[len(lat)//2]} ms from save seen to live')
 sys.exit(fails != 0)

@@ -84,6 +84,31 @@ A `Result` that nobody uses is an error, because a failure would be lost: use `m
 - A second file, a folder in place of a file, and a file that cannot be read are errors with status 1. An empty file is a correct program.
 - The source can come from a pipe: `cat f.lun | lunula check /dev/stdin`.
 
+## Linux executables
+
+On Linux ARM64 and x86-64, `lunula build` automatically makes a standalone executable when our own generator can supply every
+runtime function used after optimization. For example, `lunula build examples/hello.lun -o hello` makes a file that
+runs in an empty container of the same architecture. It has no dynamic loader or shared library dependencies.
+
+This works for integer calculations, printing strings and integers, command-line arguments and containers such as
+`Vec` and `Map`. The executable uses Linux system calls for memory, output, random bytes and exit. A call to a user
+`extern`, networking, formatting a floating-point number or another operation that needs a library automatically
+keeps dynamic linking. Shared libraries for `watch`, the diagnostic heaps, LLVM builds, macOS and Windows keep their usual runtime.
+
+Standalone programs pool allocations from 513 bytes through 16 KiB in 64 KiB pages.
+A size class keeps at most one empty page for reuse. Linux can reclaim the other empty pages.
+Larger allocations use separate mappings. Copies between overlapping ranges preserve the original source bytes.
+
+For a new buffer of at least 2 MiB, Lunula asks Linux for transparent huge pages with `MADV_HUGEPAGE`.
+Linux decides whether to provide them. A failed hint does not fail the allocation.
+Set `LUNULA_HUGEPAGES=0` when running the program to skip these requests.
+
+Standalone executables request huge pages for the whole mapping. Growing an existing mapping past 2 MiB
+does not trigger a new hint until its size reaches 128 MiB. Doubling a buffer can leave half its capacity
+unused, and a huge page can raise peak memory use when the program touches only part of it.
+With libc, including LLVM builds, only complete pages inside a fresh allocation
+get the hint. Lunula skips libc resizes because splitting a mapping can force a copy on the next resize.
+
 ## Lint
 
 `lunula lint a.lun src/` reads the files and the `.lun` files under each folder, following `include` in the same module.
@@ -279,7 +304,7 @@ f.lun:1:39: index 7 is out of bounds for length 3
 - Functions that are inlined can hide a call too: if a function calls itself, the optimizer can copy it into itself and make a loop of it.
   Other inlined functions are still on the list.
 - Under `lunula watch`, the list ends where an older version of the program called the new one.
-- The list needs our own code generator. Programs that go through LLVM (always on x86-64) and wasm modules show only the first line.
+- The list needs our own code generator. Programs that go through LLVM and wasm modules show only the first line.
 
 ## Overflow
 
@@ -503,7 +528,7 @@ object or an array inside it, `(json/parse (.get-json doc "tags"))` makes a docu
 `(str/to-f64 s)` gives the `f64` that is closest to the decimal number at the start of `s`, natively and on wasm32. So do `std/json` and the numbers in a program.
 White space in front, a sign, `.5`, `5.` and `1e3` are allowed, and the text after the number is ignored: `"1.5 kg"` is 1.5, and `"1e"` is 1.0. `inf`, `infinity`
 and `nan` are numbers too, in any case of the letters. Without a number the result is 0.0. A number that is too large gives `inf`. Do not use hexadecimal
-numbers such as `0x10` or `nan(7)`: native programs read them as C does, and wasm32 does not.
+numbers such as `0x10` or `nan(7)`: macOS and Linux use the C parser for these extensions. Windows uses the same decimal parser as wasm32.
 
 ### Command line arguments
 
@@ -710,10 +735,42 @@ All texts, keys and results are `Bytes`. `enc/hex` and `enc/base64-encode` turn 
 - **SHA-1 and MD5 are not safe.** Anybody can make two texts with the same result. They are here only for old protocols and
   file formats that need them, for example the handshake of WebSocket. Never use them for a signature, a password or a check against an attacker.
 
+## Windows x86-64
+
+`lunula build --target windows-x86_64 examples/hello.lun` writes `hello.exe` on any supported host.
+On Windows, `build` selects this target by default. The native generator and PE linker run inside Lunula.
+Neither needs a Windows SDK, an import library or an external linker. Use `-o` to supply the full output name.
+`run`, `test` and `watch` run on the host system. DLLs built with `--hot` export `lunula_hot` for the watch runner.
+
+`sys/host` gives `"windows-x86_64"`. Arguments, environment variables and paths use UTF-8 in Lunula.
+Files and standard streams use binary mode, so a newline stays one byte. `fs/real-path` uses forward slashes.
+Creating a symbolic link needs Developer Mode or the Windows privilege for symbolic links.
+`time/now-ns` uses the performance counter. `sys/child-max-rss` reports the peak working set in KiB.
+`sys/exec` runs a command through cmd.exe. Use `proc/exec` or `proc/start` for an argument list.
+Windows resolves a bare program name with the `.exe` extension. It passes the executable path separately from
+the quoted arguments. Only `.exe` and `.com` images are accepted, including after resolving a link.
+Batch files (`.cmd` and `.bat`) are refused. Both `.stop` and `.kill` terminate the child on Windows.
+File operations translate system errors to C error numbers, including 2 for a missing path,
+13 for denied access and 17 for an existing file. An unrecognized error becomes 5 (I/O error).
+
+`term/size` reports the visible console window. `term/keys` reads Unicode input and common navigation keys,
+including modified arrows, and restores the input mode on normal exit or panic. A redirected input
+stream has no console mode. Use `fs/stdin` for pipes. Console key events do not cover every terminal escape sequence.
+
+Native Windows code has no structured exception unwind tables. Keep exceptions inside their originating
+runtime and return errors across callbacks. Effects switch to library-managed stacks with a protected edge.
+These stacks have a fixed size and the Windows thread's stack bounds do not follow the switch.
+Avoid foreign calls that rely on those bounds or unwind through a suspended fiber.
+
+`net` uses Winsock for TCP and local AF_UNIX sockets. When a local connection fails, `net/connect-unix` distinguishes
+a missing socket path from a socket whose listener has closed. A socket number belongs to the library and is distinct
+from a file descriptor. On Windows `os/poll` currently accepts sockets only. Local socket paths may contain
+up to 107 UTF-8 bytes. `watch` uses a separate DLL for each edit, so existing closures can still call old code.
+
 ## Files, programs and the terminal
 
 These functions give a `Result` with an `os/Error`: `e.code` is the number of the C library, and `(str e)` a text such as
-`cannot list x: No such file or directory`. A function without a value gives `(Ok true)`. They work on macOS and Linux. On wasm32, a
+`cannot list x: No such file or directory`. A function without a value gives `(Ok true)`. They work on macOS, Linux and Windows. On wasm32, a
 program that uses one does not compile.
 
 A path, host, variable, command or program argument with a byte 0 is refused, because C would end it there and open something else: the function
@@ -881,7 +938,7 @@ Without a library name, `extern` finds only functions of the C library. `:from` 
 (defn main [] (println (sys/from-c (sqlite-version))))
 ```
 
-- `"libsqlite3"` is the file `libsqlite3.dylib` on macOS and `libsqlite3.so` on Linux. A name with a dot or a slash is used as it is:
+- `"libsqlite3"` is the file `libsqlite3.dylib` on macOS, `libsqlite3.so` on Linux and `libsqlite3.dll` on Windows. A name with a dot or a slash is used as it is:
   `"libsqlite3.so.0"`, `"./build/libmine.dylib"`. The system looks for the file as `dlopen` does.
 - The program loads the library at the first call of a function from it, not when it starts. So a program runs on a system without the
   library if it does not call it. For a different file on each system, write two `extern`s and select one with `(sys/host)`.
@@ -925,6 +982,24 @@ ones of C, as in an `extern`:
   argument, and on x86-64 it also changes the stack of its caller.
 - wasm32 has no C: there, `raw/callback` is a compile error. Export a public function for the host.
 
+### Native builds
+
+`lunula build program.lun -o program` selects the host by default. On Linux x86-64 and ARM64,
+macOS ARM64 and [Windows x86-64](#windows-x86-64), Lunula writes the executable itself. The same generator builds the shared
+libraries for `lunula watch`. Native builds need no assembler, linker or C compiler after bootstrap.
+With an empty `PATH`, the CLI still uses standard system utilities for file operations such as
+formatting and temporary directory cleanup. Programs launched with `run` inherit the caller's `PATH`.
+
+`lunula build --target linux-x86_64 program.lun -o program` also works from another host.
+It selects the `native` and `linux` branches of `if-target` and writes a position-independent
+ELF for the System V ABI with SSE2. The same [standalone rules](#linux-executables) apply.
+For dynamically linked programs the target machine supplies the glibc loader at
+`/lib64/ld-linux-x86-64.so.2`, libc, libm and libdl. Use `--target native` for the host.
+
+Set `LUNULA_BACKEND=llvm` to compare host builds through clang on macOS or Linux, or `LUNULA_BACKEND=own` to
+require the built-in backend. Windows requires the built-in backend. An unsupported host otherwise uses LLVM. Cross builds through LLVM
+are refused. `--arch native` affects LLVM builds only.
+
 ### WebAssembly
 
 With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s
@@ -934,7 +1009,7 @@ uses a `Map` or `std/lisp`, and each `extern` that it calls. `lunula_random` tak
 memory of the module. If it gives the same number two times, the module stops. There is no weaker source. A failure prints its message and then traps. Floats print with up to 9 decimals.
 `web/host.js` is a ready browser host, and `web/app.html` is a page for it.
 
-`(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin` and `linux` name
+`(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin`, `linux` and `windows` name
 the system of a native build.
 
 The functions of `fs` and `sys` that are not in the table of [files and programs](#files-programs-and-the-terminal), and all of `net`, call C

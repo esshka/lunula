@@ -1,0 +1,29 @@
+;; Alternating arities make even a small stack leak observable.
+(defn short [n i64, s i64] -> i64
+  (if (= n 0) s (become (longer (- n 1) s 1 2 3 4 5 6 7 8 9))))
+(defn longer [n i64, s i64, a i64, b i64, c i64, d i64, e i64, f i64, g i64, h i64, j i64] -> i64
+  (become (short n (+ s a b c d e f g h j))))
+
+(defn limits [n i64]
+  (def z (- n 1))
+  (assert= (raw/ctz z) 64)
+  (def min (<< n 63))
+  (assert= (/ min (- n)) min)
+  (assert= (% min (- n)) 0)
+  (def nan (raw/bits-f64 (+ 0x7FF8000000000000 n)))
+  (assert (!= nan 0.0))
+  (assert (not (or (= nan 0.0) (<= nan 1.0) (> nan -1.0) (< nan 1.0) (>= nan -1.0))))
+  (assert= (as i64 nan) 0)
+  (def big (* (as f64 n) 1.0e300))
+  (assert= (as i64 big) 9223372036854775807)
+  (assert= (as i64 (- big)) min)
+  (def small (* (as f64 n) -0.25))
+  (assert= (raw/f64-bits (raw/ceil small)) min)
+  (assert= (raw/f64-bits (raw/trunc small)) min)
+  (assert= (raw/floor small) -1.0)
+  (assert= (raw/ceil big) big))
+
+(defn main []
+  (limits (sys/argc))
+  (println (if-target linux "Linux" "other") " " (if-target native "native" "other"))
+  (println (short 200000 0)))

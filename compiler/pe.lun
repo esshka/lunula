@@ -1,0 +1,175 @@
+;; pe.lun — PE32+ console programs and hot libraries. File offsets equal RVAs throughout.
+;; All calls and address loads are RIP-relative. Only pointers in data need base relocations.
+
+(def PE-PAGE 4096)
+(def PE-BASE 0x140000000)
+(defn pe-dll [s str] -> str
+  (cond ((or (= s "socket") (= s "setsockopt") (= s "getsockopt") (= s "getsockname") (= s "bind") (= s "listen")
+             (= s "accept") (= s "connect") (= s "send") (= s "recv") (= s "closesocket") (= s "getaddrinfo") (= s "freeaddrinfo")
+             (str/starts-with s "WSA")) "ws2_32.dll")
+        ((= s "BCryptGenRandom") "bcrypt.dll")
+        ((and (> (str/len s) 0) (>= (str/byte-at s 0) 65) (<= (str/byte-at s 0) 90)) "kernel32.dll")
+        (else "msvcrt.dll")))
+
+(defn pe-zeros [b Bytes, n i64] (for [i 0 n] (.push b 0)))
+(defn pe-string [s str] -> i64
+  (def here (.len mo))
+  (text mo s) (.push mo 0)
+  here)
+
+;; An import has a jump in .text and a slot in the import address table. Group slots by DLL.
+(defn pe-imports [libs (Vec str), imps (Vec i64), table i64] -> i64
+  (pad-to mo 8)
+  (def lookup (.len mo))
+  (def size (* 8 (+ (.len imps) (.len libs))))
+  (pe-zeros mo (* size 2))
+  (var slot lookup)
+  (for [k 0 (.len libs)]
+    (def dll (at libs k))
+    (def d (+ table (* k 20)))
+    (patch mo d slot 4)
+    (patch mo (+ d 12) (pe-string dll) 4)
+    (patch mo (+ d 16) (+ slot size) 4)
+    (for [i 0 (.len imps)]
+      (def s (at imps i))
+      (def name (.name (at m-syms s)))
+      (when (= (pe-dll name) dll)
+        (pad-to mo 2)
+        (patch mo slot (.len mo) 8)
+        (patch mo (+ slot size) (.len mo) 8)
+        (put-n mo 0 2) (pe-string name)
+        (def jump (at y-at s))
+        (patch mo (+ jump 2) (- (+ slot size) (+ jump 6)) 4)
+        (+= slot 8)))
+    (+= slot 8))
+  (+ lookup size))
+
+;; One named data export, lunula_hot. The runner initializes the module after loading it.
+(defn pe-export [s i64]
+  (def d (.len mo))
+  (pe-zeros mo 50)
+  (patch mo (+ d 12) (pe-string "lunula.dll") 4)
+  (for [i 0 3] (patch mo (+ d (+ 16 (* i 4))) 1 4))
+  (patch mo (+ d 28) (+ d 40) 4)
+  (patch mo (+ d 32) (+ d 44) 4)
+  (patch mo (+ d 36) (+ d 48) 4)
+  (patch mo (+ d 40) (at y-at s) 4)
+  (patch mo (+ d 44) (pe-string (.name (at m-syms s))) 4))
+
+(defn pe-rva [s i64] -> i64
+  (def a (at y-at s))
+  (when (< a 0) (eprintln "lunula: missing PE symbol " (.name (at m-syms s))) (sys/exit 1))
+  a)
+
+(defn pe-relocs []
+  (var i 0)
+  (while (< i (.len fx-at))
+    (def block (.len mo))
+    (def page (bit-and (at fx-at i) -4096))
+    (u32 mo page) (u32 mo 0)
+    (while (and (< i (.len fx-at)) (< (at fx-at i) (+ page PE-PAGE)))
+      (def a (at fx-at i))
+      (patch mo a (+ PE-BASE (pe-rva (at fx-to i))) 8)
+      (put-n mo (+ 0xA000 (- a page)) 2)                   ; IMAGE_REL_BASED_DIR64
+      (inc! i))
+    (pad-to mo 4)
+    (patch mo (+ block 4) (- (.len mo) block) 4))
+  (when (= (.len fx-at) 0) (u32 mo 0) (u32 mo 8)))
+
+(defn pe-section [b Bytes, name str, start i64, end i64, flags i64]
+  (text b name) (pe-zeros b (- 8 (str/len name)))
+  (u32 b (- end start)) (u32 b start)
+  (u32 b (- end start)) (u32 b start)
+  (pe-zeros b 12) (u32 b flags))
+
+(defn pe-dir [b Bytes, n i64, addr i64, size i64]
+  (when (> size 0)
+    (def d (+ 264 (* n 8)))
+    (patch b d addr 4) (patch b (+ d 4) size 4)))
+
+(defn pe-header [lib bool, entry i64, ro i64, data i64, rel i64] -> Bytes
+  (def b (new Bytes))
+  (put-n b 0x5A4D 2) (pe-zeros b 58) (u32 b 128) (pe-zeros b 64)
+  (u32 b 0x4550) (put-n b 0x8664 2) (put-n b 4 2)
+  (pe-zeros b 12) (put-n b 240 2) (put-n b (if lib 0x2022 0x22) 2)
+  (put-n b 0x20B 2) (put-n b 0 2)
+  (u32 b (- ro PE-PAGE)) (u32 b (- (.len mo) ro)) (u32 b 0)
+  (u32 b entry) (u32 b PE-PAGE) (u64 b PE-BASE)
+  (u32 b PE-PAGE) (u32 b PE-PAGE)
+  (u32 b 6) (u32 b 0) (u32 b 6) (u32 b 0)
+  (u32 b (.len mo)) (u32 b PE-PAGE) (u32 b 0)
+  (put-n b 3 2) (put-n b 0x160 2)                         ; console, NX, high entropy ASLR
+  (u64 b 16777216) (u64 b 65536) (u64 b 1048576) (u64 b PE-PAGE)
+  (u32 b 0) (u32 b 16) (pe-zeros b 128)
+  (pe-section b ".text" PE-PAGE ro 0x60000020)
+  (pe-section b ".rdata" ro data 0x40000040)
+  (pe-section b ".data" data rel 0xC0000040)
+  (pe-section b ".reloc" rel (.len mo) 0x42000040)
+  b)
+
+(defn pe-start []                                         ; RSP is 8 mod 16. Home and the fifth argument precede the locals.
+  (x-reserve 88)
+  (x-int BP 0)                                             ; end of the frame chain
+  (for [fd 0 3]
+    (x-int CX fd) (x-int DX 0x8000)
+    (x-call (imp-sym "_setmode")))                         ; binary streams, including redirected files
+  (x-int AX 0)
+  (x-mem false AX RSP 64 8)
+  (x-lea AX RSP 64) (x-mem false AX RSP 32 8)             ; startupinfo
+  (x-lea CX RSP 40) (x-lea DX RSP 48) (x-lea 8 RSP 56)    ; &argc, &argv, &env
+  (x-int 9 0)
+  (x-call (imp-sym "__wgetmainargs"))
+  (x-mem true CX RSP 40 4) (x-mem true DX RSP 48 8)
+  (x-call (sym-find "main"))
+  (x-mov CX AX)
+  (x-call (imp-sym "exit"))
+  (xb 0xCC))
+
+(defn pe [lib bool] -> Bytes
+  (def entry (if lib 0 (+ PE-PAGE (.len xc))))
+  (unless lib (pe-start))
+  (pe-zeros mo (+ PE-PAGE (.len xc)))
+  (def imps (new (Vec i64)))
+  (def libs (new (Vec str)))
+  (var pub -1)
+  (for [s 0 (.len m-syms)]
+    (def y (at m-syms s))
+    (.push y-at -1)
+    (when (and (< s (.len g-start)) (>= (at g-start s) 0)) (set! (at y-at s) (+ PE-PAGE (at g-start s))))
+    (when (.pub y) (set! pub s))
+    (when (= (.kind y) Y-IMP)
+      (def dll (pe-dll (.name y)))
+      (var found false)
+      (for [i 0 (.len libs)] (when (= dll (at libs i)) (set! found true)))
+      (unless found (.push libs dll))
+      (.push imps s)
+      (set! (at y-at s) (.len mo))
+      (put-n mo 0x25FF 2) (u32 mo 0)))
+  (pad-to mo PE-PAGE)
+  (def ro (.len mo))
+  (put-data Y-RO 0)
+  (.push mo 0) (pad-to mo PE-PAGE)
+  (def data (.len mo))
+  (put-data Y-REL 0) (put-data Y-RW 0)
+  (pad-to mo 8)
+  (def table (.len mo))
+  (def size (* 20 (+ (.len libs) 1)))
+  (pe-zeros mo size)
+  (def iat (pe-imports libs imps table))
+  (def export (.len mo))
+  (when lib (pe-export pub))
+  (def exported (- (.len mo) export))
+  (pad-to mo PE-PAGE)
+  (def rel (.len mo))
+  (pe-relocs)
+  (def rel-size (- (.len mo) rel))
+  (pad-to mo PE-PAGE)
+  (x-link PE-PAGE)
+  (for [i 0 (.len xc)] (set! (at mo (+ PE-PAGE i)) (at xc i)))
+  (def b (pe-header lib entry ro data rel))
+  (pe-dir b 0 export exported)
+  (when (> (.len libs) 0) (pe-dir b 1 table size))
+  (pe-dir b 5 rel rel-size)
+  (pe-dir b 12 iat (* 8 (+ (.len libs) (.len imps))))
+  (for [i 0 (.len b)] (set! (at mo i) (at b i)))
+  mo)

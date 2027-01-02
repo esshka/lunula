@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """(extern ... :from "library"): calls into a shared library that clang makes here, with both native backends and in a hot build."""
-import os, platform, re, signal, subprocess, sys, tempfile, threading, time
+import os, re, signal, subprocess, sys, tempfile, threading, time
+from native import OWN as HAVE_OWN
 D = os.environ['TMPDIR'] = tempfile.mkdtemp(); fails = 0
 MAC = sys.platform == 'darwin'; EXT = 'dylib' if MAC else 'so'
-OWN = ['own'] if platform.machine() in ('arm64', 'aarch64') else []
+OWN = ['own'] if HAVE_OWN else []
 PATH = {'DYLD_LIBRARY_PATH' if MAC else 'LD_LIBRARY_PATH': D}
 
 LIB = r'''

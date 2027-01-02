@@ -23,15 +23,18 @@ def check(ok, what, r):
 with tempfile.TemporaryDirectory() as d:
     open(f'{d}/fake.c', 'w').write(FAKE)
     subprocess.run(['clang', '-shared', '-fPIC', f'{d}/fake.c', '-o', f'{d}/fake.so'], check=True)
-    subprocess.run(['bin/lunula', 'build', 'tests/secrets.lun', '-o', f'{d}/p'], check=True)
+    # A dynamic executable lets the loader interpose getentropy. Test direct Linux failures in standalone.py.
+    def dynamic(source):
+        open(f'{d}/m.lun', 'w').write(source.replace('(defn main []', '(defn main [] (ignore (sys/pid))'))
+        subprocess.run(['bin/lunula', 'build', f'{d}/m.lun', '-o', f'{d}/p'], check=True)
+    dynamic(open('tests/secrets.lun').read())
     fake = {**os.environ, 'DYLD_INSERT_LIBRARIES' if sys.platform == 'darwin' else 'LD_PRELOAD': f'{d}/fake.so'}
     run = lambda env: subprocess.run([f'{d}/p'], env=env, capture_output=True, text=True)
     r = run(os.environ); check(r.returncode == 0 and len(r.stdout) == 1201 and 'a5a5a5a5' not in r.stdout, 'the real source', r)
     r = run(fake); check(r.stdout == 'a5' * 600 + '\n', 'each byte is from the system', r)
     r = run({**fake, 'FAIL_LAST': '1'})
     check(r.returncode == 1 and r.stdout == '' and 'the system gives no random bytes' in r.stderr, 'a system that fails', r)
-    open(f'{d}/m.lun', 'w').write('(defn main [] (def m (new (Map i64 i64))) (.put m 1 2) (println (.get-or m 1 0)))')
-    subprocess.run(['bin/lunula', 'build', f'{d}/m.lun', '-o', f'{d}/p'], check=True)
+    dynamic('(defn main [] (def m (new (Map i64 i64))) (.put m 1 2) (println (.get-or m 1 0)))')
     fake.pop('LUNULA_HASH_SEED', None)
     r = run(fake); check(r.stdout == '2\n', 'a Map', r)
     r = run({**fake, 'FAIL_8': '1'}); check(r.returncode == 1 and r.stdout == '' and 'the system gives no random bytes' in r.stderr, 'no secret for a Map', r)

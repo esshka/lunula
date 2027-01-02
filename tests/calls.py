@@ -3,8 +3,10 @@
 
 With LLVM and as wasm there is no table of places, so these programs print only the first line.
 """
-import os, platform, re, signal, subprocess, sys, tempfile, time
-OWN = f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64'); fails = 0
+import os, re, signal, subprocess, sys, tempfile, time
+from native import OWN
+WINDOWS = os.name == "nt"
+fails = 0
 
 def no_calls(err):
     """what a program prints without the calls; for tests that compare our own backend with LLVM"""
@@ -129,7 +131,7 @@ def hot(d):
     """a stop in a new version that the main loop of the old version calls"""
     src = '(defn part [n i64] -> i64 (/ 6 n))\n(defn main [] (println "start") (while true (hot/poll) (println "got " (part 3)) (sys/sleep-ms 20)))\n'
     f = f'{d}/h.lun'; log = f'{d}/h.log'; open(f, 'w').write(src)
-    p = subprocess.Popen([L, 'watch', 'h.lun'], cwd=d, stdout=open(log, 'w'), stderr=subprocess.STDOUT, preexec_fn=os.setsid, env={**os.environ, 'TMPDIR': d})
+    p = subprocess.Popen([L, 'watch', 'h.lun'], cwd=d, stdout=open(log, 'w'), stderr=subprocess.STDOUT, start_new_session=not WINDOWS, env={**os.environ, 'TMPDIR': d})
     def wait(text, t=20):
         end = time.time() + t
         while time.time() < end and text not in open(log).read(): time.sleep(.02)
@@ -137,7 +139,11 @@ def hot(d):
     ok = wait('got 2')
     open(f, 'w').write(src.replace('(/ 6 n)', '(/ 6 (- n 3))'))
     ok = wait('waiting for a change') and ok
-    os.killpg(p.pid, signal.SIGKILL); p.wait()
+    if WINDOWS:
+        subprocess.run(['taskkill', '/T', '/F', '/PID', str(p.pid)], check=True)
+    else:
+        os.killpg(p.pid, signal.SIGKILL)
+    p.wait()
     out = open(log).read()
     expect('a stop under `lunula watch`', (ok, 'h.lun:1:27: division by zero\n  at h.lun:1:27 in part\n' in out), (True, True))
     if fails: print(out[-600:])
@@ -145,18 +151,20 @@ def hot(d):
 def main():
     with tempfile.TemporaryDirectory() as d:
         open(f'{d}/p.lun', 'w').write(SRC); open(f'{d}/t.lun', 'w').write(TESTS)
-        for name, env in [('own', {}), ('own', {'LUNULA_HEAP': 'check'})] * OWN + [('llvm', {})]:
-            c = run([L, 'build', 'p.lun', '-o', 'p'], {'LUNULA_BACKEND': name, **env}, cwd=d)
+        exe = 'p.exe' if WINDOWS else 'p'
+        native = [('own', {}), ('own', {'LUNULA_HEAP': 'check'})]
+        for name, env in (native if WINDOWS else native * OWN + [('llvm', {})]):
+            c = run([L, 'build', 'p.lun', '-o', exe], {'LUNULA_BACKEND': name, **env}, cwd=d)
             if c.returncode: sys.exit(f'build with {name} failed: {c.stderr[:900]}')
             for case, want in CASES.items():
-                q = run([f'{d}/p', case])
+                q = run([f'{d}/{exe}', case])
                 expect(f'{case} with the backend {name} {env}', (q.returncode, plain(q.stderr)), (1, shown(want if name == 'own' else want[:1])))
-            q = run([f'{d}/p']); expect(f'no stop with the backend {name}', (q.returncode, q.stdout, q.stderr), (0, 'fine\n', ''))
+            q = run([f'{d}/{exe}']); expect(f'no stop with the backend {name}', (q.returncode, q.stdout, q.stderr), (0, 'fine\n', ''))
         open(f'{d}/n.lun', 'w').write('(defn main [] (trace))\n')
         q = run([L, 'check', 'n.lun'], cwd=d); expect('a program cannot use what prints the calls', (q.returncode, '[private_symbol]' in q.stderr), (1, True))
-        if OWN:
+        if OWN or WINDOWS:
             q = run([L, 'test', 't.lun'], cwd=d)
             expect('a stop in a test', (q.returncode, plain(q.stderr)), (1, shown(['t.lun:1: assertion failed: (= (% n 2) 0)', 't.lun:1:27 in half', 't.lun:4:12 in test:odd'])))
             hot(d)
     print(f'calls: {fails} failed'); sys.exit(fails != 0)
-if __name__ == '__main__': L = os.path.abspath('bin/lunula'); main()
+if __name__ == '__main__': L = os.path.abspath('bin/lunula.exe' if WINDOWS else 'bin/lunula'); main()

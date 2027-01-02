@@ -1,7 +1,9 @@
 ;; sys — arguments, environment, processes.
 (extern getenv [Ptr] -> Ptr)
+(extern _wsystem [Ptr] -> i32)
 (extern system [Ptr] -> i32)
 (extern strlen [Ptr] -> i64)
+(extern _getpid [] -> i32)
 (extern getpid [] -> i32)
 (extern usleep [i32] -> i32)
 (extern getrusage [i32 Ptr] -> i32)
@@ -12,27 +14,36 @@
 (defn- has-zero [s str] -> bool (< (core/find-byte (core/cstr s) 0 (.len s) 0) (.len s)))
 (defn argc [] -> i64 :performs [sys/Args] (raw/argc))
 (defn arg [i i64] -> str :performs [sys/Args]
-  (if (and (>= i 0) (< i (raw/argc))) (from-c (raw/load Ptr (raw/argv) (* i 8))) (core/str-alloc 0)))
-(defn env [name str] -> str :performs [sys/Args] (if (has-zero name) "" (from-c (getenv (core/cstr name)))))
-(defn pid [] -> i64 :performs [sys/Args] (getpid))
+  (if (and (>= i 0) (< i (raw/argc))) (if-target windows (win/utf8 (raw/load Ptr (raw/argv) (* i 8))) (from-c (raw/load Ptr (raw/argv) (* i 8)))) (core/str-alloc 0)))
+(defn env [name str] -> str :performs [sys/Args] (if (has-zero name) "" (if-target windows (win/env name) (from-c (getenv (core/cstr name))))))
+(defn pid [] -> i64 :performs [sys/Args] (if-target windows (_getpid) (getpid)))
 (defn exec [cmd str] -> i64 :performs [sys/Exec]           ; exit status, or 128 + signal
-  (when (has-zero cmd) (return 127))                       ; as the shell, if it cannot start a command
-  (core/flush-out)
-  (def r (system (core/cstr cmd)))
-  (if (= (bit-and r 127) 0) (bit-and (>> r 8) 255) (+ 128 (bit-and r 127))))
+  (if-target windows
+    (do (when (has-zero cmd) (return 127)) (core/flush-out) (_wsystem (.data (win/wide cmd))))
+    (do
+      (when (has-zero cmd) (return 127))                       ; as the shell, if it cannot start a command
+      (core/flush-out)
+      (def r (system (core/cstr cmd)))
+      (if (= (bit-and r 127) 0) (bit-and (>> r 8) 255) (+ 128 (bit-and r 127))))))
 (defn exit [code i64] :performs [sys/Exec] (core/flush-out) (core/exit code))
 (extern uname [Ptr] -> i32)
-(defn host [] -> str :performs [sys/Args]                  ; "darwin-arm64", "linux-aarch64" or "linux-x86_64"
-  (def b (Bytes/zeroed 4096))
-  (uname (.data b))
-  (def mac (= (at b 0) 68))                                ; the fields have 256 bytes on macOS and 65 on Linux
-  (str (if mac "darwin-" "linux-") (from-c (raw/add (.data b) (if mac 1024 260)))))
-(defn sleep-ms [ms i64] :performs [sys/Exec] (usleep (* ms 1000)) (do))
-;; peak memory of finished child processes, in KiB on Linux and bytes on macOS
+(defn host [] -> str :performs [sys/Args]                  ; "darwin-arm64", "linux-aarch64", "linux-x86_64" or "windows-x86_64"
+  (if-target windows
+    "windows-x86_64"
+    (do
+      (def b (Bytes/zeroed 4096))
+      (uname (.data b))
+      (def mac (= (at b 0) 68))                                ; the fields have 256 bytes on macOS and 65 on Linux
+      (str (if mac "darwin-" "linux-") (from-c (raw/add (.data b) (if mac 1024 260)))))))
+(defn sleep-ms [ms i64] :performs [sys/Exec] (if-target windows (win/Sleep ms) (do (usleep (* ms 1000)) (do))))
+;; peak memory of finished child processes, in KiB on Linux and Windows and bytes on macOS
 (defn child-max-rss [] -> i64 :performs [sys/Exec]
-  (def b (Bytes/zeroed 256))
-  (getrusage -1 (.data b))
-  (raw/load i64 (.data b) 32))
+  (if-target windows
+    win/peak
+    (do
+      (def b (Bytes/zeroed 256))
+      (getrusage -1 (.data b))
+      (raw/load i64 (.data b) 32))))
 (defn read-line [] -> str :performs [fs/Read]              ; keeps the newline; "" at end of input
   (core/flush-out)
   (def b (new Bytes 80))
@@ -41,4 +52,4 @@
     (.push b (at c 0))
     (when (= (at c 0) 10) (break)))
   (.to-str b))
-(defn std-read [fd i64, p Ptr, n i64] -> i64 :performs [fs/Read] (fs/read fd p n))
+(defn std-read [fd i64, p Ptr, n i64] -> i64 :performs [fs/Read] (if-target windows (win/_read fd p n) (fs/read fd p n)))

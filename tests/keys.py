@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Chosen keys do not make a Map slow: each run has a secret of its own, and nothing else of a program depends on it."""
 import os, random, subprocess, sys, tempfile
-OWN = (os.uname().sysname, os.uname().machine) in (('Darwin', 'arm64'), ('Linux', 'aarch64'))
+from native import OWN
 BACKENDS = ['own', 'llvm'] if OWN else ['llvm']
 PLAIN = {k: v for k, v in os.environ.items() if k != 'LUNULA_HASH_SEED'}
 fails = 0
@@ -54,7 +54,10 @@ WebAssembly.instantiate(require('fs').readFileSync('{d}/order.wasm'), {{ env }})
     open(f'{d}/pure.lun', 'w').write('(defn f [s str] -> i64 :with [pure] (def m (new (Map str i64))) (.put m s 1) (.get-or m "a" 0))\n(defn main [] :with [pure] (println (f "a")))')
     names = lambda src, *opts: [n for n in (b'getentropy', b'lunula_random', b'LUNULA_HASH_SEED') if n in open(build(f'{d}/{src}.lun', f'{d}/p', *opts), 'rb').read()]
     check(names('no') == [] and names('no', '--target', 'wasm32') == [], 'a program without a Map asks for nothing')
-    check(names('pure') == [b'getentropy', b'LUNULA_HASH_SEED'] and names('pure', '--target', 'wasm32') == [b'lunula_random'], 'a program with a Map', names('pure'))
+    native = [b'LUNULA_HASH_SEED']
+    if not (OWN and sys.platform == 'linux' and os.environ.get('LUNULA_BACKEND') != 'llvm'):
+        native.insert(0, b'getentropy')                      # tests/standalone.py checks the direct system call
+    check(names('pure') == native and names('pure', '--target', 'wasm32') == [b'lunula_random'], 'a program with a Map', names('pure'))
     audit = sh('bin/lunula', 'audit', f'{d}/pure.lun')
     check('whole program: pure' in audit and 'main: pure -> pure' in audit, 'a Map needs no capability', audit)
     # nobody outside of std/ can read or change the secret, or another variable of the library

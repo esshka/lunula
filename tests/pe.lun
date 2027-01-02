@@ -1,0 +1,17 @@
+;; A minimal entry returning 42, a RIP-relative load and pointers on two different pages.
+(use ../compiler/main :as cc)
+
+(defn main []
+  (def lib (= (sys/arg 1) "dll"))
+  (def entry (cc/sym-add "main" "main" cc/Y-FN))
+  (.push cc/g-start 0)
+  (def value (cc/sym-add "value" "value" cc/Y-RO))
+  (cc/put-word value 42)
+  (def top (cc/sym-add "hot" "lunula_hot" cc/Y-REL))
+  (set! (.pub (at cc/m-syms top)) lib)
+  (cc/put-addr top entry)
+  (for [i 0 512] (cc/put-word top 0))
+  (cc/put-addr top value)
+  (cc/imp-sym "Sleep") (cc/imp-sym "WSAStartup") (cc/imp-sym "BCryptGenRandom")
+  (cc/x-lit 0x058B 2) (cc/x-rel (cc/x-hole) value) (cc/xb 0xC3)
+  (assert (fs/write-bytes (sys/arg 2) (cc/pe lib))))

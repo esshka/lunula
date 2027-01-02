@@ -59,7 +59,7 @@
 
 (var pm-d (new (Vec i64)))                                 ; register to register
 (var pm-s (new (Vec i64)))
-(defn move-reg [d i64, s i64] (if (>= d 32) (a2 FMOVD (- d 32) (- s 32)) (a-mov d s)))
+(defn move-reg [d i64, s i64] (cond (g-x64 (x-mov d s)) ((>= d 32) (a2 FMOVD (- d 32) (- s 32))) (else (a-mov d s))))
 (defn move-all []
   (var left (.len pm-d))
   (while (> left 0)
@@ -72,7 +72,7 @@
     (when (< pick 0)                                       ; only cycles are left: put one register aside
       (for [i 0 (.len pm-d)] (when (and (< pick 0) (>= (at pm-d i) 0)) (set! pick i)))
       (def d (at pm-d pick))
-      (def tmp (if (>= d 32) 63 17))
+      (def tmp (if g-x64 (if (>= d 32) 47 10) (if (>= d 32) 63 17)))
       (move-reg tmp d)
       (for [j 0 (.len pm-d)] (when (= (at pm-s j) d) (set! (at pm-s j) tmp))))
     (when (!= (at pm-d pick) (at pm-s pick)) (move-reg (at pm-d pick) (at pm-s pick)))
@@ -82,6 +82,7 @@
 
 ;; Which register each argument travels in; -1 - n for number n of those that have none.
 (defn places [args (Vec i64), limit i64] -> (Vec i64)
+  (when g-x64 (return (x-places args)))
   (var ni 0) (var nf 0) (var no 0)
   (def out (new (Vec i64)))
   (for [k 0 (.len args)]

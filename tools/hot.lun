@@ -27,6 +27,7 @@
 (var types (new (Map str str)))
 (var files (new (Vec str)))
 (var seen (new (Map str str)))                             ; file -> contents when the last build began
+(var child 0)
 (var building false)
 (var started 0)
 
@@ -35,7 +36,7 @@
 (defn ptr-at [p Ptr, i i64] -> Ptr (raw/load Ptr p (* i 8)))
 (defn str-at [p Ptr, i i64] -> str (raw/load str p (* i 8)))
 (defn call [f Ptr] -> i64 ((as (fn [] i64) f)))
-(defn lib-path [] -> str (str tmp "/v" version ".so"))
+(defn lib-path [] -> str (str tmp "/v" version (if-target windows ".dll" ".so")))
 
 (defn build-command [] -> str
   (str "\"$LUNULA\" build --hot " (sys/env "LUNULA_HOT_OPTIONS") " '" (str/replace app "'" "'\\''") "' -o '" (lib-path) "' 2> '" tmp "/err'; echo $? > '" tmp "/rc'"))
@@ -102,13 +103,14 @@
 
 (defn finish-build [] -> bool                              ; load the library that was just built
   (set! building false)
-  (def rc (str/trim (fs/read-text (str tmp "/rc"))))
+  (def rc (if-target windows (str child) (str/trim (fs/read-text (str tmp "/rc")))))
   (when (!= rc "0")
     (eprint (fs/read-text (str tmp "/err")))
     (return false))
-  (def h (dlopen (core/cstr (lib-path)) 2))
-  (when (= h (raw/null)) (say (str "cannot load the new version: " (sys/from-c (dlerror)))) (return false))
-  (def t (dlsym h (core/cstr "lunula_hot")))
+  (def h (if-target windows (win/load (lib-path)) (dlopen (core/cstr (lib-path)) 2)))
+  (when (= h (raw/null)) (say (str "cannot load the new version: " (if-target windows (win/last-error) (sys/from-c (dlerror))))) (return false))
+  (def t (if-target windows (win/symbol h "lunula_hot") (dlsym h (core/cstr "lunula_hot"))))
+  (when (= t (raw/null)) (say "missing lunula_hot") (return false))
   (adopt t)
   true)
 
@@ -117,7 +119,15 @@
   (set! building true)
   (set! started (time/now-ns))
   (snapshot)
-  (sys/exec (str "rm -f '" tmp "/rc'"))
+  (if-target windows
+    (do (def args [(sys/env "LUNULA") "build" "--hot"])
+        (when (!= (sys/env "LUNULA_HOT_OPTIONS") "") (.push args "--checked-arith"))
+        (.push args app) (.push args "-o") (.push args (lib-path))
+        (set! child (win/launch args))
+        (when wait (set! child (win/finish child true)))
+        (return))
+    (do))
+  (sys/exec (str "command -p rm -f '" tmp "/rc'"))
   (sys/exec (if wait (build-command) (str "(" (build-command) ") &"))) (do))
 
 ;; called between ticks and by (hot/poll): never waits for the compiler
@@ -125,7 +135,9 @@
   (cond
     (building
      (def rc (str tmp "/rc"))
-     (when (and (fs/exists rc) (str/ends-with (fs/read-text rc) "\n"))
+     (when (if-target windows
+             (do (def status (win/finish child false)) (when (>= status 0) (set! child status)) (>= status 0))
+             (and (fs/exists rc) (str/ends-with (fs/read-text rc) "\n")))
        (def t0 started)
        (if (finish-build)
            (do (say (str "version " version " is live (" (as i64 (time/ms-since t0)) " ms after the change was seen)")) (return 1))
@@ -137,7 +149,7 @@
   (set! app (sys/arg 1))
   (set! tmp (sys/env "LUNULA_HOT_TMP"))
   (when (or (= app "") (= tmp "")) (eprintln "lunula-hot is started by `lunula watch file.lun`") (return 1))
-  (sys/exec (str "mkdir -p '" tmp "'"))
+  (if-target windows (do) (do (sys/exec (str "command -p mkdir -p '" tmp "'")) (do)))
   (set! files [app])
   (start-build true)
   (while (not (finish-build))                              ; the first version must compile

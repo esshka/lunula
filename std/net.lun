@@ -22,7 +22,7 @@
 (def MAC (if-target darwin true false))                    ; macOS and Linux have different constants and socket addresses
 
 (defn- errno [] -> i64 :performs [] (raw/load32 (if-target darwin (__error) (__errno_location)) 0))
-(defn- reason [] -> str :performs [] (sys/from-c (strerror (errno))))
+(defn- reason [] -> str :performs [] (if-target windows (win/reason (win/WSAGetLastError)) (sys/from-c (strerror (errno)))))
 
 (defn- ours [fd i64] -> i64                                ; no program that we start gets it: it would keep the port and the connection open
   (if-target wasm32 (do) (when (>= fd 0) (fcntl fd 2 (as i32 1)) (do))) ; F_SETFD, FD_CLOEXEC
@@ -30,32 +30,36 @@
 
 ;; a socket that listens at this address, or that is connected to it
 (defn- open-at [family i64, addr Ptr, size i64, serve bool] -> (Result i64 str)
-  (def fd (ours (socket family 1 0)))
-  (when (< fd 0) (return (Err (reason))))
-  (def yes (Bytes/zeroed 4))
-  (set! (at yes 0) 1)
-  (when serve                                              ; SO_REUSEADDR: a server can start again at once with the same port
-    (if MAC (setsockopt fd 65535 4 (.data yes) 4) (setsockopt fd 1 2 (.data yes) 4)))
-  (def done (if serve
-                (and (= (bind fd addr size) 0) (= (c-listen fd 128) 0))
-                (= (c-connect fd addr size) 0)))
-  (when done (return (Ok fd)))
-  (def why (reason))                                       ; before `close` changes it
-  (c-close fd)
-  (Err why))
+  (if-target windows
+    (win/open-at family addr size serve)
+    (do
+      (def fd (ours (socket family 1 0)))
+      (when (< fd 0) (return (Err (reason))))
+      (def yes (Bytes/zeroed 4))
+      (set! (at yes 0) 1)
+      (when serve                                              ; SO_REUSEADDR: a server can start again at once with the same port
+        (if MAC (setsockopt fd 65535 4 (.data yes) 4) (setsockopt fd 1 2 (.data yes) 4)))
+      (def done (if serve
+                    (and (= (bind fd addr size) 0) (= (c-listen fd 128) 0))
+                    (= (c-connect fd addr size) 0)))
+      (when done (return (Ok fd)))
+      (def why (reason))                                       ; before `close` changes it
+      (c-close fd)
+      (Err why))))
 
 (defn- open-tcp [host str, port i64, serve bool] -> (Result i64 str)
   (when (or (< port 0) (> port 65535)) (return (Err "a port is a number from 0 to 65535")))
   (when (sys/has-zero host) (return (Err sys/ZERO)))
+  (if-target windows (unless (win/networking) (return (Err "cannot initialize Winsock"))) (do))
   (def res (Bytes/zeroed 8))
   (def service (str port))
   (def bad (getaddrinfo (core/cstr host) (core/cstr service) (raw/null) (.data res)))
-  (when (!= bad 0) (return (Err (sys/from-c (gai_strerror bad)))))
+  (when (!= bad 0) (return (Err (if-target windows (win/reason bad) (sys/from-c (gai_strerror bad))))))
   (def list (raw/load Ptr (.data res) 0))
   (var a list) (var out (the (Result i64 str) (Err "no address")))
   (while (and (!= a (raw/null)) (not (.ok? out)))
     ;; ai_addr sits at 24 on Linux and 32 on macOS
-    (set! out (open-at (raw/load32 a 4) (raw/load Ptr a (if MAC 32 24)) (raw/load32 a 16) serve))
+    (set! out (open-at (raw/load32 a 4) (raw/load Ptr a (if-target windows 32 (if MAC 32 24))) (raw/load32 a 16) serve))
     (set! a (raw/load Ptr a 40)))
   (freeaddrinfo list)
   out)
@@ -65,10 +69,10 @@
   (def room (if MAC 104 108))
   (when (sys/has-zero path) (return (Err sys/ZERO)))       ; on Linux, a byte 0 at the start names a socket outside of the file system
   (when (or (= n 0) (>= n room)) (return (Err (str "a socket path has 1 to " (- room 1) " bytes"))))
-  (def addr (Bytes/zeroed (+ n 3)))                        ; the family, AF_UNIX = 1, is one byte after a length on macOS, and two bytes on Linux
+  (def addr (Bytes/zeroed (if-target windows 110 (+ n 3))))                        ; the family, AF_UNIX = 1, is one byte after a length on macOS, and two bytes on Linux
   (if MAC (do (set! (at addr 0) (+ n 3)) (set! (at addr 1) 1)) (set! (at addr 0) 1))
-  (raw/copy (raw/add (.data addr) 2) (core/cstr path) n)
-  (open-at 1 (.data addr) (+ n 3) serve))
+  (raw/copy (raw/add (.data addr) 2) (core/cstr (if-target windows (str/replace path "/" "\\") path)) n)
+  (open-at 1 (.data addr) (.len addr) serve))
 
 (defn- explain [r (Result i64 str), what str] -> (Result i64 str)
   (match r ((Ok fd) (Ok fd)) ((Err why) (Err (str "cannot " what ": " why)))))
@@ -82,14 +86,17 @@
   (def b (Bytes/zeroed 128))
   (def size (Bytes/zeroed 4))
   (set! (at size 0) 128)
-  (when (!= (getsockname fd (.data b) (.data size)) 0) (return None))
+  (when (!= (if-target windows (win/getsockname (win/sock fd) (.data b) (.data size)) (getsockname fd (.data b) (.data size))) 0) (return None))
   (if (= (at b (if MAC 1 0)) 1) None (Some (+ (* (at b 2) 256) (at b 3)))))
 (defn accept [fd i64] -> (Result i64 str) :performs [net/Listen] ; waits for the next client
-  (while true
-    (def c (ours (c-accept fd (raw/null) (raw/null))))
-    (when (>= c 0) (return (Ok c)))
-    (when (!= (errno) (if MAC 53 103))                     ; ECONNABORTED: this client is gone already, so wait for the next one
-      (return (Err (str "cannot accept: " (reason)))))))
+  (if-target windows
+    (win/take-client fd)
+    (do
+      (while true
+        (def c (ours (c-accept fd (raw/null) (raw/null))))
+        (when (>= c 0) (return (Ok c)))
+        (when (!= (errno) (if MAC 53 103))                     ; ECONNABORTED: this client is gone already, so wait for the next one
+          (return (Err (str "cannot accept: " (reason)))))))))
 
 (defn connect [host str, port i64] -> i64 :performs [net/Connect] ; socket, or -1
   (.or-else (open-tcp host port false) -1))
@@ -99,13 +106,17 @@
   (var off 0)
   (while (< off (.len s))
     ;; MSG_NOSIGNAL: without it, a peer that is gone stops this program with SIGPIPE
-    (def k (c-send fd (raw/add (core/cstr s) off) (- (.len s) off) (if MAC 524288 16384)))
+    (def k (if-target windows
+             (win/send (win/sock fd) (raw/add (core/cstr s) off) (min (- (.len s) off) 1073741824) 0)
+             (c-send fd (raw/add (core/cstr s) off) (- (.len s) off) (if MAC 524288 16384))))
     (when (<= k 0) (return false))
     (+= off k))
   true)
+(defn- receive [fd i64, p Ptr, n i64] -> i64
+  (if-target windows (win/recv (win/sock fd) p (min n 1073741824) 0) (c-recv fd p n 0)))
 (defn recv [fd i64, max i64] -> Bytes :performs [net/Connect]       ; empty when the peer is done
   (def b (new Bytes (if (> max 0) max 1)))
-  (def k (c-recv fd (.data b) (if (> max 0) max 1) 0))
+  (def k (receive fd (.data b) (if (> max 0) max 1)))
   (when (> k 0) (set! (.len b) k))
   b)
 (defn recv-exact [fd i64, n i64] -> (Result Bytes str) :performs [net/Connect] ; n bytes, or an error if the connection ends before
@@ -114,15 +125,18 @@
   (while (< (.len b) n)
     (def want (min (- n (.len b)) 65536))                  ; the peer often sends n, so take memory only for bytes that arrive
     (.reserve b want)
-    (def k (c-recv fd (raw/add (.data b) (.len b)) want 0))
+    (def k (receive fd (raw/add (.data b) (.len b)) want))
     (when (< k 0) (return (Err (str "cannot receive: " (reason)))))
     (when (= k 0) (return (Err (str "the connection ended after " (.len b) " of " n " bytes"))))
     (set! (.len b) (+ (.len b) k)))
   (Ok b))
 (defn close [fd i64] :performs [net/Connect]               ; only a socket: the number of a file would go to the next connection, and its reader would read from there
-  (def kind (Bytes/zeroed 4)) (def size (Bytes/zeroed 4))
-  (set! (at size 0) 4)
-  (when (= (getsockopt fd (if MAC 65535 1) (if MAC 4104 3) (.data kind) (.data size)) 0) (c-close fd) (do))) ; SO_TYPE
+  (if-target windows
+    (win/close-socket fd)
+    (do
+      (def kind (Bytes/zeroed 4)) (def size (Bytes/zeroed 4))
+      (set! (at size 0) 4)
+      (when (= (getsockopt fd (if MAC 65535 1) (if MAC 4104 3) (.data kind) (.data size)) 0) (c-close fd) (do))))) ; SO_TYPE
 
 ;; Lines and exact numbers of bytes from a connection: the same as fs/Reader. It does not close the socket
 (defstruct Reader [fd i64, name str, data Ptr, from i64, end i64, cap i64])

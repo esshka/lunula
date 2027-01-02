@@ -7,9 +7,9 @@
 (defn library-function [file str, name str, where str] -> Ptr :performs [ffi/Raw]
   (when (or (sys/has-zero file) (sys/has-zero name))
     (library-fail (str where ": cannot load `" name "` from the library `" file "`") sys/ZERO))
-  (def lib (dlopen (cstr file) 2))                         ; RTLD_NOW
-  (when (= lib (raw/null)) (library-fail (str where ": cannot load the library `" file "` for the function `" name "`") (sys/from-c (dlerror))))
-  (def f (dlsym lib (cstr name)))
-  (when (= f (raw/null)) (library-fail (str where ": the library `" file "` has no function `" name "`") (sys/from-c (dlerror))))
+  (def lib (if-target windows (win/load file) (dlopen (cstr file) 2)))                         ; RTLD_NOW
+  (when (= lib (raw/null)) (library-fail (str where ": cannot load the library `" file "` for the function `" name "`") (if-target windows (win/last-error) (sys/from-c (dlerror)))))
+  (def f (if-target windows (win/symbol lib name) (dlsym lib (cstr name))))
+  (when (= f (raw/null)) (library-fail (str where ": the library `" file "` has no function `" name "`") (if-target windows (win/last-error) (sys/from-c (dlerror)))))
   f)
 (defn- library-fail [msg str, why str] (eprintln-str (str msg "\n  " why)) (fail-exit))

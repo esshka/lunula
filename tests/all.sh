@@ -2,12 +2,13 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 backends loops overflow net libraries os utilities crypto keys hot lsp fuzz"
+ALL="examples standalone runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 x64 pe backends loops overflow net libraries os utilities crypto keys hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
-case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
+case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64|Linux-x86_64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 ok() { if [ "$1" = 0 ]; then echo "PASS  $2"; else echo "FAIL  $2"; fail=1; fi; }
 
+t_pe() { python3 tests/pe.py; ok $? "PE executable and DLL"; }
 t_examples() {
   for e in hello inventory contracts structs effects vm macros embed_lisp strict tree programs; do
     $L run examples/$e.lun > "$T/$e.out" 2>&1; ok $? "example $e"
@@ -19,6 +20,12 @@ t_examples() {
   python3 tests/temp.py; ok $? "a build through LLVM leaves the files of the user alone"
   $L check examples/hot.lun > /dev/null; ok $? "check examples/hot.lun"
   for f in bench/*.lun; do $L check --strict "$f" > /dev/null; ok $? "check --strict $f"; done
+}
+t_standalone() {
+  if [ "$(uname -s)" = Linux ] && [ -n "$OWN" ]; then
+    python3 tests/standalone.py; ok $? "Linux standalone executables and automatic libc fallback"
+    python3 tests/hugepages.py; ok $? "Linux large buffer hints stay within each allocation"
+  fi
 }
 t_runner() { python3 tests/runner.py; ok $? "lunula test with folders, failures and crashes"
   python3 tests/output.py; ok $? "a build never writes over a file that it reads"
@@ -88,6 +95,8 @@ t_soundness() { $L run tests/soundness.lun; ok $? "soundness audit"; }
 t_effects() { for b in $OWN llvm; do LUNULA_BACKEND=$b $L test tests/effects.lun > /dev/null; ok $? "effects with the backend $b"; done; }
 t_derive() { python3 tests/derive.py; ok $? "std/derive: =, show, copy and JSON"; }
 t_arm64() { python3 tests/arm64.py; ok $? "ARM64 instructions against a table from clang"; }
+t_x64() { python3 tests/x64.py; ok $? "x86-64 instructions against a table from clang"
+  python3 tests/x64-elf.py; ok $? "Linux x86-64 ELF and tail calls with stack arguments"; }
 t_backends() { [ -z "$OWN" ] || python3 tests/backends.py "${BACKENDS:-40}"; ok $? "our own backend and LLVM agree on random programs"; }
 t_loops() {
   for b in $OWN llvm; do LUNULA_CHECK=1 LUNULA_BACKEND=$b $L test tests/optimizer.lun > /dev/null; ok $? "a program for each pass of the optimizer, with the backend $b"; done

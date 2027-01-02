@@ -1,20 +1,34 @@
 ;; time — monotonic clock and UTC.
+(extern QueryPerformanceCounter [Ptr] -> i32)
+(extern QueryPerformanceFrequency [Ptr] -> i32)
+(extern GetSystemTimeAsFileTime [Ptr])
 (extern clock_gettime [i32 Ptr] -> i32)
 ;; Monotonic nanoseconds for measuring intervals.
 (defn now-ns [] -> i64
-  (def b (Bytes/zeroed 16))
-  (when (!= (clock_gettime 1 (.data b)) 0)                 ; CLOCK_MONOTONIC on Linux
-    (clock_gettime 6 (.data b)))                           ; and on macOS
-  (+ (* (raw/load i64 (.data b) 0) 1000000000) (raw/load i64 (.data b) 8)))
+  (if-target windows
+    (do (def buf (Bytes/zeroed 16))
+        (QueryPerformanceCounter (.data buf)) (QueryPerformanceFrequency (raw/add (.data buf) 8))
+        (def t (raw/load i64 (.data buf) 0)) (def hz (raw/load i64 (.data buf) 8))
+        (+ (* (/ t hz) 1000000000) (/ (* (% t hz) 1000000000) hz)))
+    (do
+      (def b (Bytes/zeroed 16))
+      (when (!= (clock_gettime 1 (.data b)) 0)                 ; CLOCK_MONOTONIC on Linux
+        (clock_gettime 6 (.data b)))                           ; and on macOS
+      (+ (* (raw/load i64 (.data b) 0) 1000000000) (raw/load i64 (.data b) 8)))))
 ;; Milliseconds elapsed since a reading of now-ns.
 (defn ms-since [t0 i64] -> f64 (/ (as f64 (- (now-ns) t0)) 1000000.0))
 
 ;; Whole seconds since 1970-01-01T00:00:00Z. This clock can go backwards.
 (defn now [] -> (Result i64 str)
-  (def b (Bytes/zeroed 16))
-  (if (= (clock_gettime 0 (.data b)) 0)                    ; CLOCK_REALTIME on Linux and macOS
-      (Ok (raw/load i64 (.data b) 0))
-      (Err "cannot read the UTC clock")))
+  (if-target windows
+    (do (def buf (Bytes/zeroed 8))
+        (GetSystemTimeAsFileTime (.data buf))
+        (Ok (- (/ (raw/load i64 (.data buf) 0) 10000000) 11644473600)))
+    (do
+      (def b (Bytes/zeroed 16))
+      (if (= (clock_gettime 0 (.data b)) 0)                    ; CLOCK_REALTIME on Linux and macOS
+          (Ok (raw/load i64 (.data b) 0))
+          (Err "cannot read the UTC clock")))))
 
 ;; Gregorian UTC, years 1 to 9999. Check the fields with timestamp.
 (defstruct Date [year i64, month i64, day i64, hour i64, minute i64, second i64])

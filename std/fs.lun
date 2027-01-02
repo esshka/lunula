@@ -11,21 +11,21 @@
 (extern chmod [Ptr i32] -> i32)
 (extern mkstemps [Ptr i32] -> i32)
 
-(defn exists [path str] -> bool :performs [fs/Read] (and (not (sys/has-zero path)) (= (access (core/cstr path) 0) 0)))
+(defn exists [path str] -> bool :performs [fs/Read] (and (not (sys/has-zero path)) (if-target windows (!= (win/attributes path) -1) (= (access (core/cstr path) 0) 0))))
 (defn real-path [path str] -> str :performs [fs/Read]      ; absolute, with symlinks followed; "" if missing
   (when (sys/has-zero path) (return ""))
   (def buf (Bytes/zeroed 4096))
-  (sys/from-c (realpath (core/cstr path) (.data buf))))
+  (if-target windows (win/real path) (sys/from-c (realpath (core/cstr path) (.data buf)))))
 (defn read-into [path str, out Bytes] -> bool :performs [fs/Read] ; adds the file to `out`; false for a folder, or if it cannot be read to its end
   (when (sys/has-zero path) (return false))
-  (def fd (open (core/cstr path) 0))
+  (def fd (if-target windows (win/_wopen (.data (win/wide path)) 32896 0) (open (core/cstr path) 0)))
   (when (< fd 0) (return false))
   (var n 1)
   (while (> n 0)
     (.reserve out 65536)
-    (set! n (read fd (raw/add (.data out) (.len out)) 65536))
+    (set! n (if-target windows (win/_read fd (raw/add (.data out) (.len out)) 65536) (read fd (raw/add (.data out) (.len out)) 65536)))
     (when (> n 0) (set! (.len out) (+ (.len out) n))))
-  (close fd)
+  (if-target windows (win/_close fd) (close fd))
   (= n 0))
 (defn read-bytes [path str] -> Bytes :performs [fs/Read]   ; empty if unreadable
   (def out (new Bytes 4096))
@@ -36,27 +36,33 @@
   (.to-str b))
 (defn write-ptr [path str, p Ptr, n i64] -> bool :performs [fs/Write]
   (when (sys/has-zero path) (return false))
-  (def f (fopen (core/cstr path) (core/cstr "wb")))
+  (def f (if-target windows (win/_wfopen (.data (win/wide path)) (.data (win/wide "wb"))) (fopen (core/cstr path) (core/cstr "wb"))))
   (when (= f (raw/null)) (return false))
   (def w (fwrite p 1 n f))
   (and (= (fclose f) 0) (= w n)))
 (defn write-text [path str, s str] -> bool :performs [fs/Write] (write-ptr path (core/cstr s) (.len s)))
 (defn write-bytes [path str, b Bytes] -> bool :performs [fs/Write] (write-ptr path (.data b) (.len b)))
 (defn write-program [path str, b Bytes] -> bool :performs [fs/Write] ; a new file that can be run
-  (when (sys/has-zero path) (return false))
-  (when (str/starts-with path "/dev/") (return (write-ptr path (.data b) (.len b)))) ; root can remove /dev/null
-  (unlink (core/cstr path))                                ; macOS stops a program whose signed file is changed in place
-  (and (write-ptr path (.data b) (.len b)) (= (chmod (core/cstr path) 493) 0)))
+  (if-target windows
+    (write-bytes path b)
+    (do
+      (when (sys/has-zero path) (return false))
+      (when (str/starts-with path "/dev/") (return (write-ptr path (.data b) (.len b)))) ; root can remove /dev/null
+      (unlink (core/cstr path))                                ; macOS stops a program whose signed file is changed in place
+      (and (write-ptr path (.data b) (.len b)) (= (chmod (core/cstr path) 493) 0)))))
 (defn write-temp [pre str, end str, s str] -> str :performs [fs/Write] ; a new private file `pre??????end`: its path, or "" after an error
-  (when (or (sys/has-zero pre) (sys/has-zero end)) (return ""))
-  (def b (Bytes/from-str (str pre "XXXXXX" end "\0")))
-  (def fd (mkstemps (.data b) (.len end)))
-  (when (< fd 0) (return ""))
-  (close fd)
-  (def path (sys/from-c (.data b)))
-  (when (write-text path s) (return path))
-  (unlink (core/cstr path))
-  "")
+  (if-target windows
+    (if (or (sys/has-zero pre) (sys/has-zero end)) "" (win/temp pre end s))
+    (do
+      (when (or (sys/has-zero pre) (sys/has-zero end)) (return ""))
+      (def b (Bytes/from-str (str pre "XXXXXX" end "\0")))
+      (def fd (mkstemps (.data b) (.len end)))
+      (when (< fd 0) (return ""))
+      (close fd)
+      (def path (sys/from-c (.data b)))
+      (when (write-text path s) (return path))
+      (unlink (core/cstr path))
+      "")))
 
 ;; ============================================================================
 ;; Folders, links, and facts about files. Not on wasm32
@@ -84,45 +90,54 @@
   (if (< r 0) (Err (os/error (os/errno) (str what " " path))) (Ok true)))
 
 (defn list [path str] -> (Result (Vec str) os/Error) :performs [fs/Read] ; the names in a folder, sorted, without . and ..
-  (try! (os/no-zero path "cannot list" path))
-  (def d (opendir (core/cstr path)))
-  (when (= d (raw/null)) (return (Err (os/error (os/errno) (str "cannot list " path)))))
-  (def out (new (Vec str)))
-  (while true
-    (raw/store32 (os/errno-at) 0 0)                        ; only errno tells an error from the end
-    (def e (readdir d))
-    (when (= e (raw/null)) (break))
-    (def name (sys/from-c (raw/add e (if-target darwin 21 19))))
-    (unless (or (= name ".") (= name "..")) (.push out name)))
-  (def code (os/errno))
-  (closedir d)
-  (when (!= code 0) (return (Err (os/error code (str "cannot list " path)))))
-  (sort/natural out)
-  (Ok out))
+  (if-target windows
+    (win/list path)
+    (do
+      (try! (os/no-zero path "cannot list" path))
+      (def d (opendir (core/cstr path)))
+      (when (= d (raw/null)) (return (Err (os/error (os/errno) (str "cannot list " path)))))
+      (def out (new (Vec str)))
+      (while true
+        (raw/store32 (os/errno-at) 0 0)                        ; only errno tells an error from the end
+        (def e (readdir d))
+        (when (= e (raw/null)) (break))
+        (def name (sys/from-c (raw/add e (if-target darwin 21 19))))
+        (unless (or (= name ".") (= name "..")) (.push out name)))
+      (def code (os/errno))
+      (closedir d)
+      (when (!= code 0) (return (Err (os/error code (str "cannot list " path)))))
+      (sort/natural out)
+      (Ok out))))
 
 (defn- look [path str, follow bool, p Ptr] -> i64
   (if-target darwin
     (if follow (stat (core/cstr path) p) (lstat (core/cstr path) p))
     (statx -100 (core/cstr path) (if follow 0 256) 835 p)))  ; unlike stat, the same layout on each processor
 (defn- facts [path str, follow bool] -> (Result Info os/Error)
-  (try! (os/no-zero path "cannot look at" path))
-  (def b (Bytes/zeroed 256))
-  (def p (.data b))
-  (when (< (look path follow p) 0) (return (Err (os/error (os/errno) (str "cannot look at " path)))))
-  (def mode (bit-and (raw/load32 p (if-target darwin 4 28)) 61440))
-  (def time (if-target darwin 48 112))
-  (Ok (Info :kind (cond ((= mode 32768) File) ((= mode 16384) Folder) ((= mode 40960) Link) (else Other))
-            :size (raw/load i64 p (if-target darwin 96 40))
-            :modified (+ (* (max -9223372036 (min (raw/load i64 p time) 9223372035)) 1000000000) (raw/load32 p (+ time 8))))))
+  (if-target windows
+    (win/info path follow)
+    (do
+      (try! (os/no-zero path "cannot look at" path))
+      (def b (Bytes/zeroed 256))
+      (def p (.data b))
+      (when (< (look path follow p) 0) (return (Err (os/error (os/errno) (str "cannot look at " path)))))
+      (def mode (bit-and (raw/load32 p (if-target darwin 4 28)) 61440))
+      (def time (if-target darwin 48 112))
+      (Ok (Info :kind (cond ((= mode 32768) File) ((= mode 16384) Folder) ((= mode 40960) Link) (else Other))
+                :size (raw/load i64 p (if-target darwin 96 40))
+                :modified (+ (* (max -9223372036 (min (raw/load i64 p time) 9223372035)) 1000000000) (raw/load32 p (+ time 8))))))))
 (defn info [path str] -> (Result Info os/Error) :performs [fs/Read] (facts path true)) ; of what a link leads to
 (defn link-info [path str] -> (Result Info os/Error) :performs [fs/Read] (facts path false)) ; of the link itself
 (defn is-device [path str] -> bool :performs [fs/Read]     ; a terminal, or /dev/null: what a program writes there replaces nothing
-  (if-target wasm32
-    false
+  (if-target windows
+    (win/device path)
     (do
-      (def b (Bytes/zeroed 256))
-      (and (not (sys/has-zero path)) (>= (look path true (.data b)) 0)
-           (= (bit-and (raw/load32 (.data b) (if-target darwin 4 28)) 61440) 8192)))))
+      (if-target wasm32
+        false
+        (do
+          (def b (Bytes/zeroed 256))
+          (and (not (sys/has-zero path)) (>= (look path true (.data b)) 0)
+               (= (bit-and (raw/load32 (.data b) (if-target darwin 4 28)) 61440) 8192)))))))
 ;; On macOS, `stat` gives /dev/stdout and /dev/fd/1 the number of the file behind them, but a different device. The open file has both.
 (defn- look-open [path str, p Ptr] -> bool                 ; p has the result of `look`; only a normal file, because others can wait. Nothing is cut: no O_TRUNC
   (when (!= (bit-and (raw/load32 p 4) 61440) 32768) (return false))
@@ -133,52 +148,62 @@
   (close fd)
   (= done 0))
 (defn same-file [a str, b str] -> bool :performs [fs/Read] ; two names of one file: links, also hard links, or other letters
-  (if-target wasm32
-    (and (exists a) (= (real-path a) (real-path b)))       ; a host has no `stat`
+  (if-target windows
+    (win/same a b)
     (do
-      (def x (Bytes/zeroed 256)) (def y (Bytes/zeroed 256))
-      (def id (if-target darwin 8 32)) (def device (if-target darwin 0 136)) ; on macOS with the mode and the number of links, which are equal too
-      (def same (fn [at i64] -> bool (= (raw/load i64 (.data x) at) (raw/load i64 (.data y) at))))
-      (and (not (sys/has-zero a)) (not (sys/has-zero b)) (>= (look a true (.data x)) 0) (>= (look b true (.data y)) 0) (same id)
-           (or (same device)
-               (if-target darwin (and (look-open a (.data x)) (look-open b (.data y)) (same id) (same device)) false))))))
+      (if-target wasm32
+        (and (exists a) (= (real-path a) (real-path b)))       ; a host has no `stat`
+        (do
+          (def x (Bytes/zeroed 256)) (def y (Bytes/zeroed 256))
+          (def id (if-target darwin 8 32)) (def device (if-target darwin 0 136)) ; on macOS with the mode and the number of links, which are equal too
+          (def same (fn [at i64] -> bool (= (raw/load i64 (.data x) at) (raw/load i64 (.data y) at))))
+          (and (not (sys/has-zero a)) (not (sys/has-zero b)) (>= (look a true (.data x)) 0) (>= (look b true (.data y)) 0) (same id)
+               (or (same device)
+                   (if-target darwin (and (look-open a (.data x)) (look-open b (.data y)) (same id) (same device)) false))))))))
 
 (defn make-folder [path str] -> (Result bool os/Error) :performs [fs/Write]
   (try! (os/no-zero path "cannot make the folder" path))
-  (done (mkdir (core/cstr path) 511) "cannot make the folder" path))
+  (done (if-target windows (win/_wmkdir (.data (win/wide path))) (mkdir (core/cstr path) 511)) "cannot make the folder" path))
 (defn remove [path str] -> (Result bool os/Error) :performs [fs/Write] ; a file, a link, or an empty folder
   (try! (os/no-zero path "cannot remove" path))
-  (done (c-remove (core/cstr path)) "cannot remove" path))
+  (done (if-target windows (win/remove path) (c-remove (core/cstr path))) "cannot remove" path))
 (defn rename [from str, to str] -> (Result bool os/Error) :performs [fs/Write] ; replaces a file `to`
   (def both (str from " to " to))
   (try! (os/no-zero both "cannot rename" both))
-  (done (c-rename (core/cstr from) (core/cstr to)) "cannot rename" both))
+  (if-target windows (win/rename from to) (done (c-rename (core/cstr from) (core/cstr to)) "cannot rename" both)))
 (defn link [target str, path str] -> (Result bool os/Error) :performs [fs/Write] ; path leads to target (a symbolic link)
   (try! (os/no-zero target "cannot make the link" path))
   (try! (os/no-zero path "cannot make the link" path))
-  (done (symlink (core/cstr target) (core/cstr path)) "cannot make the link" path))
+  (if-target windows (win/link target path) (done (symlink (core/cstr target) (core/cstr path)) "cannot make the link" path)))
 (defn read-link [path str] -> (Result str os/Error) :performs [fs/Read] ; the target, as it was given to `link`
-  (try! (os/no-zero path "cannot read the link" path))
-  (var n 1024)
-  (while true
-    (def b (new Bytes n))
-    (def k (readlink (core/cstr path) (.data b) n))
-    (when (< k 0) (break))
-    (when (< k n) (return (Ok (core/str-from (.data b) k))))
-    (*= n 2))                                              ; the text was cut
-  (Err (os/error (os/errno) (str "cannot read the link " path))))
+  (if-target windows
+    (win/read-link path)
+    (do
+      (try! (os/no-zero path "cannot read the link" path))
+      (var n 1024)
+      (while true
+        (def b (new Bytes n))
+        (def k (readlink (core/cstr path) (.data b) n))
+        (when (< k 0) (break))
+        (when (< k n) (return (Ok (core/str-from (.data b) k))))
+        (*= n 2))                                              ; the text was cut
+      (Err (os/error (os/errno) (str "cannot read the link " path))))))
 
 (defn cwd [] -> (Result str os/Error) :performs [fs/Read]
-  (var n 1024)
-  (while true
-    (def b (Bytes/zeroed n))
-    (when (!= (getcwd (.data b) n) (raw/null)) (return (Ok (sys/from-c (.data b)))))
-    (when (!= (os/errno) 34) (break))                      ; ERANGE: the buffer is too small
-    (*= n 2))
-  (Err (os/error (os/errno) "cannot find the current folder")))
+  (if-target windows
+    (let [buf (Bytes/zeroed 65536) count (win/GetCurrentDirectoryW 32768 (.data buf))]
+      (if (and (> count 0) (< count 32768)) (Ok (win/path (.data buf))) (Err (win/failure (win/GetLastError) "cannot find the current folder"))))
+    (do
+      (var n 1024)
+      (while true
+        (def b (Bytes/zeroed n))
+        (when (!= (getcwd (.data b) n) (raw/null)) (return (Ok (sys/from-c (.data b)))))
+        (when (!= (os/errno) 34) (break))                      ; ERANGE: the buffer is too small
+        (*= n 2))
+      (Err (os/error (os/errno) "cannot find the current folder")))))
 (defn set-cwd [path str] -> (Result bool os/Error) :performs [fs/Write]
   (try! (os/no-zero path "cannot go to" path))
-  (done (chdir (core/cstr path)) "cannot go to" path))
+  (done (if-target windows (win/_wchdir (.data (win/wide path))) (chdir (core/cstr path))) "cannot go to" path))
 
 ;; ============================================================================
 ;; Lines. Not on wasm32
@@ -188,7 +213,7 @@
 (defn reader [path str] -> (Result Reader os/Error) :performs [fs/Read]
   (try! (os/no-zero path "cannot open" path))
   (while true
-    (def fd (open (core/cstr path) (if-target darwin 16777216 524288))) ; O_CLOEXEC: no program that we start gets it
+    (def fd (if-target windows (win/_wopen (.data (win/wide path)) 32896 0) (open (core/cstr path) (if-target darwin 16777216 524288)))) ; O_CLOEXEC: no program that we start gets it
     (when (>= fd 0) (return (Ok (Reader fd path (core/mem-alloc os/ROOM) 0 0 os/ROOM true))))
     (when (!= (os/errno) os/EINTR) (return (Err (os/error (os/errno) (str "cannot open " path)))))))
 (var input (new (Vec Reader) 1))
@@ -200,4 +225,4 @@
   (defn line [self] -> (Result (Option str) os/Error) :performs [fs/Read] (os/next-line self os/LONGEST false))
   (defn line-max [self, most i64] -> (Result (Option str) os/Error) :performs [fs/Read] (os/next-line self most false))
   (defn bytes [self, n i64] -> (Result Bytes os/Error) :performs [fs/Read] (os/next-bytes self n false)) ; exactly n, or an error
-  (defn drop [self] :performs [fs/Read] (core/mem-free self.data) (when self.own (close self.fd) (do))))
+  (defn drop [self] :performs [fs/Read] (core/mem-free self.data) (when self.own (if-target windows (win/_close self.fd) (close self.fd)) (do))))

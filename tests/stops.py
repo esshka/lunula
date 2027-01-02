@@ -3,10 +3,11 @@
 
 tests/stops.lun has the same for effects, where the program goes on.
 """
-import os, platform, subprocess, sys, tempfile
+import os, subprocess, sys, tempfile
+from native import OWN
 from calls import no_calls
 L = 'bin/lunula'; fails = 0
-BACKENDS = ['own', 'llvm'] if f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64') else ['llvm']
+BACKENDS = ['own', 'llvm'] if OWN else ['llvm']
 
 def run(*cmd, **env): return subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **env})
 def check(ok, what, r):

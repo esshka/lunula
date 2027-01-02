@@ -7,6 +7,7 @@
 (defn library-file [lib str] -> str                        ; a name with a dot or a slash is already the name of a file
   (cond ((or (str/contains lib ".") (str/contains lib "/")) lib)
         ((str/starts-with g-host "darwin") (str lib ".dylib"))
+        ((on-target "windows") (str lib ".dll"))
         (else (str lib ".so"))))
 
 (defn library-addr [n Node, x Ext] -> i64                  ; the address of the function; the first call asks for it and keeps it

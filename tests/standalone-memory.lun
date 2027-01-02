@@ -1,0 +1,45 @@
+;; The first and last byte of each allocation must survive a resize across size classes.
+(defn grow []
+  (var n 0)
+  (var p (raw/null))
+  (each [size [16 512 513 600 640 641 769 999 1024 1025 1793 2049 4097 8193 16384 16385 100000 800 40000]]
+    (def q (core/mem-realloc p n size))
+    (for [i 0 (min n size)] (assert= (raw/load8 q i) (bit-and (+ i n) 255)))
+    (for [i 0 size] (raw/store8 q i (+ i size)))
+    (set! n size)
+    (set! p q))
+  (core/mem-free p))
+
+;; Unaligned ranges with both kinds of overlap, identical pointers, adjacent and disjoint ranges.
+(defn copies []
+  (def b (Bytes/zeroed 600))
+  (def p (.data b))
+  (each [n [0 1 2 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 255 256 257]]
+    (each [delta [0 1 3 8 15 16 17 33 64 127 n 280]]
+      (for [way 0 2]
+        (def src (if (= way 0) 3 (+ 3 delta)))
+        (def dst (if (= way 1) 3 (+ 3 delta)))
+        (for [i 0 600] (raw/store8 p i i))
+        (raw/copy (raw/add p dst) (raw/add p src) n)
+        (for [i 0 600]
+          (def j (if (and (>= i dst) (< i (+ dst n))) (+ src (- i dst)) i))
+          (assert= (raw/load8 p i) (bit-and j 255)))))))
+
+;; Free in a different order from allocation. Reuse empty pages for a different size.
+(defn pages []
+  (def blocks (new (Vec Ptr)))
+  (each [n [600 8192 1025 513 16384 512]]
+    (for [i 0 3000]
+      (def p (core/mem-alloc n))
+      (raw/store p 0 i)
+      (raw/store p (- n 8) (+ i n))
+      (.push blocks p))
+    (for [i 0 3000]
+      (def j (% (* i 997) 3000))
+      (def p (at blocks j))
+      (assert= (raw/load i64 p 0) j)
+      (assert= (raw/load i64 p (- n 8)) (+ j n))
+      (core/mem-free p))
+    (.clear blocks)))
+
+(defn main [] (grow) (copies) (pages) (println "ok"))

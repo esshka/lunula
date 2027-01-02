@@ -25,7 +25,7 @@ One exception: to fix a wrong proof is always a patch.
 
 Do not release if one of these is true:
 
-- a test group fails on macOS or Linux
+- a test group fails on macOS, Linux or Windows
 - the fuzzer or `--paranoid` reports `VERIFIER BUG`
 - AddressSanitizer reports an error
 - the bootstrap does not reach the fixed point
@@ -79,14 +79,18 @@ git tag -a "v$V" -m "Lunula $V"
 git push origin main "v$V"
 ```
 
-The tag starts `.github/workflows/release.yml`. It tests and packs Lunula on macOS arm64, Linux x86-64 and
-Linux arm64, and makes a **draft** release with the three archives and the notes from the changelog. Only people with write access see the draft.
+The tag starts `.github/workflows/release.yml`. It tests and packs Lunula on macOS arm64, Linux x86-64,
+Linux arm64 and Windows x86-64, and makes a **draft** release with the four archives and the notes from the changelog. Only people with write access see the draft.
 If one system fails, there is no draft: see "Bad release".
 
-The archives work on macOS 11 or later, and on Linux with glibc 2.34 or later (Debian 12, Ubuntu 22.04). The macOS
+The Windows job transfers the PE compiler from macOS, compares it byte for byte with a native rebuild
+and runs the tests before packing the zip. The zip contains `lunula.exe`, `lunula-hot.exe`, the library,
+examples and documentation. Its smoke test runs outside the checkout. The audit uses Git Bash on the test runner.
+
+The Unix archives work on macOS 11 or later, and on Linux with glibc 2.34 or later (Debian 12, Ubuntu 22.04). The macOS
 limit is `MACOSX_DEPLOYMENT_TARGET` in the workflow. The Linux limit comes from the Ubuntu version of the runner.
 
-**7. Publish the draft** when it has three archives and three `.sha256` files:
+**7. Publish the draft** when it has four archives and four `.sha256` files:
 
 ```sh
 gh release view "v$V"

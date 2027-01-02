@@ -4,7 +4,10 @@
 ;; it calculates with all digits of a number, so the results are exact.
 
 (defn f64->text [x f64] -> str (if-target wasm32 (f64->text-exact x) (core/f64->str x)))
-(defn to-f64 [s str] -> f64 (if-target wasm32 (to-f64-exact s) (core/strtod (core/cstr s) (raw/null))))
+(defn to-f64 [s str] -> f64
+  (if-target windows
+    (to-f64-exact s)                                      ; the legacy CRT rounds some decimals differently
+    (if-target wasm32 (to-f64-exact s) (core/strtod (core/cstr s) (raw/null)))))
 (defn f64-bits [s str] -> i64 (raw/f64-bits (to-f64 s)))
 
 (defstruct Decimal [digits str, point i64])                ; 0.DIGITS * 10^point, without a zero at an end; 0 has no digits

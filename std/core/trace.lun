@@ -1,6 +1,6 @@
 ;; trace.lun — after an error: the calls that led to it, the newest first. A part of core.lun.
 ;;
-;; Our own code generator makes a chain of all calls: x29 is the address of a word with the x29 of the caller, and the
+;; Our own code generator makes a chain of all calls: the frame pointer is the address of a word with the frame pointer of the caller, and the
 ;; next word is where to continue there. compiler/trace.lun describes the table that says which call this is. With LLVM
 ;; there is no table, and nothing is printed.
 ;;
@@ -54,9 +54,9 @@
     (if (= back 1)                                         ; the first function of a fiber: see `make` in effect.lun
         (set! fp (raw/load i64 (raw/load Ptr (as Ptr fp) 0) 16))
         (do
-          (def off (- back code))                          ; in C code, or in an older version of a hot build, x29 can be anything
+          (def off (- back code))                          ; in C code, or in an older version of a hot build, the frame pointer can be anything
           (when (or (< off 0) (> off (raw/load i64 table 8))) (return))
-          (+= lines (trace-call table (/ off 4) (- TRACE-LINES lines)))
+          (+= lines (trace-call table off (- TRACE-LINES lines)))
           (when (> lines TRACE-LINES) (break))))
     (def next (raw/load i64 (as Ptr fp) 0))
     (set! back (raw/load i64 (as Ptr fp) 8))

@@ -76,7 +76,7 @@
   (def tmp (temp-path "lint"))
   (var ok true)
   (for [i 0 (.len names)] (unless (find-files (at names i) "" tmp files) (set! ok false)))
-  (sys/exec (str "rm -f " (quote-arg (str tmp ".list"))))
+  (sys/exec (str "command -p rm -f " (quote-arg (str tmp ".list"))))
   (unless ok (return 1))
   (when (= (.len files) 0) (eprintln "lunula: no .lun file to lint") (return 1))
   (for [i 0 (.len files)] (when (< (lint-load (at files i) g-nosx) 0) (return 1)))

@@ -18,7 +18,12 @@
 ;; Capabilities: `:runs` names the closures that a function runs: see caps.lun. `finish` releases closures of any type, perhaps long
 ;; after their `handle`. So what calls it, `handle`, `resume` and the release of a `Cont`, needs what these releases need.
 
-(extern mprotect [Ptr i64 i32] -> i32)
+(extern (protect "mprotect") [Ptr i64 i32] -> i32)
+(extern VirtualProtect [Ptr i64 i32 Ptr] -> i32)
+(defn- mprotect [p Ptr, n i64, mode i64] -> i64
+  (if-target windows
+    (if (= (VirtualProtect p n (if (= mode 0) 1 4) (.data (Bytes/zeroed 4))) 0) -1 0)
+    (protect p n mode)))
 
 (def STACK 8388608)                                        ; as large as the main one; only touched pages use memory
 (def EDGE 65536)                                           ; below it: touching this stops the program

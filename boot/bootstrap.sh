@@ -8,7 +8,7 @@ set -e
 cd "$(dirname "$0")/.."
 export LUNULA_HOME="$PWD"
 CC=${CC:-clang}; command -v "$CC" > /dev/null || CC=cc
-case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) own=${LUNULA_BACKEND:-own} ;; *) own=llvm ;; esac
+case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64|Linux-x86_64) own=${LUNULA_BACKEND:-own} ;; *) own=llvm ;; esac
 export LUNULA_BACKEND="$own"
 mkdir -p build bin
 python3 boot/seed.py compiler/main.lun build/seed.c

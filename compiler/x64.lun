@@ -1,0 +1,86 @@
+;; x64.lun — x86-64 and SSE2. XMM registers are 32 + their number.
+(var xc (new Bytes))
+(var xr-at (new (Vec i64)))
+(var xr-sym (new (Vec i64)))
+(def AX 0) (def CX 1) (def DX 2) (def BX 3) (def RSP 4) (def BP 5) (def SI 6) (def DI 7)
+(def X-E 4) (def X-NE 5) (def X-B 2) (def X-AE 3) (def X-BE 6) (def X-A 7)
+(def X-L 12) (def X-GE 13) (def X-LE 14) (def X-G 15) (def X-P 10)
+
+(defn xb [b i64] (.push xc (bit-and b 255)))
+(defn x-lit [v i64, size i64] (for [j 0 size] (xb (>> v (* j 8)))))
+(defn x-byte [n i64] -> bool (and (>= n -128) (< n 128)))
+(defn x-i32 [n i64] -> bool (and (>= n -2147483648) (< n 2147483648)))
+(defn x-low [r i64] -> i64 (bit-and r 7))
+(defn x-mod [reg i64, rm i64] -> i64 (+ (<< (x-low reg) 3) (x-low rm)))
+
+;; op packs the mandatory prefix, 0F escape and opcode in reading order. REX belongs after the prefix.
+(defn x-head [op i64, wide bool, reg i64, base i64, idx i64, byte-reg bool]
+  (when (> op 65535) (xb (>> op 16)))
+  (def rex (+ 64 (if wide 8 0) (>> (bit-and reg 8) 1) (>> (bit-and idx 8) 2) (>> (bit-and base 8) 3)))
+  (when (or (!= rex 64) byte-reg) (xb rex))
+  (when (> op 255) (xb (>> op 8)))
+  (xb op))
+(defn x-rr [op i64, wide bool, reg i64, rm i64]
+  (x-head op wide reg rm 0 false)
+  (xb (+ 192 (x-mod reg rm))))
+(defn x-sse [op i64, d i64, a i64] (x-rr op false d a))
+(defn x-mov [d i64, a i64] (when (!= d a) (if (>= d 32) (x-sse 0x0F28 d a) (x-rr 0x89 true a d))))
+(defn x-int [r i64, n i64]
+  (cond ((and (>= n 0) (<= n 4294967295)) (x-head (+ 0xB8 (x-low r)) false 0 r 0 false) (x-lit n 4))
+        ((x-i32 n) (x-rr 0xC7 true 0 r) (x-lit n 4))
+        (else (x-head (+ 0xB8 (x-low r)) true 0 r 0 false) (x-lit n 8))))
+(defn x-imm [group i64, r i64, n i64]                    ; group 1: add, or, adc, sbb, and, sub, xor, cmp
+  (if (and (= r AX) (not (x-byte n)))
+      (x-head (+ 5 (* 8 group)) true 0 0 0 false)
+      (x-rr (if (x-byte n) 0x83 0x81) true group r))
+  (x-lit n (if (x-byte n) 1 4)))
+(defn x-shift [group i64, r i64, by i64]                  ; -1 means cl
+  (x-rr (cond ((< by 0) 0xD3) ((= by 1) 0xD1) (else 0xC1)) true group r)
+  (when (and (>= by 0) (!= by 1)) (xb by)))
+(defn x-set [c i64, r i64]                                ; mov leaves the flags alone
+  (x-int r 0)
+  (x-head (+ 0x0F90 c) false 0 r 0 (>= (x-low r) 4))
+  (xb (+ 192 (x-low r))))
+
+(defn x-ea [op i64, wide bool, r i64, base i64, idx i64, scale i64, off i64]
+  (def sib (or (>= idx 0) (= (x-low base) 4)))
+  (def mode (cond ((and (= off 0) (!= (x-low base) 5)) 0) ((x-byte off) 1) (else 2)))
+  (x-head op wide r base (if (< idx 0) 0 idx) (and (= op 0x88) (>= (x-low r) 4)))
+  (xb (+ (* mode 64) (x-mod r (if sib 4 base))))
+  (when sib
+    (def bits (cond ((= scale 8) 3) ((= scale 4) 2) ((= scale 2) 1) (else 0)))
+    (xb (+ (* bits 64) (x-mod (if (< idx 0) 4 idx) base))))
+  (when (> mode 0) (x-lit off (if (= mode 1) 1 4))))
+(defn x-memx [load bool, r i64, base i64, idx i64, scale i64, off i64, size i64]
+  (def op (cond ((= size 16) (if load 0x0F10 0x0F11))
+                ((>= r 32) (if load 0xF20F10 0xF20F11))
+                ((= size 1) (if load 0x0FB6 0x88))
+                (else (if load 0x8B 0x89))))
+  (x-ea op (and (< r 32) (= size 8)) r base idx scale off))
+(defn x-mem [load bool, r i64, base i64, off i64, size i64] (x-memx load r base -1 1 off size))
+(defn x-lea [r i64, base i64, off i64] (x-ea 0x8D true r base -1 1 off))
+
+(defn x-hole [] -> i64 (def p (.len xc)) (x-lit 0 4) p)
+(defn x-fix [p i64, to i64]
+  (def delta (- to (+ p 4)))
+  (unless (x-i32 delta) (eprintln "lunula: x86-64 displacement exceeds 2 GiB") (sys/exit 1))
+  (for [k 0 4] (set! (at xc (+ p k)) (bit-and (>> delta (* k 8)) 255))))
+(defn x-jcc [c i64] -> i64
+  (if (< c 0) (xb 0xE9) (do (xb 0x0F) (xb (+ 0x80 c))))
+  (x-hole))
+(defn x-rip [r i64] -> i64 (x-head 0x8D true r 0 0 false) (xb (x-mod r 5)) (x-hole))
+(defn x-rel [p i64, s i64] (.push xr-at p) (.push xr-sym s))
+(defn x-addr [r i64, s i64] (x-rel (x-rip r) s))
+(defn x-call [s i64] (xb 0xE8) (x-rel (x-hole) s))
+(defn x-jump [s i64] (x-rel (x-jcc -1) s))
+(defn x-ret [bytes i64]
+  (cond ((= bytes 0) (xb 0xC3))
+        ((< bytes 65536) (xb 0xC2) (x-lit bytes 2))
+        (else (xb 0x59) (x-imm 0 RSP bytes) (x-indirect true CX))))
+(defn x-indirect [tail bool, r i64] (x-rr 0xFF false (if tail 4 2) r))
+(defn x-link [code-rva i64]
+  (for [k 0 (.len xr-at)]
+    (def target (at y-at (at xr-sym k)))
+    (when (< target 0) (eprintln "internal error: unresolved x86-64 symbol") (sys/exit 1))
+    (x-fix (at xr-at k) (- target code-rva))))
+(defn x-stub [slot i64] (xb 0xFF) (xb 0x25) (x-fix (x-hole) slot))

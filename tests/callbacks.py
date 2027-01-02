@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """(raw/callback f [types] -> type): C calls functions of a Lunula program, with both native backends and in a hot build."""
-import os, platform, signal, subprocess, sys, tempfile, threading, time
+import os, signal, subprocess, sys, tempfile, threading, time
+from native import OWN as HAVE_OWN
 D = os.environ['TMPDIR'] = tempfile.mkdtemp(); fails = 0
 EXT = 'dylib' if sys.platform == 'darwin' else 'so'
-BACKENDS = (['own'] if platform.machine() in ('arm64', 'aarch64') else []) + ['llvm']
+BACKENDS = (['own'] if HAVE_OWN else []) + ['llvm']
 LIB = f'{D}/libcall.{EXT}'
 
 # dirty: the upper half of an `int` in a register has no meaning, so these calls fill it.

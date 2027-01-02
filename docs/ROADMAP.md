@@ -43,16 +43,18 @@ The [changelog](../CHANGELOG.md) has the list.
 ## 0.9 — no LLVM
 
 `lunula build` makes a native program with no other tool: no `clang`, `as`, `ld` or `codesign`.
-On ARM64, for macOS and Linux, this works. [Architecture](ARCHITECTURE.md) has the parts.
+This works on ARM64 for macOS and Linux and on x86-64 for Linux and Windows. [Architecture](ARCHITECTURE.md) has the parts.
 
 **Rules**
 
 1. The front end ends at MIR, our middle form. A code generator reads only MIR, so LLVM is one of several, and it can go away.
-   Both generators can build each program, and `LUNULA_BACKEND` selects one.
+   On macOS and Linux, `LUNULA_BACKEND` selects a generator for host builds. Windows uses our own generator.
 2. If our own generator cannot translate something, that is an error. It never uses LLVM without a message.
 3. The repository gets no binary. The first build from source still goes through `boot/seed.py` and a C compiler, so that each byte
    comes from text that a person can read. Release archives have a ready `bin/lunula`, so users need no C compiler.
-4. Programs still call the C library of the system (`malloc`, `snprintf`, `sin`, sockets) through dynamic linking.
+4. Programs call the system C library through dynamic linking. On Linux our own generator may instead use direct system calls
+   for a program that calculates and prints, if it supplies every runtime function the program needs. Calls to user `extern`
+   functions, sockets and other unsupported operations keep dynamic linking. macOS always uses the system library.
 
 | # | Step | State |
 |---|---|---|
@@ -63,7 +65,7 @@ On ARM64, for macOS and Linux, this works. [Architecture](ARCHITECTURE.md) has t
 | 5 | Shared libraries for `lunula watch` | done; an edit is live after 0.2 s |
 | 6 | Registers and optimizations | done; [Architecture](ARCHITECTURE.md#the-optimizer) lists the passes |
 | 7 | Default for all native builds on ARM64, and test groups that compare both generators on random programs | done |
-| 8 | Linux: ELF files | done for ARM64. **Open: x86-64 instructions** |
+| 8 | Linux: ELF files | done for ARM64 and x86-64 |
 | 9 | More speed, measured with `make bench-rust` | done on Apple silicon: no program takes more time than its Rust twin |
 | 10 | Remove LLVM: `llvm.lun`, `--emit-ir`, `emit-llvm`, `CC` | open: the word `clang` is only in `boot/` and `tests/`, and the README lists no tool that a user needs |
 
@@ -78,7 +80,7 @@ other than 1.
 - `--arch native`: use the instructions of this CPU, or remove the option.
 - `wasm.lun` reads the typed AST. From MIR, it needs its blocks and loops back, but then checks and drops exist in one place only.
 
-Windows needs PE files and x86-64. It is easier after step 8, and it is not a part of this version.
+The Windows x86-64 target uses the same instruction generator as Linux x86-64 and writes PE executables and DLLs.
 
 **Moved from 0.6**
 
@@ -127,7 +129,7 @@ These need a decision before they get a place above:
 
 - **Threads.** Capabilities and ownership can make them safe, but the output buffer, `var` globals and the wasm allocator are
   single-threaded now.
-- **Windows.** `std/sys`, `std/net` and `lunula watch` use POSIX calls.
+- **Windows.** The language server still uses POSIX processes. File descriptors in `os/poll` need Windows support alongside sockets.
 - **SIMD.** Hashing, base64 and the map are portable code. Measure first.
 - **Value structs.** A `Vec` of structs holds addresses, so a loop over it reads memory twice. With the structs inside the `Vec`,
   the Rust twin of `bench/nbody.lun` takes 136 ms, not 387 ms, and a drop of the `Vec` frees them too. But a value is copied

@@ -8,7 +8,7 @@
   (write-std "args.lun" "bigint.lun" "core.lun" "core/heap.lun" "core/library.lun" "core/secret.lun" "core/trace.lun" "crypto.lun" "crypto/old.lun" "csv.lun" "defer.lun"
              "derive.lun" "effect.lun" "enc.lun" "format.lun" "fs.lun" "hash.lun" "hot.lun" "json.lun"
              "lisp.lun" "lisp/machine.lun" "lisp/prims.lun" "log.lun" "math.lun" "net.lun" "os.lun" "os/lines.lun" "proc.lun" "sort.lun"
-             "str.lun" "str/number.lun" "sys.lun" "term.lun" "time.lun" "toml.lun" "toml/scalar.lun" "ui.lun" "url.lun" "yaml.lun"))
+             "str.lun" "str/number.lun" "sys.lun" "term.lun" "time.lun" "toml.lun" "toml/scalar.lun" "ui.lun" "url.lun" "win.lun" "win/files.lun" "win/net.lun" "win/pipes.lun" "yaml.lun"))
 
 (defn compile [test bool] -> bool                          ; main.lun -> main.wasm
   (set! lunula/g-target "wasm32")

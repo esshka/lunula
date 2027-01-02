@@ -55,18 +55,18 @@ Test it once, and the proof goes through:
   everything that it calls.
 - **Effects.** A function asks, and its caller answers, continues it later, or stops it. Generators, tasks and
   early exit are [library code](examples/effects.lun), not keywords.
-- **No other tools.** On ARM64, Lunula writes the program file itself: no `clang`, no assembler, no linker.
-  LLVM is one more code generator, for x86-64. A standalone `.wasm` file needs no linker either.
+- **No other tools.** Lunula writes native programs for ARM64 on macOS and Linux, and x86-64 on Linux and Windows.
+  The compiler includes the assembler and linker. It also writes standalone `.wasm` files.
 - **Fast programs.** On Apple silicon, the [benchmarks](bench) take less time than their Rust twins. See [Speed](#speed).
 - **Hot reload.** `lunula watch` puts new code into the running program on each save. State survives.
-- **Small and readable.** The compiler is less than 16,500 lines of Lunula, with the code generators. It builds from source in some
+- **Small and readable.** The compiler is less than 18,000 lines of Lunula, with the code generators. It builds from source in some
   seconds, with no binary to trust.
 
 ## Quick start
 
-You need a C compiler, `python3`, and `make`. Native builds on x86-64 need `clang` 15 or later.
+You need a C compiler, `python3`, and `make`. These tools bootstrap the compiler on macOS and Linux.
 The tests also need `clang`, and `node` 20 or later.
-Lunula is tested on macOS (Apple silicon) and Linux (x86-64 and arm64).
+CI tests macOS on Apple silicon, Linux on ARM64 and x86-64, and Windows on x86-64.
 
 ```sh
 make                                 # builds bin/lunula, bin/lisp, bin/lunula-hot and bin/lunula-lsp
@@ -79,6 +79,11 @@ To use `lunula` from any folder, link it into a folder of your `PATH`:
 ```sh
 sudo ln -s "$PWD/bin/lunula" /usr/local/bin/lunula
 ```
+
+For Windows x86-64, extract the release zip and keep `bin` and `std` together.
+Run `.\bin\lunula.exe run examples\hello.lun` in PowerShell. To build a Windows executable
+from macOS or Linux, use `bin/lunula build --target windows-x86_64 examples/hello.lun`.
+See [Windows support](docs/LANGUAGE.md#windows-x86-64).
 
 ## Learn it in your browser
 
@@ -136,7 +141,7 @@ flowchart LR
   own --> caps["check<br>capabilities"]
   caps --> prove["prove contracts,<br>remove checks"]
   prove --> mir["MIR, the<br>middle form"]
-  mir --> gen["our ARM64 code,<br>Mach-O or ELF"] --> bin["native binary"]
+  mir --> gen["our ARM64 or x86-64 code,<br>Mach-O, ELF or PE"] --> bin["native binary"]
   mir --> llvm["LLVM IR"] --> clang["clang"] --> bin
   prove --> wasm[".wasm"]
 ```
@@ -179,13 +184,15 @@ These programs are small, and a large program can give a different result.
 
 ## Status
 
-Lunula is at version 0.7. The language can still change. Know these limits before you use it:
+Lunula is at version 0.8. The language can still change. Know these limits before you use it:
 
 - Values that own each other in a circle are never released, as with `Rc` in Rust. Use a `weak` reference for the way back.
 - Programs are single-threaded.
 - `std/net` has plain TCP and no TLS.
 - There is no debugger information and no package manager.
-- Native builds on x86-64 need `clang` on the machine that compiles.
+- Linux programs that call the C library need the glibc dynamic loader.
+  [Standalone executables](docs/LANGUAGE.md#linux-executables) run in an empty container.
+- The Windows archive includes the compiler and watch runner. The language server still needs POSIX.
 
 The [roadmap](docs/ROADMAP.md) shows what comes next.
 

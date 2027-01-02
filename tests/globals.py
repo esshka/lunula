@@ -3,9 +3,9 @@
 
 Each case is a program of its own, because one type that can be null makes the optimizer careful with that type everywhere.
 """
-import os, platform, re, subprocess, sys, tempfile
+import os, re, subprocess, sys, tempfile
+from native import OWN
 L = 'bin/lunula'; fails = 0
-OWN = f'{platform.system()}-{platform.machine()}' in ('Darwin-arm64', 'Linux-aarch64')
 
 def run(*cmd, **env): return subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **env})
 def use(type, body, before=''):                            # it calls itself one time, so it is not copied to a place where the value is known

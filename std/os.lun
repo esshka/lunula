@@ -1,5 +1,6 @@
 ;; os — what fs, proc and term share: errors of the C library, and waiting for descriptors. Not on wasm32.
 (extern strerror [i32] -> Ptr)
+(extern _errno [] -> Ptr)
 (extern __error [] -> Ptr)                                 ; the place of errno on macOS
 (extern __errno_location [] -> Ptr)                        ; and on Linux
 (extern (c-poll "poll") [Ptr i64 i32] -> i32)
@@ -15,7 +16,7 @@
 (defstruct Error [code i64, text str])
 (impl Error (defn show [self] -> str self.text))
 
-(defn- errno-at [] -> Ptr (if-target darwin (__error) (if-target linux (__errno_location) (no-system))))
+(defn- errno-at [] -> Ptr (if-target darwin (__error) (if-target linux (__errno_location) (if-target windows (_errno) (no-system)))))
 (defn- errno [] -> i64 (raw/load32 (errno-at) 0))
 (defn- error [code i64, what str] -> Error (Error code (str what ": " (sys/from-c (strerror code)))))
 (defn- no-zero [name str, what str, path str] -> (Result bool Error) ; what, path: the text of the error
@@ -44,6 +45,7 @@
 ;; Waits until one of these files or sockets can be read or written, or has ended, and gives the ones that are ready.
 ;; ms: the longest time; below 0 there is no limit. After it, both lists are empty.
 (defn poll [read (Vec i64), write (Vec i64), ms i64] -> (Result Ready Error) :performs [fs/Read]
+  (if-target windows (return (win/poll read write ms)) (do))
   (def n (+ (.len read) (.len write)))
   (def set (Bytes/zeroed (* n 8)))
   (each [i fd read] (watch set i fd READ))
