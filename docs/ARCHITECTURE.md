@@ -186,6 +186,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32; readers of lines on files, pipes, a terminal and sockets, and each way around their capability |
 | `libraries` | calls into a shared library, and what happens without it, with both native backends and in a hot build |
+| `keys` | chosen keys do not make a `Map` slow; each run has a different secret, and the output of programs and of the compiler does not depend on it |
 | `hot` | edits to a running program |
 | `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |
 | `fuzz` | random programs with `--paranoid`: a check that was "proved" must never fire |

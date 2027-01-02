@@ -82,6 +82,7 @@
 
 (include "core/heap.lun")
 (include "core/library.lun")
+(include "core/secret.lun")
 
 ;; ============================================================================
 ;; Strings: [length, 4 bytes][number of owners, 4 bytes][bytes][NUL]
@@ -150,25 +151,6 @@
     (def d (- (at a i) (at b i)))
     (when (!= d 0) (return d)))
   (- (.len a) (.len b)))
-
-(defn hash-i64 [x i64] -> i64                              ; the high half is the best one
-  (def a (wrap* (bit-xor x (>>> x 32)) -7046029254386353131))
-  (bit-xor a (>>> a 32)))
-(defn hash-str [s str] -> i64
-  (def p (cstr s))
-  (def n (.len s))
-  (var h (+ n 1))
-  (when (< n 8)
-    (def w (cond ((>= n 4) (bit-or (raw/load32 p 0) (<< (raw/load32 p (- n 4)) 32)))
-                 ((> n 0) (bit-or (raw/load8 p 0) (<< (raw/load8 p (>> n 1)) 8) (<< (raw/load8 p (- n 1)) 16)))
-                 (else 0)))
-    (return (hash-i64 (bit-xor (<< h 56) w))))
-  (var i 0)
-  (while (< (+ i 8) n)
-    (set! h (wrap* (bit-xor h (raw/load i64 p i)) -7046029254386353131))
-    (set! h (bit-xor h (>>> h 32)))
-    (+= i 8))
-  (hash-i64 (bit-xor h (raw/load i64 p (- n 8)))))
 
 ;; ============================================================================
 ;; Vec, Bytes, StringBuilder

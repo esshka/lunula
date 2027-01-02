@@ -1,0 +1,26 @@
+;; What a program sees of a `Map` must be the same with each secret, each backend and as wasm: tests/keys.py compares it.
+;; The secret is there before the first `Map`, also if a global has it.
+(def early (let [m (new (Map str i64))] (.put m "a text of 17 byte" 1) (.put m "b" 2) m))
+(var later (let [m (new (Map i64 i64))] (.put m -1 (.get-or early "b" 0)) m))
+
+(defn order []                                             ; 3000 changes; the last entry fills the place of a removed one
+  (def m (new (Map str i64))) (def n (new (Map i64 i64)))
+  (var x 42)
+  (for [i 0 3000]
+    (set! x (bit-and (+ (* x 1103515245) 12345) 2147483647))
+    (def k (% (>> x 8) 700))
+    (if (= (% i 3) 2)
+        (do (ignore (.remove m (str "the key " k))) (ignore (.remove n k)))
+        (do (.put m (str "the key " k) i) (.put n k i))))
+  (for [i 0 m.len] (println (.key-at m i) "=" (.val-at m i) " " (.key-at n i) "=" (.val-at n i))))
+
+(defn products []                                          ; the high half of a product: one instruction natively, a function in wasm
+  (def v [0 1 -1 3 4294967295 4294967296 -4294967296 -4294967297 6148914691236517205 -7046029254386353131 9223372036854775807 -9223372036854775808])
+  (each [a v] (each [b v] (print (core/mulh a b) " ")))
+  (println ""))
+
+(defn hashes [] (println (hash-of 1) " " (hash-of "a") " " (hash-of "a longer text, of 30 bytes ....")))
+
+(defn main []
+  (println (.get-or early "a text of 17 byte" 0) (.get-or later -1 0) " " early.len later.len)
+  (if (if-target wasm32 false (= (sys/arg 1) "hashes")) (hashes) (do (order) (products))))

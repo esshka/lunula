@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""crypto/random-bytes gives what the system gives, and stops the program if the system fails."""
+"""crypto/random-bytes gives what the system gives. It, and a program with a Map, stop if the system fails."""
 import os, subprocess, sys, tempfile
 FAKE = '''#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 int fake(void *p, size_t n) {
-  if (n > 256 || (n == 88 && getenv("FAIL_LAST"))) return -1;   /* 600 = 256 + 256 + 88 */
+  if (n > 256 || (n == 8 && getenv("FAIL_8")) || (n == 88 && getenv("FAIL_LAST"))) return -1;   /* 600 = 256 + 256 + 88 */
   memset(p, 0xa5, n); return 0;
 }
 #ifdef __APPLE__
@@ -30,4 +30,9 @@ with tempfile.TemporaryDirectory() as d:
     r = run(fake); check(r.stdout == 'a5' * 600 + '\n', 'each byte is from the system', r)
     r = run({**fake, 'FAIL_LAST': '1'})
     check(r.returncode == 1 and r.stdout == '' and 'the system gives no random bytes' in r.stderr, 'a system that fails', r)
+    open(f'{d}/m.lun', 'w').write('(defn main [] (def m (new (Map i64 i64))) (.put m 1 2) (println (.get-or m 1 0)))')
+    subprocess.run(['bin/lunula', 'build', f'{d}/m.lun', '-o', f'{d}/p'], check=True)
+    fake.pop('LUNULA_HASH_SEED', None)
+    r = run(fake); check(r.stdout == '2\n', 'a Map', r)
+    r = run({**fake, 'FAIL_8': '1'}); check(r.returncode == 1 and r.stdout == '' and 'the system gives no random bytes' in r.stderr, 'no secret for a Map', r)
 sys.exit(fails != 0)

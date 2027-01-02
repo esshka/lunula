@@ -31,7 +31,13 @@
   (assert (not (.some? (enc/base64-decode "ab!="))))
   (assert (not (.some? (enc/base64-decode "a==="))))
   (assert= (hash/crc32c-str "123456789") 3808858755)
-  (assert= (hash/crc32c (Bytes/zeroed 32)) 2324772522))
+  (assert= (hash/crc32c (Bytes/zeroed 32)) 2324772522)
+  ;; programs store these, so they must never change
+  (each [i x [0 1 -1 123456789 -9223372036854775808]]
+    (assert= (hash/mix x) (at [0 -7046029252738873940 -9172280018570214421 -4723765816479306051 4586140011432590858] i)))
+  (each [i s ["" "a" "ab" "abc" "abcd" "abcdefg" "abcdefgh" "abcdefghi" "abcdefghijklmnop" "The quick brown fox jumps over the lazy dog"]]
+    (assert= (hash/of-str s) (at [-3567050479735190916 -5445915498982293440 3755645827224024590 8959777053869049911 5716337180806513249
+                                  -7211419589749892226 -2748355017305538371 -5724254413631237873 -7632022850517021469 5910497687188096371] i))))
 
 (defn test-sort []
   (each [n [0 1 2 63 64 65 5000]]

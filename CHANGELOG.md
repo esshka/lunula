@@ -16,6 +16,17 @@ not check. If a script or a CI job fails after this update, it tested less than 
 
 What comes after the file of `lunula run` and `lunula watch` still goes to your program. An empty file is still a correct program.
 
+**A WebAssembly module that uses a `Map` needs one more import, `env.lunula_random`.** A host that gives only `lunula_write` can no longer load such a module:
+add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to its `env`. `web/host.js` and `web/lunula.js` have it. Modules without a `Map` do not change.
+
+### Security
+
+- Keys that somebody prepared no longer make a `Map` slow. Before, the hash of a key had no secret, so it was easy to prepare many keys with the same hash: 40,000
+  such keys in a JSON document cost 75 times more instructions than usual keys, and in a `Map` with `str` or `i64` keys about 2000 times more. Now they cost
+  the same. Each run draws a new secret from the system (`getentropy`), and a program with a `Map` stops if the system gives none. The environment
+  variable `LUNULA_HASH_SEED` sets the secret, for tests. The order of a `Map` is the same as before, and a `Map` still needs no capability.
+  `hash/of-str` and `hash/mix` give the same numbers as before. The form `hash-of` gives a different number in each run: do not store it.
+
 ### Added
 
 - A reader gives the lines of the input, a file or a connection, and takes them from the system in blocks: `(fs/stdin)`, `(fs/reader path)` and
@@ -23,6 +34,11 @@ What comes after the file of `lunula run` and `lunula watch` still goes to your 
   instructions than with `sys/read-line`, which does one system call for each byte and does not change. See [Lines](docs/LANGUAGE.md#lines).
 - `(fs/read-into path b)` adds a file to a `Bytes` and tells if that worked, so a program can tell an empty file from one that it cannot read.
 - `lunula test` takes `--checked-arith` also after the files.
+
+### Changed
+
+- The new hash of a `Map` needs 8% more instructions in `bench/hashmap.lun` (11% as wasm), and 4% less in `bench/words.lun`. The other programs in `bench/` did not change
+  by more than 0.2%, and the compiler needs 2% more.
 
 ### Fixed
 

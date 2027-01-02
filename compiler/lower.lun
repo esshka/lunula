@@ -117,6 +117,7 @@
   (def mark (.len g-held))
   (gen-args n 0 vals)
   (end-held mark)
+  (when (= (.name g) "core/mulh") (unless tail (return (bin-v O-MULH (at vals 0) (at vals 1)))))
   (when tail (drop-held 0) (drop-owned 0))
   (def c (if tail -1 (cls-of (.ret g))))
   (var r -1)

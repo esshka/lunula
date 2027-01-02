@@ -16,7 +16,7 @@ These are the public parts. A change to one of them is a change for users:
 - the syntax and rules in `docs/LANGUAGE.md`
 - the public functions in `std/`, and the procedures of `std/lisp`
 - commands, options, exit codes, and error codes such as `type_mismatch`
-- the wasm interface: export names, `env.lunula_write`, `env.lunula_dom`
+- the wasm interface: export names, `env.lunula_write`, `env.lunula_dom`, `env.lunula_random`
 
 If the prover gets weaker, some `--strict` programs no longer compile. That is a breaking change too.
 One exception: to fix a wrong proof is always a patch.

@@ -42,6 +42,9 @@ export function page(root, send) {
   return ops => { for (const [op, ...args] of ops) act[op](...args); };
 }
 
+// For the hash of a `Map`. It can run before the module has its memory.
+export const random = () => crypto.getRandomValues(new BigInt64Array(1))[0];
+
 export async function start(url, root = document.body) {
   let mem, exports;
   const show = page(root, (h, v) => exports.on_event(h, v));
@@ -51,6 +54,7 @@ export async function start(url, root = document.body) {
       (fd === 2n ? console.error : console.log)(s.replace(/\n$/, ''));
     },
     lunula_dom(p, n) { show(decode(mem.buffer, p, n)); },
+    lunula_random: random,
   };
   ({ instance: { exports } } = await WebAssembly.instantiateStreaming(fetch(url), { env }));
   mem = exports.memory;

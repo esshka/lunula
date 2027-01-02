@@ -1,0 +1,97 @@
+;; What chosen keys cost in a `Map`: tests/keys.py runs this with different secrets.
+;;   old        keys with the same old hash, which `hash/mix` and `hash/of-str` still have, and keys with a pattern
+;;   find F     writes keys to the file F that have almost the same hash with the secret of this run
+;;   use F      what the keys from F cost in this run
+
+(defn (cost K) [m (Map K i64)] -> i64                      ; how many groups of slots the searches for all keys look at
+  (var sum 0)
+  (def mask m.mask)
+  (for [i 0 m.len]
+    (def k (.key-at m i))
+    (def home (bit-and (>>> (hash-of k) 32) (bit-and mask -4)))
+    (+= sum (+ 1 (/ (bit-and (- (bit-and (.find m k) -4) home) mask) 4))))
+  sum)
+(defn (map-of K) [keys (Vec K)] -> (Map K i64)
+  (def m (new (Map K i64)))
+  (each [k keys] (.put m k 1))
+  (assert= m.len (.len keys))
+  m)
+(defn (ratio K) [keys (Vec K)] -> i64 (/ (* 100 (cost (map-of keys))) (.len keys))) ; 100: each key is in its first group
+
+(def GOLDEN -7046029254386353131)
+(defn inverse [] -> i64                                    ; of GOLDEN, modulo 2^64
+  (var x GOLDEN)
+  (for [i 0 6] (set! x (wrap* x (wrap- 2 (wrap* GOLDEN x)))))
+  x)
+(defn undo-mix [h i64] -> i64                              ; the key with (hash/mix key) = h
+  (def a (bit-xor h (>>> h 32)))
+  (def b (wrap* a (inverse)))
+  (bit-xor b (>>> b 32)))
+(defn text-of [a i64, b i64] -> str
+  (def t (Bytes/zeroed 16))
+  (raw/store t.data 0 a) (raw/store t.data 8 b)
+  (.to-str t))
+(defn old-step [h i64, w i64] -> i64 (def a (wrap* (bit-xor h w) GOLDEN)) (bit-xor a (>>> a 32)))
+
+(def N 40000)
+(defn usual [] -> (Vec i64) (def v (new (Vec i64))) (for [i 0 N] (.push v (undo-mix (wrap* i -3335678366873096957)))) v)
+(defn old-ints [] -> (Vec i64) (def v (new (Vec i64))) (for [i 0 N] (.push v (undo-mix i))) v) ; the high half of the hash is 0
+(defn old-texts [] -> (Vec str)
+  (def v (new (Vec str)))
+  (for [i 0 N] (def w (+ 1000 i)) (.push v (text-of w (bit-xor (old-step 17 w) (undo-mix i)))))
+  v)
+(defn check [what str, got i64, most i64]
+  (println what " " got)
+  (assert (<= got most)))
+
+(defn patterns [most i64]                                  ; keys that a simple hash puts into few places
+  (for [s 0 49]
+    (def v (new (Vec i64)))
+    (for [i 0 N] (.push v (<< i s)))
+    (check (str "i << " s) (ratio v) most))
+  (def far (new (Vec i64)))
+  (for [i 0 (/ N 2)] (.push far i) (.push far (bit-not i)))
+  (check "i and its complement" (ratio far) most)
+  (each [pre ["" "a" "user-" "12345678" "0123456789abcdef" "a text that is a little longer than the others: "]]
+    (def a (new (Vec str))) (def b (new (Vec str)))
+    (for [i 0 N] (.push a (str pre i)) (.push b (str (+ 1000000 i) pre)))
+    (check (str "`" pre "` first") (ratio a) most)
+    (check (str "`" pre "` last") (ratio b) most))
+  (def same (new (Vec str)))                               ; texts of one letter: only the length is different
+  (var s "")
+  (for [i 0 3000] (.push same s) (set! s (str s "a")))
+  (check "one letter" (ratio same) most))
+
+(defn old []
+  (def most (/ (* 3 (ratio (usual))) 2))
+  (println "usual " (ratio (usual)))
+  (each [k (old-ints)] (assert= (>>> (hash/mix k) 32) 0))
+  (each [k (old-texts)] (assert= (>>> (hash/of-str k) 32) 0))
+  (check "old i64" (ratio (old-ints)) most)
+  (check "old str" (ratio (old-texts)) most)
+  (patterns most))
+
+(defn find-keys [file str]                                 ; 2000 keys of each type with the same first group in a Map of 2000 keys
+  (def sb (new StringBuilder))
+  (var k 0)
+  (for [n 0 2000]
+    (while (!= (bit-and (>>> (hash-of k) 32) 4092) 0) (inc! k))
+    (.push-i64 sb k) (.push sb "\n")
+    (inc! k))
+  (set! k 0)
+  (for [n 0 2000]
+    (while (!= (bit-and (>>> (hash-of (str "key" k)) 32) 4092) 0) (inc! k))
+    (.push sb (str "key" k "\n"))
+    (inc! k))
+  (assert (fs/write-text file (.finish sb))))
+(defn use-keys [file str]
+  (def ints (new (Vec i64))) (def texts (new (Vec str)))
+  (each [l (str/split (fs/read-text file) \newline)]
+    (cond ((= l "") (do)) ((str/starts-with l "key") (.push texts l)) (else (.push ints (str/to-i64 l)))))
+  (println (ratio ints) " " (ratio texts)))
+
+(defn main []
+  (def what (sys/arg 1))
+  (cond ((= what "old") (old))
+        ((= what "find") (find-keys (sys/arg 2)))
+        (else (use-keys (sys/arg 2)))))

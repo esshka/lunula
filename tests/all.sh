@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url json octagon soundness effects derive arm64 backends loops overflow net libraries os crypto hot lsp fuzz"
+ALL="examples runner calls fmt errors wasm web asan memory owners defer lisp url json octagon soundness effects derive arm64 backends loops overflow net libraries os crypto keys hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -102,6 +102,7 @@ t_crypto() {
   tests/asan.sh tests/crypto.lun > "$T/ca" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ca"; ok $r "AddressSanitizer: crypto"
   python3 tests/secrets.py; ok $? "random bytes come from the system, or the program stops"
 }
+t_keys() { python3 tests/keys.py; ok $? "chosen keys do not make a Map slow, and its secret changes nothing else"; }
 t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"
   python3 tests/lines.py; ok $? "fs/Reader and net/Reader: streams that stay open, and their capabilities"; }
 t_libraries() { python3 tests/library.py; ok $? "functions of a shared library, loaded at the first call"; }

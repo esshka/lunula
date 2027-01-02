@@ -1,5 +1,5 @@
 // The Lunula compiler and its programs in a browser or in node. Nothing here touches the page.
-import { decode } from './host.js';
+import { decode, random } from './host.js';
 import { forms } from './syntax.js';
 
 const enc = new TextEncoder();
@@ -39,6 +39,7 @@ function system(files, write, dom) {
     },
     fclose: () => 0n,
     unlink: p => files.delete(path(p)) ? 0n : -1n,
+    lunula_random: random,
     getentropy: (p, n) => { crypto.getRandomValues(bytes(p, n)); return 0n; },
     clock_gettime: (_, p) => {
       const ns = BigInt(Math.round(performance.now() * 1e6));

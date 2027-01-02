@@ -46,7 +46,9 @@ Integer arithmetic wraps, or stops the program with [`--checked-arith`](#overflo
 
 `(.field x)` or `x.field` reads a field (`x` a local or global), `(.method x args)` calls a method, `(at v i)` indexes.
 `(.get m k)`, `(.get-or m k d)` and `(.put m k v)` use a `Map`. To change a value with one search, ask for its place:
-`(def e (.entry counts word 0)) (+= (at counts.vals e) 1)`.
+`(def e (.entry counts word 0)) (+= (at counts.vals e) 1)`. Its order is the order in which the keys came; `remove` moves the last entry to the free place.
+Each run has a secret for the hash of the keys, so text from outside cannot make a `Map` slow on purpose. The environment variable
+`LUNULA_HASH_SEED` (any text) sets the secret: use it only for tests. `hash/of-str` and `hash/mix` have no secret, and their results never change: you can store them.
 `(fn [x i64] -> i64 ...)` is a closure; it captures by copy. As an argument, it can leave out the types that the
 function already knows: `(.map xs (fn [x] (* x 2)))`. A function with `-> never` must not reach its end.
 A `Result` that nobody uses is an error, because a failure would be lost: use `match` or `try!`, or say `(ignore e)`.
@@ -655,8 +657,10 @@ Without a library name, `extern` finds only functions of the C library. `:from` 
 ### WebAssembly
 
 With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s
-are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `env.lunula_dom` if it uses `ui`, and each
-`extern` that it calls. A failure prints its message and then traps. Floats print with up to 9 decimals.
+are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `env.lunula_dom` if it uses `ui`, `env.lunula_random` if it
+uses a `Map`, and each `extern` that it calls. `lunula_random` takes nothing and gives 64 random bits:
+`() => crypto.getRandomValues(new BigInt64Array(1))[0]`. Each instance calls it two times for the secret of its `Map`s, often before the host has the
+memory of the module. If it gives the same number two times, the module stops. There is no weaker source. A failure prints its message and then traps. Floats print with up to 9 decimals.
 `web/host.js` is a ready browser host, and `web/app.html` is a page for it.
 
 `(if-target wasm32 a b)` compiles only `a` for wasm32, and only `b` for other targets. In place of `wasm32`, `darwin` and `linux` name
