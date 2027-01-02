@@ -148,9 +148,12 @@
     (else (vc-fail))))
 (defn vk-pre [n i64] -> i64 (def old vc-to) (set! vc-to vc-pre) (def r (vk n)) (set! vc-to old) r)
 
+(defn fits-range [i Ins, size i64] -> bool                 ; x - first < size: is it the same in one lane, where x - first can wrap?
+  (and (is-plus-k i) (fits (.a i)) (<= (k-of (.b i)) 0) (>= (k-of (.b i)) (- (lane-mask))) (> size 0) (<= size (+ (lane-mask) 1))
+       (<= (- size (k-of (.b i))) (+ (lane-mask) 1))))
 (defn in-mask [op i64, a i64, b i64, fl bool, u i64] -> i64 ; lanes of ones where a (op) b
   (when (and fl (!= vc-w 8)) (return (vc-fail)))
-  (unless (or fl (and (fits a) (fits b))) (return (vc-fail)))
+  (unless (or fl (and (fits a) (fits b)) (and (= op O-ULT) (is-k b) (fits-range (at vn-def a) (k-of b)))) (return (vc-fail)))
   (def x (in-lanes a u)) (def y (in-lanes b u))
   (when fl
     (return (cond ((= op O-EQ) (vop V-FEQ x y -1 0)) ((= op O-NE) (vop V-NOT (vop V-FEQ x y -1 0) -1 -1 0))

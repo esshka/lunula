@@ -37,6 +37,11 @@ add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to it
 
 ### Changed
 
+- Programs that look at letters, digits and spaces are faster on ARM64. Several tests of one integer against numbers become one test without a wrong
+  guess of the processor: a range such as `(and (>= c 65) (<= c 90))`, two ranges that differ in one bit, as `a` to `z` and `A` to `Z`, and three or more
+  numbers that are at most 63 apart, as in `(or (= c 32) (= c 9) (= c 10) (= c 13))`. It works with `or`, `and`, `not`, `if`, `cond` and `match`, also if the tests are in a
+  function of their own. A loop that counts letters does several trips at once now. Counting the letters of 40 million numbers took 495 million cycles on an Apple M1 Max and takes
+  62 million now; the spaces, 169 and 119. The results are the same. Builds through LLVM and for wasm32 do not change.
 - The compiler proves `a[i + c]` after the test `(< (+ i c) (.len a))`, if `i` is at most a length, as in a loop from 0. So loops over pairs, loops that
   take four elements for each trip, and parsers that look ahead lose these checks, and `--strict` accepts them. If `i + c` can wrap, the check stays.
 - `new` and `Bytes/zeroed` stop with `allocation size out of range` for more than 2^57 bytes. The limit was 2^60, and no computer has so much memory.

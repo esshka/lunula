@@ -53,10 +53,22 @@ class G:
             if k < .93: return f'(- {e(t)})'
             if k < .96: return f'(ask-f {e(t)} {e("i64")})'
             return f'(% {e(t)} 3.5)'
+        if k < .5: return s.chain(s.pick('i64', env) if k < .45 else e('i64'))
         u = r.choice(['i64', 'i64', 'f64'])
         if k < .85: return f'({r.choice("= != < <= > >=".split())} {e(u)} {e(u)})'
         if k < .95: return f'({r.choice(["and", "or"])} {e(t)} {e(t)})'
         return f'(not {e(t)})'
+    def chain(s, x):                                       # several tests of one value, which compiler/ranges.lun can join
+        r = s.r; v = s.name(); a = r.choice(INTS) if r.random() < .3 else r.randint(-20, 20); w = r.choice([0, 1, 5, 9, 25, -2])
+        n = lambda d: max(-1 << 63, min((1 << 63) - 1, a + d))
+        def two(d): ts = [f'(>= {v} {n(d)})', f'(<= {v} {n(d + w)})']; r.shuffle(ts); return f'(and {" ".join(ts)})'
+        k = r.random(); ns = [n(r.randint(0, r.choice([8, 63, 64]))) for _ in range(r.randint(3, 6))]
+        if k < .25: t = two(0)
+        elif k < .4: t = f'(or (< {v} {n(0)}) (> {v} {n(w)}))'
+        elif k < .6: t = f'(or {two(0)} {two(r.choice([1, 2, 4, 8, 16, 32, 24]))})'
+        elif k < .8: t = '(or ' + ' '.join(f'(= {v} {c})' for c in ns) + ')'
+        else: t = '(and ' + ' '.join(f'(!= {v} {c})' for c in ns) + ')'
+        return f'(let [{v} {x}] {t})'
     def body(s, env, n):
         r = s.r; out = []; env = list(env)
         for _ in range(n):

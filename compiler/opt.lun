@@ -90,7 +90,9 @@
   (into-ssa f)
   (clean f)
   (when (and op-settled (> (.len lp-head) 0) (drop-checks f)) (clean f))
-  (when (pick-all f) (after f "pick-all") (clean f))
+  (def joined (and (> (.len lp-head) 0) (join-tests f false)))
+  (when joined (after f "join-tests"))
+  (when (or (pick-all f) joined) (after f "pick-all") (clean f))
   (when (hoist f) (after f "hoist") (clean f)))
 (defn last-steps [f MFn]
   (set! vn-direct false)
@@ -115,12 +117,16 @@
   (while (and (> (.len lp-head) 0) (< more 6) (plan-scan f)) (inc! more) (from-ssa f) (add-scan f) (improve f))
   (when (> n 0) (from-ssa f) (improve f))                  ; what became straight code is one block now
   (when (slp f) (clean f) (when (hoist f) (clean f)))
-  (when (has-heap-calls f)                                 ; after this, nobody knows that new objects are new
+  (def joined (join-tests f true))
+  (when joined (after f "join-tests"))
+  (def picked (and joined (pick-all f)))
+  (def heap (has-heap-calls f))
+  (when heap                                               ; after this, nobody knows that new objects are new
     (from-ssa f)
     (use-small f)
     (set! in-only true) (inline-calls f) (set! in-only false)
-    (into-ssa f)
-    (clean f))
+    (into-ssa f))
+  (when (or picked heap) (clean f))
   (combine f)
   (no-dead f)
   (out-of-ssa f))

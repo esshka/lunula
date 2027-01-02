@@ -289,6 +289,13 @@
      (set! (.k i) (if (is-lane b 1) 1 0)) (set! (.b i) (rep (.a (at vn-def b)))) AGAIN)
     (else KEEP)))
 
+(defn as-compare [i Ins] -> i64                            ; a (op) b ? 1 : 0 is the comparison itself
+  (def t (at (.args i) 0)) (def u (at (.args i) 1))
+  (unless (and (is-k t) (is-k u) (= (+ (k-of t) (k-of u)) 1) (or (= (k-of t) 1) (= (k-of u) 1))) (return KEEP))
+  (set! (.op i) M-CMP) (set! (.args i) g-noints)
+  (when (= (k-of u) 1) (set! (.n i) (not-op (.n i))))
+  AGAIN)
+
 (var vn-direct false)                                      ; did a call of an address become a call of a function?
 (defn is-fn-address [v i64] -> bool (and (= (made-by v) M-ADR) (= (.kind (at m-syms (.n (at vn-def v)))) Y-FN)))
 (defn simpler [i Ins] -> i64                               ; the register with the same result, KEEP or AGAIN
@@ -316,7 +323,7 @@
      (if (= (at (.args i) 0) (at (.args i) 1))
          (at (.args i) 0)
          (if (= (.w i) 1) KEEP
-             (do (def r (simpler-cmp i)) (if (>= r 0) (at (.args i) (- 1 r)) r)))))
+             (do (def r (simpler-cmp i)) (cond ((>= r 0) (at (.args i) (- 1 r))) ((= r KEEP) (as-compare i)) (else r))))))
     (else KEEP)))
 
 (defn to-jump [i Ins, b i64] (set! (.op i) M-JMP) (set! (.n i) b) (set! (.a i) -1) (set! (.b i) -1) (set! (.w i) 0) (set! (.args i) g-noints))

@@ -11,16 +11,15 @@
 
 ;; --- selections ------------------------------------------------------------------------------------------
 
+(defn is-quick [i Ins] -> bool                            ; can this run also when nobody needs it?
+  (and (is-pure i) (< (.op i) M-V) (not (and (= (.op i) M-BIN) (or (= (.n i) O-DIV) (= (.n i) O-REM))))
+       (not (and (= (.op i) M-FBIN) (= (.n i) O-DIV))) (not (and (= (.op i) M-UN) (= (.n i) U-SQRT)))))
 (defn small-side [f MFn, s i64, b i64, m i64] -> bool      ; does block s only calculate something small between b and m?
   (when (= s m) (return true))
   (def x (bk f s))
   (def n (- (.len (.code x)) 1))
   (when (or (.cold x) (> n 2) (!= (.len (at lo-pre s)) 1) (!= (.op (block-end x)) M-JMP) (!= (.n (block-end x)) m)) (return false))
-  (for [k 0 n]
-    (def i (at (.code x) k))
-    (when (or (not (is-pure i)) (>= (.op i) M-V) (and (= (.op i) M-BIN) (or (= (.n i) O-DIV) (= (.n i) O-REM)))
-              (and (= (.op i) M-FBIN) (= (.n i) O-DIV)) (and (= (.op i) M-UN) (= (.n i) U-SQRT)))
-      (return false)))
+  (for [k 0 n] (unless (is-quick (at (.code x) k)) (return false)))
   true)
 
 (defn pick-block [f MFn, b i64] -> bool

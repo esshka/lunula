@@ -162,6 +162,7 @@ CPU time on an Apple M1 Max, one core, `rustc 1.101 -Copt-level=3`:
 | `closures` | `map`, `filter` and `fold` with closures | 72 ms | 77 ms | 0.94 |
 | `fib` | recursive calls | 240 ms | 326 ms | 0.74 |
 | `hashmap` | count 5M numbers in a map | 133 ms | 173 ms | 0.77 |
+| `letters` | find letters and words in a text of 4M bytes, 20 times | 202 ms | 266 ms | 0.76 |
 | `mandelbrot` | `f64` in a loop that ends early | 18 ms | 64 ms | 0.28 |
 | `matmul` | multiply two matrices of 400 x 400 | 11 ms | 13 ms | 0.84 |
 | `nbody` | structs of `f64` | 137 ms | 141 ms | 0.97 |

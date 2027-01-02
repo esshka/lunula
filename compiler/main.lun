@@ -41,6 +41,7 @@
 (include "gvn.lun")
 (include "hoist.lun")
 (include "combine.lun")
+(include "ranges.lun")
 (include "loops.lun")
 (include "promote.lun")
 (include "vector.lun")

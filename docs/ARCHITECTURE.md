@@ -96,6 +96,7 @@ directions. A pass that changes loops makes a plan in SSA form, then changes pla
 | `gvn.lun`, `fold.lun`, `memory.lun` | one calculation instead of two equal ones, known results, what memory holds, dead code |
 | `hoist.lun`, `promote.lun` | work moves out of loops; a field that a loop writes lives in a register |
 | `combine.lun` | two calculations in one instruction, short branches to selections |
+| `ranges.lun` | several tests of one integer against numbers, such as `(and (>= c 65) (<= c 90))`, become one test without a branch |
 | `loops.lun` | the test goes to the end; short loops become straight code; a loop with a test on its counter becomes two |
 | `vops.lun`, `vector.lun`, `vloop.lun` | loops that do several trips at once |
 | `jam.lun`, `lockstep.lun` | nested loops: several rows at once; several points at once that stop at different trips |
@@ -181,7 +182,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `derive` | what `std/derive` writes, with each target; what it must refuse; `fields` in macros |
 | `arm64` | each instruction form against a table that `clang` made |
 | `backends` | random programs print the same from our own backend, from LLVM, and with calls replaced by effects |
-| `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; reads that only happen after a test; random loops, and random objects with several names, that must do the same as with LLVM; what a message or a handler sees after a loop that stops |
+| `loops` | a program for each pass of the optimizer; counters that go past the end of `i64`; reads that only happen after a test; tests of one value that become one test; random loops, and random objects with several names, that must do the same as with LLVM; what a message or a handler sees after a loop that stops |
 | `overflow` | `--checked-arith`: fixed programs, `std/` with the option, and random programs from our own backend, LLVM and wasm against exact integers |
 | `net` | `std/net`: a client, a server, and a client and a server in Lunula that talk to each other |
 | `os` | folders, programs, `os/poll`, and the terminal in a pty; the capability of each function, and its error on wasm32; readers of lines on files, pipes, a terminal and sockets, and each way around their capability |

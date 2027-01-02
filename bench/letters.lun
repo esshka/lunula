@@ -1,0 +1,21 @@
+;; A text of 4M letters, digits, spaces and signs, 20 times: how many letters and words, and a hash of it in small letters.
+(defn letter? [c i64] -> bool (or (and (>= c 97) (<= c 122)) (and (>= c 65) (<= c 90))))
+(defn space? [c i64] -> bool (or (= c 32) (= c 9) (= c 10) (= c 13)))
+(defn lower [c i64] -> i64 (if (and (>= c 65) (<= c 90)) (+ c 32) c))
+(defn main []
+  (def n 4000000)
+  (def text (Bytes/zeroed n))
+  (var x 42)
+  (for [i 0 n]
+    (set! x (bit-and (+ (* x 1103515245) 12345) 2147483647))
+    (set! (at text i) (bit-and (>> x 8) 127)))
+  (var letters 0) (var words 0) (var hash 0)
+  (for [r 0 20]
+    (for [i 0 n] (when (letter? (at text i)) (inc! letters)))
+    (var inside false)
+    (for [i 0 n]
+      (def space (space? (at text i)))
+      (when (and inside space) (inc! words))
+      (set! inside (not space)))
+    (for [i 0 n] (set! hash (bit-xor (* hash 31) (lower (at text i))))))
+  (println letters " " words " " hash))

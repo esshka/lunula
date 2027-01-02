@@ -123,7 +123,7 @@ for (const { name, bad, good, code, out } of demos) {
 }
 same(`${native(read('web/logo.lun'), 'run')}\n`, read('web/home/logo.svg'), 'web/logo.lun draws web/home/logo.svg');
 same(Object.entries(speed).map(([p, row]) => `${p} ${row.join(' ')}`), [...read('README.md').matchAll(/^\| `(\w+)` \|[^|]*\| (\d+) ms \| (\d+) ms \| ([\d.]+) \|/gm)].map(m => m.slice(1).join(' ')), 'the home page has the times of README.md');
-same(Object.values(speed).filter(([ours, rust]) => ours < rust).length, 12, 'home page: 12 of 12');
+same(Object.values(speed).filter(([ours, rust]) => ours < rust).length, 13, 'home page: 13 of 13');
 for (const caps of [[], ...CAPS.map(c => [c]), CAPS]) {
   const { out } = here(promised(caps), 'verify');
   same(promises.map(p => refusal(out, p.name) ?? null), promises.map(p => caps.includes(p.needs) ? null : p.needs), `home page, capabilities [${caps}]`);

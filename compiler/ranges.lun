@@ -1,0 +1,360 @@
+;; ranges.lun — several tests of one integer x against numbers become one test. Needs SSA form and the tables of gvn.
+;;
+;; Nothing here looks at the shape of the tests. Each way out of a group of blocks gets the exact set of all x that take it.
+;; So the order of the tests, `not`, two equal tests and empty ranges need no rules of their own. If there are two ways out, and one
+;; of the sets has a cheap test, that test replaces the group:
+;;   one range                            x - first < size, unsigned
+;;   two ranges that differ in one bit    the same for x | bit
+;;   a set from a to a + 63 at most       bit x - a of a number, if x - a <= 63, unsigned
+
+;; --- sets of integers: first, last, first, last ... in order, with a gap between two ranges ------------------------------
+
+(defn no-ints [] -> (Vec i64) (new (Vec i64)))
+(defn outside [s (Vec i64)] -> (Vec i64)
+  (def out (no-ints))
+  (var from (i64-min)) (var open true)
+  (for [k 0 (/ (.len s) 2)]
+    (def a (at s (* k 2))) (def b (at s (+ (* k 2) 1)))
+    (when (< from a) (.push out from) (.push out (- a 1)))
+    (if (= b (i64-max)) (set! open false) (set! from (+ b 1))))
+  (when open (.push out from) (.push out (i64-max)))
+  out)
+(defn in-both [s (Vec i64), t (Vec i64)] -> (Vec i64)
+  (def out (no-ints))
+  (var i 0) (var j 0)
+  (while (and (< i (.len s)) (< j (.len t)))
+    (def a (omax (at s i) (at t j))) (def b (omin (at s (+ i 1)) (at t (+ j 1))))
+    (when (<= a b) (.push out a) (.push out b))
+    (if (< (at s (+ i 1)) (at t (+ j 1))) (+= i 2) (+= j 2)))
+  out)
+(defn in-one [s (Vec i64), t (Vec i64)] -> (Vec i64) (outside (in-both (outside s) (outside t))))
+(defn that-hold [op i64, k i64] -> (Vec i64)               ; the x for which x (op) k
+  (cond ((= op O-EQ) (two k k))
+        ((= op O-LE) (two (i64-min) k))
+        ((= op O-GE) (two k (i64-max)))
+        ((and (= op O-ULT) (>= k 0)) (if (= k 0) (no-ints) (two 0 (- k 1))))
+        ((= op O-ULT) (in-one (two 0 (i64-max)) (if (= k (i64-min)) (no-ints) (two (i64-min) (- k 1)))))
+        (else (outside (that-hold (not-op op) k)))))
+(defn before-add [s (Vec i64), n i64] -> (Vec i64)         ; the x for which x + n is in s; the sum can go past the end of i64
+  (var out (no-ints))
+  (for [k 0 (/ (.len s) 2)]
+    (def a (- (at s (* k 2)) n)) (def b (- (at s (+ (* k 2) 1)) n))
+    (set! out (in-one out (if (<= a b) (two a b) (in-one (two (i64-min) b) (two a (i64-max)))))))
+  out)
+
+;; --- which x give a value ------------------------------------------------------------------------------------------------
+
+(var jt-x -1)                                              ; the register that all tests of a group look at
+(var jt-ok true)                                           ; false: something depends on more than x
+(var jt-seen (new (Vec (Vec i64))))                        ; the different tests of x
+(var jt-left 0)                                            ; how many steps are left: a tree of choices can be large
+(var jt-nums (new (Vec Ins))) (var jt-one -1) (var jt-zero -1) ; 1 and 0 for the results of comparisons
+
+(defn is-choice [f MFn, i Ins] -> bool                     ; a comparison with a number that gives one of two values
+  (and (or (= (.op i) M-CMP) (and (= (.op i) M-PICK) (= (.w i) 0))) (is-k (.b i)) (= (at (.cls f) (.a i)) T-I)))
+(defn gives-k [f MFn, v i64, deep i64] -> bool             ; is v always one of some numbers?
+  (def i (at vn-def v))
+  (or (= (.op i) M-INT) (and (> deep 0) (is-choice f i) (or (= (.op i) M-CMP) (and (gives-k f (at (.args i) 0) (- deep 1)) (gives-k f (at (.args i) 1) (- deep 1)))))))
+(defn x-of [f MFn, v i64] -> i64                           ; what a test of v really looks at
+  (var x v) (var n 0) (var going true)
+  (while (and going (< n 8))
+    (inc! n)
+    (def i (at vn-def x))
+    (set! going (or (is-plus-k i) (and (is-choice f i) (gives-k f x 8))))
+    (when going (set! x (.a i))))
+  x)
+(defn note-test [s (Vec i64)]
+  (for [k 0 (.len jt-seen)] (when (or (same-args (at jt-seen k) s) (same-args (at jt-seen k) (outside s))) (return)))
+  (.push jt-seen s))
+(defn x-for [f MFn, v i64, s (Vec i64)] -> (Vec i64)       ; the x for which the value of v is in s
+  (dec! jt-left)
+  (def i (at vn-def v))
+  (cond ((= v jt-x) (note-test s) s)
+        ((= (.op i) M-INT) (if (= (.len (in-both s (two (.n i) (.n i)))) 0) (no-ints) (outside (no-ints))))
+        ((or (< jt-left 0) (not (or (is-plus-k i) (is-choice f i)))) (set! jt-ok false) (no-ints))
+        ((= (.op i) M-BIN) (x-for f (.a i) (before-add s (k-of (.b i)))))
+        (else (def yes (x-for f (.a i) (that-hold (.n i) (k-of (.b i)))))
+              (in-one (in-both yes (x-for f (way-of i 0) s)) (in-both (outside yes) (x-for f (way-of i 1) s))))))
+(defn way-of [i Ins, n i64] -> i64                         ; the value of a choice if its comparison is true (n = 0), or false
+  (cond ((= (.op i) M-PICK) (at (.args i) n))
+        ((= n 0) (when (< jt-one 0) (set! jt-one (rare-num 1))) jt-one)
+        (else (when (< jt-zero 0) (set! jt-zero (rare-num 0))) jt-zero)))
+(defn rare-num [n i64] -> i64 (def i (new-ins M-INT (vn-reg T-I) -1 n)) (set! (at vn-def (.d i)) i) (.push jt-nums i) (.d i))
+
+;; --- the ways out of a group ---------------------------------------------------------------------------------------------
+
+(var jt-to (new (Vec i64)))                                ; way -> the block where it goes
+(var jt-vals (new (Vec (Vec i64))))                        ; way -> the values that it brings for the phis there
+(var jt-sets (new (Vec (Vec i64))))                        ; way -> all x that take it
+
+(var jt-head (new (Vec i64))) (var jt-pre (new (Vec i64))) ; loop -> its first block, and the block in front of it or -1
+
+(defn same-value [a i64, b i64] -> bool (or (= a b) (and (is-k a) (is-k b) (= (k-of a) (k-of b)))))
+(defn add-way [f MFn, to i64, vals (Vec i64), s (Vec i64)] ; a value that is a choice by x makes two ways
+  (dec! jt-left)
+  (when (< jt-left 0) (set! jt-ok false))
+  (when (or (= (.len s) 0) (not jt-ok)) (return))
+  (when (and (>= to 0) (only-passes f to)) (pass-on f to vals s) (return))
+  (for [k 0 (.len vals)]
+    (def i (at vn-def (at vals k)))
+    (when (and (is-choice f i) (= (x-of f (.a i)) jt-x))
+      (def yes (x-for f (.a i) (that-hold (.n i) (k-of (.b i)))))
+      (def a (copy-i vals)) (def b (copy-i vals))
+      (set! (at a k) (way-of i 0)) (set! (at b k) (way-of i 1))
+      (add-way f to a (in-both s yes))
+      (add-way f to b (in-both s (outside yes)))
+      (return)))
+  (for [w 0 (.len jt-to)]
+    (var same (= (at jt-to w) to))
+    (when same (for [k 0 (.len vals)] (unless (same-value (at (at jt-vals w) k) (at vals k)) (set! same false))))
+    (when same (set! (at jt-sets w) (in-one (at jt-sets w) s)) (return)))
+  (.push jt-to to) (.push jt-vals vals) (.push jt-sets s))
+;; A block with only phis and a jump to a place where other paths come in too: nobody else reads its phis, so a way can go
+;; directly to the next block.
+(defn only-passes [f MFn, b i64] -> bool
+  (def code (.code (bk f b)))
+  (def e (block-end (bk f b)))
+  (def n (.len code))
+  (and (= (.op e) M-JMP) (or (= n 1) (= (.op (at code (- n 2))) M-PHI)) (> (.len (at lo-pre (.n e))) 1) (not (is-loop-head (.n e)))))
+(defn pass-on [f MFn, b i64, vals (Vec i64), s (Vec i64)]
+  (def code (.code (bk f b)))
+  (def u (.n (block-end (bk f b))))
+  (def out (phis-from f u b))
+  (for [k 0 (.len out)]
+    (for [q 0 (.len vals)] (when (= (.d (at code q)) (at out k)) (set! (at out k) (at vals q)) (break))))
+  (add-way f u out s))
+(defn phis-from [f MFn, b i64, from i64] -> (Vec i64)      ; the values that the path from `from` brings to b
+  (def vals (no-ints)) (def code (.code (bk f b)))
+  (var k 0)
+  (while (= (.op (at code k)) M-PHI) (.push vals (phi-from (at code k) from)) (inc! k))
+  vals)
+(defn start-ways []
+  (set! jt-ok true) (set! jt-left 400)
+  (.clear jt-seen) (.clear jt-to) (.clear jt-vals) (.clear jt-sets))
+(defn no-nums [] (set! jt-nums (new (Vec Ins))) (set! jt-one -1) (set! jt-zero -1))
+
+(defn ends-in-test [f MFn, e Ins] -> bool                  ; not a rare way: other passes look for those checks
+  (and (= (.w e) 0) (or (= (.op e) M-BR) (and (= (.op e) M-BRC) (is-k (.b e)) (= (at (.cls f) (.a e)) T-I)))))
+(defn ways-from [f MFn, b i64, s (Vec i64)]               ; the ways out of block b for the x in s
+  (def e (block-end (bk f b)))
+  (when (= (.op e) M-JMP) (add-way f (.n e) (phis-from f (.n e) b) s) (return))
+  (def yes (if (= (.op e) M-BR) (x-for f (.a e) (that-hold O-NE 0)) (x-for f (.a e) (that-hold (.n e) (k-of (.b e))))))
+  (for [j 0 2]
+    (def t (at (.args e) j))
+    (add-way f t (phis-from f t b) (in-both s (if (= j 0) yes (outside yes))))))
+(defn add-member [f MFn, b i64]                            ; what went out to b goes on from there
+  (var s (no-ints)) (var n 0)
+  (for [w 0 (.len jt-to)]
+    (if (= (at jt-to w) b)
+        (set! s (in-one s (at jt-sets w)))
+        (do (set! (at jt-to n) (at jt-to w)) (set! (at jt-vals n) (at jt-vals w)) (set! (at jt-sets n) (at jt-sets w)) (inc! n))))
+  (.truncate jt-to n) (.truncate jt-vals n) (.truncate jt-sets n)
+  (ways-from f b s))
+(defn find-ways [f MFn, group (Vec i64)]                   ; each block of the group comes after all blocks that go to it
+  (start-ways)
+  (ways-from f (at group 0) (outside (no-ints)))
+  (for [k 1 (.len group)] (add-member f (at group k))))
+
+(defn extra-work [f MFn, b i64] -> i64                     ; what block b calculates besides its tests, or 9 if it cannot be in a group
+  (def code (.code (bk f b)))
+  (def e (block-end (bk f b)))
+  (if (= (.op e) M-JMP)
+      (when (is-loop-head (.n e)) (return 9))              ; loops keep the blocks that shape-loops made
+      (unless (and (ends-in-test f e) (= (x-of f (.a e)) jt-x)) (return 9)))
+  (var n 0)
+  (for [k 0 (- (.len code) 1)]
+    (def i (at code k))
+    (cond ((not (is-quick i)) (return 9))
+          ((or (= (.op i) M-INT) (and (is-choice f i) (= (x-of f (.a i)) jt-x))) (do))
+          (else (inc! n))))
+  n)
+(defn is-loop-head [b i64] -> bool (and (>= (at lp-of b) 0) (= (at jt-head (at lp-of b)) b)))
+(defn next-member [f MFn, group (Vec i64), room i64] -> i64 ; a block that only the group goes to, or -1
+  (def next (no-ints))
+  (for [turn 0 3]                                          ; first ends with nothing to do, so that few ways stay open; then tests; then others
+    (for [k 0 (.len group)]
+      (next-blocks (block-end (bk f (at group k))) next)
+      (for [j 0 (.len next)]
+        (def t (at next j))
+        (def ps (at lo-pre t))
+        (def jump (= (.op (block-end (bk f t))) M-JMP))
+        (var ok (and (not (has-i group t)) (if jump (!= turn 1) (= turn 1))))
+        (for [q 0 (.len ps)] (when (or (not ok) (not (has-i group (at ps q)))) (set! ok false) (break)))
+        (when (and ok (<= (extra-work f t) (if (= turn 0) 0 room))) (return t)))))
+  -1)
+
+;; --- the one test ----------------------------------------------------------------------------------------------------------
+
+(defn one-bit [s (Vec i64)] -> i64                         ; the bit that makes the first of two ranges the second one, or -1
+  (def d (- (at s 2) (at s 0)))
+  (def p (power-of-2 d))
+  (if (and (= (- (at s 3) (at s 1)) d) (>= p 0) (= (bit-and (at s 0) d) 0) (= (>> (at s 0) p) (>> (at s 1) p))) d -1))
+(defn test-kind [s (Vec i64), late bool] -> i64            ; 1: one range, 2: two ranges that differ in one bit, 3: bits; 9: none
+  (def n (.len s))
+  (def size (- (at s (- n 1)) (at s 0)))
+  (cond ((= n 2) 1)
+        ((and (= n 4) (>= (one-bit s) 0)) 2)
+        ((and late (>= (.len jt-seen) 3) (>= size 0) (<= size 63)) 3) ; two comparisons cost less than the bits
+        (else 9)))
+(var jt-way 0)                                             ; the way with the test
+(defn has-test [late bool] -> bool                         ; are there two ways, and is there one test for them?
+  (when (or (not jt-ok) (< (.len jt-seen) 2) (> (.len jt-to) 2)) (return false))
+  (when (= (.len jt-to) 1) (set! jt-way 0) (return true))
+  (def a (test-kind (at jt-sets 0) late)) (def b (test-kind (at jt-sets 1) late))
+  (set! jt-way (if (<= a b) 0 1))
+  (< (omin a b) 9))
+
+(var jt-a -1) (var jt-op 0) (var jt-b -1)                  ; the test: register, operation, register
+(defn set-test [a i64, op i64, k i64] (set! jt-a a) (set! jt-op op) (set! jt-b (vk k)))
+(defn range-test [v i64, a i64, b i64]
+  (cond ((= a b) (set-test v O-EQ a))
+        ((= a (i64-min)) (set-test v O-LE b))
+        ((= b (i64-max)) (set-test v O-GE a))
+        (else (set-test (vplus v (- a)) O-ULT (+ (- b a) 1)))))
+(defn put-test [f MFn, b i64, late bool, out (Vec Ins)]   ; out gets the code in front of a test in block b
+  (def new-code (new (Vec Ins)))
+  (set! vc-to new-code)
+  (for [k 0 (.len jt-nums)] (.push new-code (at jt-nums k)))
+  (def s (at jt-sets jt-way))
+  (def n (.len s))
+  (def first (at s 0)) (def last (at s (- n 1)))
+  (def kind (if (= (.len jt-to) 1) 0 (test-kind s late)))
+  (cond ((= kind 0) (set-test (vk 0) O-EQ 0))              ; all x go the same way
+        ((= kind 1) (range-test jt-x first last))
+        ((= kind 2) (range-test (vbin O-OR jt-x (vk (one-bit s))) (at s 2) last))
+        (else
+         (def from (if (and (>= first 0) (<= last 63)) 0 first))
+         (var bits 0)
+         (for [k 0 (/ n 2)] (for [v (- (at s (* k 2)) from) (+ (- (at s (+ (* k 2) 1)) from) 1)] (set! bits (bit-or bits (<< 1 v)))))
+         (def x (vplus jt-x (- from)))
+         (def near (vcmp O-ULT x (vk (+ (- last from) 1)))) ; a shift looks only at 6 bits of x, so this must be false for all others
+         (set-test (vbin O-AND near (vbin O-USHR (vk bits) x)) O-NE 0)))
+  (def p (before-loops f b))
+  (for [k 0 (.len new-code)]
+    (def i (at new-code k))
+    (set! (at vn-def (.d i)) i)
+    (if (and (>= p 0) (= (.op i) M-INT)) (before-end (bk f p) i) (.push out i))))
+(defn before-loops [f MFn, b i64] -> i64                   ; a block in front of all loops around b, or -1
+  (var l (at lp-of b)) (var p -1)
+  (while (and (>= l 0) (>= (at jt-pre l) 0)) (set! p (at jt-pre l)) (set! l (at lp-up l)))
+  p)
+
+;; --- groups of blocks ---------------------------------------------------------------------------------------------------------
+
+(defn bring [f MFn, t i64, from i64, vals (Vec i64)]       ; block `from` goes to t now
+  (def code (.code (bk f t)))
+  (for [k 0 (.len vals)]
+    (def as (.args (at code k)))
+    (var old false)
+    (for [j 0 (/ (.len as) 2)] (when (= (at as (* j 2)) from) (set! (at as (+ (* j 2) 1)) (at vals k)) (set! old true)))
+    (unless old (.push as from) (.push as (at vals k)))))
+(defn join-group [f MFn, group (Vec i64), late bool]
+  (def b (at group 0))
+  (def x (bk f b))
+  (.pop (.code x))
+  (for [k 1 (.len group)]
+    (def code (.code (bk f (at group k))))
+    (for [q 0 (- (.len code) 1)] (.push (.code x) (at code q))))
+  (put-test f b late (.code x))
+  (def t (at jt-to jt-way))
+  (when (= (.len jt-to) 1)
+    (.push (.code x) (new-ins M-JMP -1 -1 t))
+    (bring f t b (at jt-vals 0))
+    (return))
+  (def u (at jt-to (- 1 jt-way)))
+  (def e (new-ins M-BRC -1 jt-a jt-op))
+  (set! (.b e) jt-b)
+  (.push (.code x) e)
+  (var way t) (var from b)
+  (when (= t u)                                            ; only the values are different: one way needs a block of its own
+    (def jump (new (Vec Ins))) (.push jump (new-ins M-JMP -1 -1 t))
+    (set! way (add-block f jump x)) (set! from way)
+    (.push lp-of (at lp-of b))
+    (set! (.order f) (put-after (.order f) b way)))
+  (set! (.args e) (two way u))
+  (bring f t from (at jt-vals jt-way))
+  (bring f u b (at jt-vals (- 1 jt-way))))
+
+(defn in-fast-loop [f MFn, b i64] -> bool                  ; in a loop that can do several trips at once, if it has no branch?
+  (def l (at lp-of b))
+  (when (or (< l 0) (has-i lp-up l)) (return false))
+  (def code (.code (bk f (at jt-head l))))                 ; passes that look for counters know only the tests of the program
+  (var k 0)
+  (while (= (.op (at code k)) M-PHI) (when (= (.d (at code k)) jt-x) (return false)) (inc! k))
+  true)
+(defn join-at [f MFn, b i64, late bool] -> bool            ; a group that starts with block b
+  (def e (block-end (bk f b)))
+  (unless (ends-in-test f e) (return false))
+  (set! jt-x (x-of f (.a e)))
+  (unless (or late (in-fast-loop f b)) (return false))
+  (no-nums)
+  (def group (no-ints))
+  (.push group b)
+  (var best 0) (var most 1) (var room 2)
+  (var t (next-member f group room))
+  (when (and (< t 0) (!= (.op (at vn-def (.a e))) M-PICK)) (return false))
+  (var going true)
+  (find-ways f group)
+  (while going
+    (when (and (> (.len jt-seen) most) (has-test late)) (set! best (.len group)) (set! most (.len jt-seen)))
+    (set! going (and (>= t 0) jt-ok (<= (.len jt-to) 4) (< (.len group) 40)))
+    (when going
+      (.push group t)
+      (add-member f t)
+      (set! room (- room (extra-work f t)))
+      (set! t (next-member f group room))))
+  (when (= best 0) (return false))
+  (.truncate group best)
+  (find-ways f group)
+  (def ok (has-test late))
+  (when ok
+    (join-group f group late)
+    (drop-blocks f))
+  ok)
+
+;; --- choices in one block, after short branches became selections ------------------------------------------------------------------
+
+(defn join-picks [f MFn, b i64] -> bool
+  (def code (.code (bk f b)))
+  (var any false)
+  (var k (- (.len code) 2))
+  (while (>= k 0)                                          ; the last one has the others in it
+    (def i (at code k))
+    (when (and (= (.op i) M-PICK) (is-choice f i))
+      (set! jt-x (x-of f (.a i)))
+      (no-nums) (start-ways)
+      (def vals (no-ints)) (.push vals (.d i))
+      (add-way f -1 vals (outside (no-ints)))
+      (when (has-test true)
+        (def new-code (new (Vec Ins)))
+        (put-test f b true new-code)
+        (set! (.a i) jt-a) (set! (.n i) jt-op) (set! (.b i) jt-b)
+        (set! (.args i) (two (at (at jt-vals jt-way) 0) (at (at jt-vals (if (= (.len jt-to) 1) 0 (- 1 jt-way))) 0)))
+        (as-compare i) (do)
+        (put-in-front code k new-code)
+        (set! any true)))
+    (dec! k))
+  any)
+(defn put-in-front [code (Vec Ins), k i64, more (Vec Ins)]
+  (def rest (new (Vec Ins)))
+  (for [q k (.len code)] (.push rest (at code q)))
+  (.truncate code k)
+  (for [q 0 (.len more)] (.push code (at more q)))
+  (for [q 0 (.len rest)] (.push code (at rest q))))
+
+;; Before the passes for loops (`late` is false), only the branches change that keep a loop from doing several trips at once. All
+;; others wait: those passes look for the comparisons of the program, and they know nothing about a test of bits.
+(defn join-tests [f MFn, late bool] -> bool
+  (find-dominators f) (find-loops f) (vn-cover f)
+  (.clear jt-head) (.clear jt-pre)
+  (for [l 0 (.len lp-head)]
+    (def p (pre-of l))
+    (.push jt-head (at lo-seq (at lp-head l))) (.push jt-pre (if (and (>= p 0) (= (.op (block-end (bk f p))) M-JMP)) p -1)))
+  (def seq (copy-i lo-seq))
+  (var any false)
+  (for [k 0 (.len seq)]
+    (def b (at seq k))
+    (when (and (>= (num-of b) 0) (not (.cold (bk f b))))
+      (when (join-at f b late) (set! any true))
+      (when (and late (join-picks f b)) (set! any true))))
+  any)
