@@ -2,7 +2,7 @@
 # Run the test groups at the same time. Needs clang, node and python3.
 #   tests/all.sh              every group
 #   tests/all.sh hot fuzz     only these
-ALL="examples standalone runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 x64 pe backends loops overflow net libraries os utilities crypto keys hot lsp fuzz"
+ALL="examples standalone runner calls fmt doc errors lint wasm web asan memory owners defer lisp url json formats octagon soundness effects derive arm64 x64 pe backends loops overflow net libraries os utilities crypto compress keys hot lsp fuzz"
 cd "$(dirname "$0")/.." || exit 1
 case "$(uname -s)-$(uname -m)" in Darwin-arm64|Linux-aarch64|Linux-x86_64) OWN=own ;; *) OWN= ;; esac  # does our own backend know this system?
 L=bin/lunula; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
@@ -127,6 +127,14 @@ t_crypto() {
   $L build --target wasm32 tests/crypto.lun -o "$T/crypto.wasm" && node tests/run-wasm.mjs "$T/crypto.wasm" > /dev/null; ok $? "std/crypto as wasm"
   tests/asan.sh tests/crypto.lun > "$T/ca" 2>&1; r=$?; [ $r = 0 ] || cat "$T/ca"; ok $r "AddressSanitizer: crypto"
   python3 tests/secrets.py; ok $? "random bytes come from the system, or the program stops"
+}
+t_compress() {  # natively, as wasm, with a heap that finds leaks, and with AddressSanitizer
+  for b in $OWN llvm; do LUNULA_BACKEND=$b $L run tests/compress.lun > "$T/compress"; ok $? "std/compress: known, damaged and random streams, with the backend $b"; done
+  LUNULA_HEAP=check $L build --target wasm32 tests/compress.lun -o "$T/compress.wasm" && node tests/run-wasm.mjs "$T/compress.wasm" > "$T/compress.w" && cmp "$T/compress" "$T/compress.w"; ok $? "native == wasm: tests/compress"
+  [ -z "$OWN" ] || LUNULA_HEAP=check $L run tests/compress.lun > /dev/null; ok $? "no leak: tests/compress"
+  $L check --strict std/compress.lun > /dev/null; ok $? "check --strict std/compress.lun" # for a client, strict mode skips the library
+  tests/asan.sh tests/compress.lun > "$T/za" 2>&1; r=$?; [ $r = 0 ] || cat "$T/za"; ok $r "AddressSanitizer: tests/compress"
+  python3 tests/compress.py "${COMPRESS:-2000}"; ok $? "std/compress against zlib and gzip, in both directions"
 }
 t_keys() { python3 tests/keys.py; ok $? "chosen keys do not make a Map slow, and its secret changes nothing else"; }
 t_os() { python3 tests/os.py; ok $? "folders, programs, the terminal and waiting"

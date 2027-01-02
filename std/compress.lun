@@ -1,0 +1,115 @@
+;; compress — DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). `limit` is the largest output in bytes that you
+;; accept: it is tested before the output grows, so a small text cannot fill the memory. All of it is pure.
+(include "compress/codes.lun")
+(include "compress/inflate.lun")
+(include "compress/deflate.lun")
+
+(defn- make-crc-table [] -> Bytes
+  (def t (Bytes/zeroed 1024))
+  (for [i 0 256]
+    (var c i)
+    (for [k 0 8] (set! c (if (= (bit-and c 1) 1) (bit-xor (>> c 1) 3988292384) (>> c 1))))
+    (set-word t i c))
+  t)
+(def crc-table (make-crc-table))
+(defn- crc32 [p Ptr, n i64] -> i64                         ; of gzip; hash/crc32c has another polynomial
+  (def t (.data crc-table))
+  (var c 4294967295)
+  (for [i 0 n] (set! c (bit-xor (>> c 8) (raw/load32 t (* (bit-and (bit-xor c (raw/load8 p i)) 255) 4)))))
+  (bit-xor c 4294967295))
+(defn- adler32 [p Ptr, n i64] -> i64                       ; of zlib
+  (var a 1) (var b 0) (var i 0)
+  (while (< i n)
+    (def end (min n (+ i 65536)))                          ; the sums stay far below the end of i64
+    (while (< i end) (+= a (raw/load8 p i)) (+= b a) (inc! i))
+    (set! a (% a 65521))
+    (set! b (% b 65521)))
+  (+ (* b 65536) a))
+
+(def TRAILING "there is data after the end of the stream")
+(def BAD-SUM "the checksum does not match")
+(defn- result [z Inflater, why str] -> (Result Bytes str)
+  (cond ((!= why "") (Err why))
+        ((< z.pos (.len z.src)) (Err TRAILING))
+        (else (Ok (if (= z.to (.len z.out)) z.out (.slice z.out 0 z.to))))))
+
+;; Read one raw DEFLATE stream, without a header or a checksum.
+(defn deflate-decode [b Bytes, limit i64] -> (Result Bytes str)
+  (def z (new Inflater b limit))
+  (result z (inflate z)))
+
+(defn- read-zlib [z Inflater] -> str
+  (def p (.data z.src)) (def n (.len z.src))
+  (when (< n 2) (return CUT))
+  (def method (raw/load8 p 0)) (def flags (raw/load8 p 1))
+  (when (or (!= (bit-and method 15) 8) (> method 127) (!= (% (+ (* method 256) flags) 31) 0))
+    (return "the header is not that of a zlib stream"))
+  (when (!= (bit-and flags 32) 0) (return "the stream needs a preset dictionary, which is not supported"))
+  (set! z.pos 2)
+  (def why (inflate z))
+  (when (!= why "") (return why))
+  (when (> (+ z.pos 4) n) (return CUT))
+  (var sum 0)
+  (for [i 0 4] (set! sum (+ (* sum 256) (raw/load8 (.data z.src) (+ z.pos i)))))
+  (+= z.pos 4)
+  (if (= sum (adler32 (.data z.out) z.to)) "" BAD-SUM))
+;; Read one zlib stream and compare its checksum.
+(defn zlib-decode [b Bytes, limit i64] -> (Result Bytes str)
+  (def z (new Inflater b limit))
+  (result z (read-zlib z)))
+
+(defn- gzip? [z Inflater] -> bool                          ; can a member begin here? The data can be cut
+  (def p (raw/add (.data z.src) z.pos)) (def n (- (.len z.src) z.pos))
+  (and (or (< n 1) (= (raw/load8 p 0) 31)) (or (< n 2) (= (raw/load8 p 1) 139)) (or (< n 3) (= (raw/load8 p 2) 8))))
+(defn- skip-header [z Inflater] -> str
+  (def p (.data z.src)) (def n (.len z.src)) (def from z.pos)
+  (when (> (+ from 10) n) (return CUT))
+  (def flags (raw/load8 p (+ from 3)))
+  (when (> flags 31) (return "the gzip header uses reserved flags"))
+  (+= z.pos 10)
+  (when (!= (bit-and flags 4) 0)                           ; the extra field
+    (when (> (+ z.pos 2) n) (return CUT))
+    (+= z.pos (+ 2 (raw/load8 p z.pos) (* (raw/load8 p (+ z.pos 1)) 256))))
+  (each [flag [8 16]]                                      ; the name and the comment, each with a byte 0 at its end
+    (when (and (!= (bit-and flags flag) 0) (< z.pos n)) (set! z.pos (core/find-byte p z.pos n 0)) (inc! z.pos)))
+  (when (> z.pos n) (return CUT))
+  (when (!= (bit-and flags 2) 0)
+    (when (> (+ z.pos 2) n) (return CUT))
+    (def sum (+ (raw/load8 p z.pos) (* (raw/load8 p (+ z.pos 1)) 256)))
+    (when (!= sum (bit-and (crc32 (raw/add p from) (- z.pos from)) 65535)) (return "the checksum of the header does not match"))
+    (+= z.pos 2))
+  "")
+(defn- read-member [z Inflater] -> str
+  (var why (skip-header z))
+  (when (= why "") (set! why (inflate z)))
+  (when (!= why "") (return why))
+  (when (> (+ z.pos 8) (.len z.src)) (return CUT))
+  (def tail (raw/add (.data z.src) z.pos)) (def n (- z.to z.start))
+  (+= z.pos 8)
+  (cond ((!= (raw/load32 tail 0) (crc32 (raw/add (.data z.out) z.start) n)) BAD-SUM)
+        ((!= (raw/load32 tail 4) (bit-and n 4294967295)) "the length does not match")
+        (else "")))
+;; Read gzip data. It can have several members: their contents follow one another, and `limit` is for all of them together.
+(defn gzip-decode [b Bytes, limit i64] -> (Result Bytes str)
+  (def z (new Inflater b limit))
+  (unless (gzip? z) (return (Err "the header is not that of gzip data")))
+  (var why (read-member z))
+  (while (and (= why "") (< z.pos (.len b)) (gzip? z)) (set! why (read-member z)))
+  (result z why))
+
+;; Write one raw DEFLATE stream. A text that cannot be made shorter grows by 5 bytes for each 32768.
+(defn deflate-encode [b Bytes] -> Bytes (def out (new Bytes)) (deflate b out) out)
+;; Write one zlib stream.
+(defn zlib-encode [b Bytes] -> Bytes
+  (def out (Bytes/from-str "\x78\x9c"))
+  (deflate b out)
+  (def sum (adler32 (.data b) (.len b)))
+  (for [i 0 4] (.push out (bit-and (>> sum (- 24 (* i 8))) 255)))
+  out)
+;; Write gzip data with one member. It has no name and no time, so equal texts give equal results.
+(defn gzip-encode [b Bytes] -> Bytes
+  (def out (Bytes/from-str "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"))
+  (deflate b out)
+  (def tail (bit-or (crc32 (.data b) (.len b)) (<< (.len b) 32)))
+  (for [i 0 8] (.push out (bit-and (>> tail (* i 8)) 255)))
+  out)

@@ -1,0 +1,125 @@
+;; compress.lun — std/compress without other tools; tests/compress.py compares it with Python and gzip.
+;; It prints nothing that depends on the system, so that native and wasm can be compared.
+(defn digit [c i64] -> i64 (if (>= c \a) (- c 87) (- c \0)))
+(defn unhex [s str] -> Bytes
+  (def b (new Bytes (/ (.len s) 2)))
+  (for [i 0 (/ (.len s) 2)] (.push b (+ (* (digit (at s (* i 2))) 16) (digit (at s (+ (* i 2) 1))))))
+  b)
+(def RAW 0) (def ZLIB 1) (def GZIP 2)
+(defn decode [kind i64, b Bytes, limit i64] -> (Result Bytes str) :with [pure]
+  (cond ((= kind RAW) (compress/deflate-decode b limit))
+        ((= kind ZLIB) (compress/zlib-decode b limit))
+        (else (compress/gzip-decode b limit))))
+(defn answer [kind i64, b Bytes, limit i64] -> str :with [pure]
+  (match (decode kind b limit) ((Ok out) (str "ok " (.to-str out))) ((Err why) why)))
+(defn check [kind i64, hex str, limit i64, want str] :with [pure]
+  (def got (answer kind (unhex hex) limit))
+  (unless (= got want) (panic (str hex ": " got))))
+
+(def HELLO "ok hello")
+(def CUT "the data ends too early")
+(def OVER "the output is larger than the limit of 4 bytes")
+;; 64 letters in a dynamic block of zlib
+(def DYNAMIC "05c1010180000c04a1acdc4feddf4090c9c9e491c9c9e495c9c9e491c9c9e4fb01")
+(def LETTERS "ok abacabadabacabaeabacabadabacabafabacabadabacabaeabacabadabacabag")
+(def PAIR "1f8b08000000000000ffcb48cdc9c9070086a6103605000000")
+
+(defn test-good [] :with [pure]
+  (check RAW "010500faff68656c6c6f" 100 HELLO)             ; stored
+  (check RAW "000200fdff6865010300fcff6c6c6f" 100 HELLO)   ; two stored blocks
+  (check RAW "cb48cdc9c90700" 5 HELLO)                     ; fixed codes
+  (check RAW DYNAMIC 64 LETTERS)
+  (check RAW "4b4c840100" 10 "ok aaaaaaaaaa")                ; the match overlaps its own output
+  (check RAW "0300" 0 "ok ")
+  (check RAW "010000ffff" 0 "ok ")
+  (check ZLIB "789ccb48cdc9c90700062c0215" 5 HELLO)
+  (check ZLIB "789c030000000001" 0 "ok ")
+  (check GZIP PAIR 5 HELLO)
+  (check GZIP (str PAIR PAIR) 10 "ok hellohello")
+  (check GZIP "1f8b08000000000000ff03000000000000000000" 0 "ok "))
+
+(defn test-limit [] :with [pure]
+  (each [s ["010500faff68656c6c6f" "000200fdff6865010300fcff6c6c6f" "cb48cdc9c90700"]] (check RAW s 4 OVER))
+  (check ZLIB "789ccb48cdc9c90700062c0215" 4 OVER)
+  (check GZIP PAIR 4 OVER)
+  (check GZIP (str PAIR PAIR) 9 "the output is larger than the limit of 9 bytes") ; the members share one limit
+  (check RAW "0300" -1 "the limit must not be negative")
+  (check RAW "4b4c840100" 9 "the output is larger than the limit of 9 bytes"))
+
+(defn test-bad [] :with [pure]
+  (each [kind [RAW ZLIB GZIP]] (check kind "" 100 CUT))
+  (check RAW "07" 9 "a block has type 3, which does not exist")
+  (check RAW "010500fbff68656c6c6f" 9 "the length of a stored block does not match its check")
+  (check RAW "cb48cdc9c9070000" 9 "there is data after the end of the stream")
+  (check ZLIB "789ccb48cdc9c90700062c0216" 9 "the checksum does not match")
+  (check ZLIB "789dcb48cdc9c90700062c0215" 9 "the header is not that of a zlib stream")
+  (check ZLIB "78bb00000001030000000001" 9 "the stream needs a preset dictionary, which is not supported")
+  (check GZIP "1f8c08000000000000ffcb48cdc9c9070086a6103605000000" 9 "the header is not that of gzip data")
+  (check GZIP "1f8b08000000000000ffcb48cdc9c9070087a6103605000000" 9 "the checksum does not match")
+  (check GZIP "1f8b08000000000000ffcb48cdc9c9070086a6103606000000" 9 "the length does not match")
+  (check GZIP "1f8b08200000000000ffcb48cdc9c9070086a6103605000000" 9 "the gzip header uses reserved flags")
+  (check GZIP (str PAIR "00") 9 "there is data after the end of the stream")
+  (check GZIP (str PAIR "1f8b08") 9 CUT))
+
+(var seed 7)
+(defn rnd [n i64] -> i64 (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647)) (% (>> seed 7) n))
+(defn bounded [kind i64, b Bytes, limit i64] -> i64        ; 1 if it is accepted
+  (match (decode kind b limit)
+    ((Ok out) (assert (and (<= (.len out) limit) (<= (.cap out) limit))) 1)
+    ((Err why) (assert (> (.len why) 0)) 0)))
+(defn damage [kind i64, good Bytes, n i64]                 ; the stream gives n bytes
+  (assert= (bounded kind good n) 1)
+  (when (> n 0) (assert= (bounded kind good (- n 1)) 0))
+  (for [i 0 (.len good)] (assert= (bounded kind (.slice good 0 i) n) 0))
+  (var accepted 0)
+  (for [i 0 400]
+    (def b (.slice good 0 (.len good)))
+    (for [k 0 (+ 1 (rnd 3))] (set! (at b (rnd (.len b))) (rnd 256)))
+    (+= accepted (bounded kind b (rnd 4000))))             ; a changed raw stream can be a correct one
+  (println kind " " n ": " accepted " changed streams accepted"))
+(defn test-damage []
+  (damage RAW (unhex "010500faff68656c6c6f") 5)
+  (damage RAW (unhex DYNAMIC) 64)
+  (damage ZLIB (unhex "789ccb48cdc9c90700062c0215") 5)
+  (damage GZIP (unhex PAIR) 5)
+  (var accepted 0)
+  (for [i 0 20000]
+    (def b (new Bytes))
+    (for [k 0 (rnd 60)] (.push b (rnd 256)))
+    (+= accepted (bounded RAW b 300)))
+  (println accepted " random streams accepted"))
+
+(defn encode [kind i64, b Bytes] -> Bytes :with [pure]
+  (cond ((= kind RAW) (compress/deflate-encode b)) ((= kind ZLIB) (compress/zlib-encode b)) (else (compress/gzip-encode b))))
+(defn round-trip [b Bytes] -> i64                          ; the length as raw DEFLATE
+  (each [kind [RAW ZLIB GZIP]]
+    (match (decode kind (encode kind b) (.len b))
+      ((Ok out) (assert (crypto/equal? out b)))
+      ((Err why) (panic (str kind " " (.len b) ": " why)))))
+  (.len (encode RAW b)))
+(defn random-text [n i64, letters i64, copies bool] -> Bytes ; with copies, half of it repeats an earlier part
+  (def b (new Bytes n))
+  (while (< (.len b) n)
+    (def most (min 300 (- n (.len b))))
+    (if (and copies (> (.len b) 0) (= (rnd 2) 0))
+        (do (def from (rnd (.len b))) (for [i 0 (+ 1 (rnd most))] (.push b (at b (+ from i)))))
+        (for [i 0 (+ 1 (rnd most))] (.push b (rnd letters)))))
+  b)
+(defn test-encode []
+  (assert= (enc/hex (encode RAW (new Bytes))) "0300")
+  (assert= (enc/hex (encode ZLIB (Bytes/from-str "hello"))) "789ccb48cdc9c90700062c0215")
+  (def same (Bytes/zeroed 100000))
+  (assert (< (round-trip same) 200))
+  (assert (<= (round-trip (random-text 100000 256 false)) 100020)) ; 5 bytes for each block
+  (assert (< (round-trip (random-text 100000 4 false)) 30000))
+  (var total 0)
+  (for [n 0 300] (+= total (round-trip (random-text n (+ 1 (rnd 256)) (= (rnd 2) 0)))))
+  (for [i 0 12] (+= total (round-trip (random-text (rnd 150000) (+ 1 (rnd 256)) true))))
+  (damage RAW (encode RAW (random-text 900 40 true)) 900)
+  (damage ZLIB (encode ZLIB (random-text 900 40 true)) 900)
+  (damage GZIP (encode GZIP (random-text 900 40 true)) 900)
+  (println "round trips: " total " bytes"))
+
+(defn main []
+  (test-good) (test-limit) (test-bad) (test-damage) (test-encode)
+  (println "compress: all ok"))

@@ -278,4 +278,4 @@ export const commands = [
   { name: 'Change it live', code: 'bin/lunula watch examples/hot.lun' },
 ];
 // Counted by tests/web.mjs: the checks in bench/*.lun, the size of lunula.wasm in MB, and the bytes of a program that prints "Hello!".
-export const numbers = { proved: 45, megabytes: 0.6, hello: 190 };
+export const numbers = { proved: 45, megabytes: 0.7, hello: 190 };

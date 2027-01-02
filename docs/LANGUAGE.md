@@ -519,7 +519,7 @@ first one counts; two equal keys of a `Map` are an error. An `i64` needs a numbe
 (use ops [twice])            ; twice, unprefixed; macros too
 ```
 
-Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash cpu crypto enc
+Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash cpu crypto compress enc
 net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
 
 A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
@@ -750,6 +750,31 @@ All texts, keys and results are `Bytes`. `enc/hex` and `enc/base64-encode` turn 
   at once, so an attacker can learn the length, but never the content. wasm has no such promise, because its engine compiles the code again.
 - **SHA-1 and MD5 are not safe.** Anybody can make two texts with the same result. They are here only for old protocols and
   file formats that need them, for example the handshake of WebSocket. Never use them for a signature, a password or a check against an attacker.
+
+### `compress`
+
+DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). All of it is `:with [pure]` and works on wasm32.
+
+```lisp
+(defn page [body Bytes] -> (Result str str) :with [pure]
+  (def text (try! (compress/gzip-decode body 10000000))) ; at most 10 MB of text
+  (Ok (.to-str text)))
+```
+
+| Function | Result |
+|---|---|
+| `(compress/gzip-encode b)` `(compress/zlib-encode b)` `(compress/deflate-encode b)` | the compressed `Bytes` |
+| `(compress/gzip-decode b limit)` `(compress/zlib-decode b limit)` `(compress/deflate-decode b limit)` | `(Result Bytes str)`: the content, or what is wrong |
+
+- `limit` is the largest content in bytes that you accept. It is tested before the output grows, so a small file cannot fill the memory. Content of
+  exactly `limit` bytes is good. An empty content needs only the limit 0.
+- `b` must be one complete stream. Empty or cut data, a wrong checksum or length, and bytes after the end are errors. You never get a part of the content.
+- gzip data can have several members. Their contents follow one another and share the limit. The name, the time, the comment and the extra
+  field are skipped. A checksum of the header is compared. Zero bytes as padding after the last member are an error too.
+- `deflate-*` has no header and no checksum, so a damaged stream can give a wrong content without an error. In HTTP, `Content-Encoding: deflate` means zlib.
+- The encoders have one level, near level 6 of `gzip`. Content that cannot be made shorter grows by 5 bytes for each 32 KB, and the header.
+  Equal content gives equal bytes: gzip data has no name and no time.
+- All of the input and the output is in memory. There is no streaming, and a zlib stream with a preset dictionary is refused.
 
 ## Windows x86-64
 
