@@ -27,7 +27,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   test such as `(when ready ...)`. The program read through the global before it did the test. Now it gives the same result as a build through LLVM.
 - On ARM64, the message of an index error could show the index where a search started, such as `index 0`, in place of the wrong one. The program stopped at the right place.
 - Under `lunula watch`, a function that an older version gave to `__cxa_atexit` could see the value of a field from before the last loop.
-- A very large function with thousands of range tests compiles as fast as in 0.7.0 again. With 4000 tests, 0.8.0 needed more than 3 times as much time.
+  On ARM64, a normal program had the same fault if C got the hook through a function with `:from`, or through a library that calls `atexit` itself.
+- A very large function with thousands of range tests compiles as fast as in 0.7.1 again. With 4000 tests, 0.8.0 needed more than 3 times as much time.
 - A byte 0 in the name of a library or of a C function is an error at its place in the source, for each target, also if nobody calls the function. Before, a build through LLVM
   stopped with an error of `clang`, and without `:from` our own generator used only the part before the byte 0.
 
