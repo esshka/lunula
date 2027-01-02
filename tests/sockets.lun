@@ -104,6 +104,39 @@
   (net/close peer) (net/close client) (net/close server)
   (net/close (ok (net/listen "127.0.0.1" p))))
 
+(defn first-line [r fs/Reader] -> str
+  (match (.line r) ((Ok l) (.or-else l "end")) ((Err e) e.text)))
+(deftest "close takes only sockets"                        ; a file whose number goes to a connection would read from the network
+  (def path (str "/tmp/lunula-file-" (sys/pid)))
+  (fs/write-text path "from the file\n")
+  (def r (match (fs/reader path) ((Ok r) r) ((Err e) (panic e.text))))
+  (def server (local))
+  (def client (net/connect "127.0.0.1" (port-of server)))
+  (net/close r.fd)
+  (def peer (ok (net/accept server)))
+  (net/send client "from the network\n")
+  (assert (!= peer r.fd))
+  (assert= (first-line r) "from the file")
+  (assert (not (net/send r.fd "x"))) (assert= (.len (net/recv r.fd 9)) 0)
+  (has (why (net/recv-exact r.fd 1)) "non-socket") (has (why (net/accept r.fd)) "non-socket")
+  (assert= (fs/read-text path) "from the file\n")
+  (net/close -1) (net/close 99999)
+  (net/close client) (net/close peer) (net/close server)
+  (ignore (fs/remove path)))
+
+(deftest "300 connections give their numbers back"
+  (def server (local))
+  (def port (port-of server))
+  (var low -1)
+  (for [i 0 300]
+    (def client (net/connect "127.0.0.1" port))
+    (def peer (ok (net/accept server)))
+    (when (= i 0) (set! low client))
+    (assert= client low)
+    (net/send client "nobody reads this")                  ; so the end of `peer` breaks the connection
+    (if (= (% i 2) 0) (do (net/close peer) (net/close client)) (do (net/close client) (net/close peer))))
+  (net/close server))
+
 (deftest "Unix sockets"
   (def path (free-path))
   (has (why (net/connect-unix path)) (str "cannot connect to " path ": No such file"))

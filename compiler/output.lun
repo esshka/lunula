@@ -2,7 +2,7 @@
 
 (var g-output "")                                             ; where the command writes; "" if it makes no output
 (defn is-output [path str] -> bool
-  (def same (fs/same-file path g-output))
+  (def same (and (fs/same-file path g-output) (not (fs/is-device g-output)))) ; a terminal can be both, and keeps nothing
   (when same (eprintln "lunula: the output " g-output " would replace " path ", a file of this program. Give the output a different name (with `build`: -o name)"))
   same)
 (defn output-free [] -> bool                               ; asked when all files are read and nothing is written
