@@ -1,8 +1,94 @@
-;; time — monotonic clock.
+;; time — monotonic clock and UTC.
 (extern clock_gettime [i32 Ptr] -> i32)
+;; Monotonic nanoseconds for measuring intervals.
 (defn now-ns [] -> i64
   (def b (Bytes/zeroed 16))
   (when (!= (clock_gettime 1 (.data b)) 0)                 ; CLOCK_MONOTONIC on Linux
     (clock_gettime 6 (.data b)))                           ; and on macOS
   (+ (* (raw/load i64 (.data b) 0) 1000000000) (raw/load i64 (.data b) 8)))
+;; Milliseconds elapsed since a reading of now-ns.
 (defn ms-since [t0 i64] -> f64 (/ (as f64 (- (now-ns) t0)) 1000000.0))
+
+;; Whole seconds since 1970-01-01T00:00:00Z. This clock can go backwards.
+(defn now [] -> (Result i64 str)
+  (def b (Bytes/zeroed 16))
+  (if (= (clock_gettime 0 (.data b)) 0)                    ; CLOCK_REALTIME on Linux and macOS
+      (Ok (raw/load i64 (.data b) 0))
+      (Err "cannot read the UTC clock")))
+
+;; Gregorian UTC, years 1 to 9999. Check the fields with timestamp.
+(defstruct Date [year i64, month i64, day i64, hour i64, minute i64, second i64])
+(impl Date
+  ;; Build a date from fields for timestamp to check.
+  (defn new [year i64, month i64, day i64, hour i64, minute i64, second i64] -> Date
+    (Date year month day hour minute second)))
+
+(defn- days-before [year i64] -> i64
+  (def y (- year 1))
+  (+ (- (+ (* y 365) (/ y 4)) (/ y 100)) (/ y 400)))
+
+(defn- month-days [year i64, month i64] -> i64
+  (cond ((= month 2) (if (and (= (% year 4) 0) (or (!= (% year 100) 0) (= (% year 400) 0))) 29 28))
+        ((or (= month 4) (= month 6) (= month 9) (= month 11)) 30)
+        (else 31)))
+
+(defn- in-range [t i64] -> bool (and (>= t -62135596800) (<= t 253402300799)))
+
+;; Unix seconds to UTC. Start at year 1 so division rounds down even before 1970.
+(defn date [seconds i64] -> (Result Date str)
+  (unless (in-range seconds) (return (Err "expected a UTC year from 1 to 9999")))
+  (def total (+ seconds (* (days-before 1970) 86400)))
+  (def days (/ total 86400))
+  (var year 1) (var end 10000)
+  (while (> (- end year) 1)
+    (def mid (/ (+ year end) 2))
+    (if (> (days-before mid) days) (set! end mid) (set! year mid)))
+  (var d (- days (days-before year)))
+  (var m 1)
+  (while (>= d (month-days year m)) (-= d (month-days year m)) (inc! m))
+  (Ok (Date year m (+ d 1) (% (/ total 3600) 24) (% (/ total 60) 60) (% total 60))))
+
+;; UTC to Unix seconds. Invalid calendar dates and leap seconds give Err.
+(defn timestamp [d Date] -> (Result i64 str)
+  (unless (and (>= d.year 1) (<= d.year 9999) (>= d.month 1) (<= d.month 12)
+               (>= d.day 1) (<= d.day (month-days d.year d.month))
+               (>= d.hour 0) (< d.hour 24) (>= d.minute 0) (< d.minute 60) (>= d.second 0) (< d.second 60))
+    (return (Err "invalid UTC date or time")))
+  (var days (- (days-before d.year) (days-before 1970)))
+  (for [m 1 d.month] (+= days (month-days d.year m)))
+  (+= days (- d.day 1))
+  (Ok (+ (+ (* days 86400) (* d.hour 3600)) (+ (* d.minute 60) d.second))))
+
+(defn- pair [n i64] -> str (if (< n 10) (str "0" n) (str n)))
+
+;; Write Unix seconds as YYYY-MM-DDTHH:MM:SSZ.
+(defn format-iso [seconds i64] -> (Result str str)
+  (def d (try! (date seconds)))
+  (Ok (str (pair (/ d.year 100)) (pair (% d.year 100)) "-" (pair d.month) "-" (pair d.day)
+           "T" (pair d.hour) ":" (pair d.minute) ":" (pair d.second) "Z")))
+
+(defn- digits [s str, start i64, end i64] -> i64
+  (var n 0)
+  (for [i start end]
+    (def c (at s i))
+    (when (or (< c \0) (> c \9)) (return -1))
+    (set! n (+ (* n 10) (- c \0))))
+  n)
+
+;; Read a whole-second ISO 8601 date and time with Z or a numeric offset.
+(defn parse-iso [s str] -> (Result i64 str)
+  (unless (and (or (= (.len s) 20) (= (.len s) 25))
+               (= (at s 4) \-) (= (at s 7) \-) (= (at s 10) \T) (= (at s 13) \:) (= (at s 16) \:))
+    (return (Err "expected YYYY-MM-DDTHH:MM:SSZ or a numeric offset in place of Z")))
+  (def t (try! (timestamp (Date (digits s 0 4) (digits s 5 7) (digits s 8 10) (digits s 11 13) (digits s 14 16) (digits s 17 19)))))
+  (def zone (at s 19))
+  (when (= (.len s) 20)
+    (unless (= zone \Z) (return (Err "expected Z")))
+    (return (Ok t)))
+  (def h (digits s 20 22))
+  (def m (digits s 23 25))
+  (unless (and (or (= zone \+) (= zone \-)) (= (at s 22) \:) (>= h 0) (< h 24) (>= m 0) (< m 60))
+    (return (Err "expected a UTC offset like +01:00")))
+  (def utc (- t (* (if (= zone \+) 1 -1) (+ (* h 3600) (* m 60)))))
+  (unless (in-range utc) (return (Err "offset takes the UTC year outside 1 to 9999")))
+  (Ok utc))

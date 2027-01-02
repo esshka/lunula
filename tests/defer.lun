@@ -9,7 +9,7 @@
 (deftest "it runs at the end of its scope, and the last one runs first"
   (assert= (traced (fn [] (defer (log "a")) (defer (log "b")) (log "body"))) "body b a ")
   (assert= (traced (fn [] (do (defer (log "in")) (log "1")) (log "2"))) "1 in 2 ")
-  (assert= (traced (fn [] (when true (defer (log "in"))) (log "2"))) "in 2 ")
+  (assert= (traced (fn [] (when true (defer (log "in"))) (log "2"))) "in 2 ") ; lint: allow constant-condition
   (assert= (traced (fn [] (let [x 1] (defer (log (str "x" x))) (log "1")) (log "2"))) "1 x1 2 ")
   (assert= (traced (fn [] (for [i 0 2] (defer (log (str "end" i))) (log (str i))))) "0 end0 1 end1 ")
   (assert= (traced (fn [] (each [x ["p" "q"]] (defer (log "end")) (log x)))) "p end q end ")
@@ -97,7 +97,7 @@
 
 (defn (with-end T) [x T, f (fn [T] void)] -> T (defer (f x)) x)
 (deftest "in a generic function, in a closure, in deferred code, and after `take`"
-  (assert= (traced (fn [] (assert= (with-end 5 (fn [n] (log (str "end" n)))) 5) (def r (with-end (Res "r") (fn [r] (log r.name)))) (log "x"))) "end5 r x -r ")
+  (assert= (traced (fn [] (assert= (with-end 5 (fn [n] (log (str "end" n)))) 5) (def _r (with-end (Res "r") (fn [r] (log r.name)))) (log "x"))) "end5 r x -r ")
   (assert= (traced (fn [] (defer (defer (log "2")) (log "1")) (log "0"))) "0 1 2 ")
   (assert= (traced (fn [] (def a (Res "a")) (do (defer (log a.name))) (take a) (log "x"))) "a -a x ")
   (assert= (traced (fn [] (var a (Res "a")) (take a) (set! a (Res "b")) (defer (log a.name)))) "-a b -b "))

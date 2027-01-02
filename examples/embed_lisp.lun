@@ -16,7 +16,7 @@
 (defn main []
   (def l (new lisp/Lisp))
   ;; native functions for scripts
-  (.bind l "native-sum" (fn [l lisp/Lisp, args i64] -> i64 (.int l (native-sum (.to-i64 l (.car l args))))))
+  (.bind l "native-sum" (fn [vm lisp/Lisp, args i64] -> i64 (.int vm (native-sum (.to-i64 vm (.car vm args))))))
 
   (load l SCRIPT-1)
   (println "price of 100: " (ask l 100))

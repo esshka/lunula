@@ -230,12 +230,12 @@
       (for [j 0 (.len ra-read)] (def v (at ra-read j)) (unless (at ra-isc v) (set! (at rg-in v) true) (bit-on live 0 v)))
       (dec! k))
     (when (= bi 0)                                         ; the parameters are set at the same time
-      (for [k 0 (.len (.params f))]
-        (def v (at (.params f) k))
+      (for [p 0 (.len (.params f))]
+        (def v (at (.params f) p))
         (set! (at rg-in v) true)
         (bit-off live 0 v)
         (link-live v -1 live)
-        (for [j 0 k] (def y (at (.params f) j)) (when (same-file v y) (link v y))))
+        (for [j 0 p] (def y (at (.params f) j)) (when (same-file v y) (link v y))))
       (for [q 0 rg-w]
         (when (!= (at live q) 0)
           (eprintln "internal error: %" (+ (* q 64) (low-bit (at live q))) " of " (.name (at m-syms (.sym f))) " is read before it is set")

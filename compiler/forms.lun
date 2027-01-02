@@ -597,7 +597,6 @@
 
 (defn check-raw-op [e Sexp] -> Node
   (def s (.s (kid e 0)))
-  (def n (nkids e))
   (def bad (node N-ERR TY-NEVER e))
   (def out (node N-LOAD TY-I64 e))
   (set! (.kids out) (new (Vec Node)))

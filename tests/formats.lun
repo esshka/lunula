@@ -1,0 +1,161 @@
+;; Keep the generated data deterministic for native and wasm32.
+(use std/csv)
+(use std/format)
+(use std/toml)
+(use std/yaml)
+
+(defn rows [s str] -> (Vec (Vec str))
+  (match (csv/parse s) ((Ok v) v) ((Err e) (panic e.message))))
+(defn read-tree [s str, yaml bool] -> format/Value
+  (match (if yaml (yaml/parse s) (toml/parse s))
+    ((Ok v) v) ((Err e) (panic (str e.line ":" e.column " " e.message " in " s)))))
+(defn write-tree [v format/Value, yaml bool] -> str
+  (match (if yaml (yaml/write v) (toml/write v)) ((Ok s) s) ((Err why) (panic why))))
+(defn field [v format/Value, k str] -> format/Value
+  (match (.get v.fields k) ((Some x) x) (None (panic (str "missing key " k)))))
+
+(defn located [e format/Error, line i64, col i64]
+  (assert (> (.len e.message) 0))
+  (assert= e.line line)
+  (assert= e.column col))
+(defn bad-csv [s str, line i64, col i64]
+  (match (csv/parse s) ((Ok _) (panic s)) ((Err e) (located e line col))))
+(defn bad-tree [s str, yaml bool, line i64, col i64]
+  (match (if yaml (yaml/parse s) (toml/parse s))
+    ((Ok _) (panic s)) ((Err e) (located e line col))))
+
+(defn csv-examples []
+  (def input "a,\"b,c\",,\r\n\"a\"\"b\",\"c\r\nd\",\"e\nf\", \r\n")
+  (def table (match (csv/parse-strict input) ((Ok v) v) ((Err e) (panic e.message))))
+  (each [bad ["x\ny" "x,y\r\nz" "a,\t" "\"\x00\""]]
+    (match (csv/parse-strict bad) ((Ok _) (panic bad)) ((Err e) (assert (and (> e.line 0) (> e.column 0))))))
+  (assert= (.len table) 2)
+  (assert= (.len (at table 0)) 4)
+  (assert= (at (at table 0) 1) "b,c")
+  (assert= (at (at table 0) 3) "")
+  (assert= (at (at table 1) 0) "a\"b")
+  (assert= (at (at table 1) 1) "c\r\nd")
+  (assert= (at (at table 1) 2) "e\nf")
+  (assert= (at (at table 1) 3) " ")
+  (assert= (csv/write table) input)
+  (assert= (.len (rows "")) 0)
+  (assert= (csv/write (rows "\n,\n\"\",x,")) "\r\n,\r\n,x,\r\n")
+  (bad-csv "ok\r\nx,\"y\r\nz" 3 2)
+  (bad-csv "ok\nx\"y" 2 2)
+  (bad-csv "x,\"y\"z" 1 6)
+  (bad-csv "x\ry" 1 2)
+  (println (csv/write table)))
+
+(defn toml-examples []
+  (def s "str = \"\"\"\nabc\\  \n  def\"\"\"\n[[x]]\na.b = [0x2A, true, {time=10:31,}]\n[[x]]\n\"a.b\" = 1.2e-10")
+  (def doc (read-tree s false))
+  (assert= (.text (field doc "str")) "abcdef")
+  (def x (field doc "x"))
+  (assert= (.len x.items) 2)
+  (def b (field (field (at x.items 0) "a") "b"))
+  (assert= (.text (at b.items 0)) "42")
+  (assert= (.kind (at b.items 1)) "bool")
+  (assert= (.text (field (at b.items 2) "time")) "10:31:00")
+  (assert= (.kind (field (at x.items 1) "a.b")) "float")
+  (match (toml/parse-1-0 s) ((Ok _) (panic "1.1 syntax")) ((Err e) (located e 5 26)))
+  (bad-tree "[a]\nkey=1\n  key=2" false 3 3)
+  (bad-tree "a = {}\na.x=1" false 2 1)
+  (bad-tree "x=[1,\r\n 2 3]" false 2 4)
+  (bad-tree "a = \"\\uD800\"" false 1 7)
+  (each [bad ["01" "9223372036854775808" "-9223372036854775809" "0x8000000000000000" "1e" "1_.2" "1900-02-29" "12:80"]]
+    (bad-tree (str "x=" bad) false 1 3))
+  (bad-tree "a=1\n#\xff" false 2 2)
+  (println (write-tree doc false)))
+
+(defn yaml-examples []
+  (def s "# jobs\r\njobs:\r\n  - name: 'A: # it''s ok'\r\n    flags:\n      - true # hello\n      - null\n  - name: \"\\u00e9\"\n    flags: []\n")
+  (def doc (read-tree s true))
+  (def jobs (field doc "jobs"))
+  (assert= (.len jobs.items) 2)
+  (def job (at jobs.items 0))
+  (assert= (.text (field job "name")) "A: # it's ok")
+  (assert= (.text (field (at jobs.items 1) "name")) "é")
+  (def flags (field job "flags"))
+  (assert= (.kind (at flags.items 0)) "bool")
+  (assert= (.kind (at flags.items 1)) "null")
+  (assert= (.kind (read-tree "yes" true)) "string")
+  (assert= (.kind (read-tree "1e3" true)) "float")
+  (each [bad ["!object" "!!str x" "&base y" "*base" "[a,b]" "{k:1}" "|" ">-" "%TAG test" "- x" "? x" "@x"]]
+    (bad-tree (str "ok: 1\nx: " bad) true 2 4))
+  (each [bad ["---" "..." "<<: *x" "a: 1\na: 2" "- !thing" "a:\n  x: 1\n b: 2" "a:\n\t- b" "a: '\n" "a: # no value" "a:\n  &foo" "a: foo: x"]]
+    (match (yaml/parse bad) ((Ok _) (panic bad)) ((Err e) (assert (and (> e.line 0) (> e.column 0))))))
+  (bad-tree "abc: 2\n\"abc\": 3" true 2 1)
+  (bad-tree "abc: \"\\q\"" true 1 8)
+  (bad-tree "abc:\n  - \xc0" true 2 5)
+  (println (write-tree doc true)))
+
+(var seed 497)
+(defn rnd [n i64] -> i64 (set! seed (bit-and (+ (* seed 1664525) 1013904223) 2147483647)) (% (>> seed 7) n))
+(defn text [] -> str
+  (def pieces ["a" " " "\t" "\n" "\r" "\r\n" "é" "😄" "," "\"" "''" "\\" ":" "#" "!" "&" "*" "\x00" "\x7f"
+               "\xc2\x85" "\xe2\x80\xa8" "\xef\xbb\xbf" "\xef\xbf\xbf" "true" "null" "[]" "<<" "---"])
+  (def out (new StringBuilder))
+  (for [i 0 (rnd 10)] (.push out (at pieces (rnd (.len pieces)))))
+  (.finish out))
+(defn random-csv []
+  (def table (new (Vec (Vec str))))
+  (for [i 0 (rnd 6)]
+    (def row (new (Vec str)))
+    (for [j 0 (+ 1 (rnd 6))] (.push row (text)))
+    (.push table row))
+  (def copy (rows (csv/write table)))
+  (assert= (.len copy) (.len table))
+  (each [i row table]
+    (def other (at copy i))
+    (assert= (.len other) (.len row))
+    (each [j v row] (assert= v (at other j)))))
+
+(defn tree [depth i64, yaml bool] -> format/Value
+  (def choice (if (= depth 0) 6 (rnd (if (< depth 4) 8 6))))
+  (cond ((= choice 0) (format/value "integer" (str (- (rnd 1000) 500))))
+        ((= choice 1) (format/value "float" (str (rnd 100) "." (rnd 10000))))
+        ((= choice 2) (format/value "bool" (if (= (rnd 2) 0) "true" "false")))
+        ((= choice 3) (if yaml (format/value "null" "null") (format/value "date-local" "2024-02-29")))
+        ((< choice 6) (format/value "string" (text)))
+        (else
+         (def v (format/value (if (= choice 6) "table" "array") ""))
+         (for [i 0 (rnd 6)]
+           (def child (tree (+ depth 1) yaml))
+           (if (= choice 6) (.put v.fields (text) child) (.push v.items child)))
+         v)))
+(defn same [a format/Value, b format/Value]
+  (assert= a.kind b.kind)
+  (assert= a.text b.text)
+  (assert= (.len a.items) (.len b.items))
+  (assert= (.len a.fields) (.len b.fields))
+  (each [i v a.items] (same v (at b.items i)))
+  (for [i 0 (.len a.fields)]
+    (assert= (.key-at a.fields i) (.key-at b.fields i))
+    (same (.val-at a.fields i) (.val-at b.fields i))))
+(defn random-tree [yaml bool]
+  (def doc (tree 0 yaml))
+  (def s (write-tree doc yaml))
+  (same doc (read-tree s yaml)))
+
+(defn limits []
+  (def t (new StringBuilder))
+  (def y (new StringBuilder))
+  (.push t "x=")
+  (for [i 0 80]
+    (.push t "[")
+    (for [j 0 i] (.push y " "))
+    (.push y "-\n"))
+  (bad-tree (.finish t) false 1 67)
+  (bad-tree (.finish y) true 65 65)
+  (def doc (format/value "table" ""))
+  (.put doc.fields "x" (format/value "integer" "1\ninjected=2"))
+  (match (toml/write doc) ((Ok s) (panic s)) ((Err e) (assert (> (.len e) 0))))
+  (match (yaml/write doc) ((Ok s) (panic s)) ((Err e) (assert (> (.len e) 0)))))
+
+(defn main [] :with [pure]
+  (csv-examples)
+  (toml-examples)
+  (yaml-examples)
+  (limits)
+  (for [i 0 500] (random-csv) (random-tree false) (random-tree true))
+  (println "500 round trips per format"))

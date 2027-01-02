@@ -1,0 +1,73 @@
+;; RFC 4180 records. The first row has no special status.
+(use std/format)
+
+(defn- records [s str, strict bool] -> (Result (Vec (Vec str)) format/Error) :with [pure]
+  (def rows (new (Vec (Vec str))))
+  (def n (.len s))
+  (var i 0)
+  (while (< i n)
+    (def record i)
+    (def row (new (Vec str)))
+    (while true
+      (if (= (str/byte-at s i) 34)
+          (do
+            (inc! i)
+            (def field (new StringBuilder))
+            (while true
+              (when (= i n) (return (Err (format/error-at s i "close the quoted field"))))
+              (def c (at s i))
+              (inc! i)
+              (when (= c 34)
+                (when (!= (str/byte-at s i) 34) (break))
+                (inc! i))
+              (.push-byte field c))
+            (.push row (.finish field)))
+          (do
+            (def start i)
+            (while (< i n)
+              (def c (at s i))
+              (when (or (= c 44) (= c 13) (= c 10)) (break))
+              (when (= c 34) (return (Err (format/error-at s i "quote the whole field and double each quote"))))
+              (inc! i))
+            (.push row (str/slice s start i))))
+      (when (= i n) (break))
+      (when (= (at s i) 44) (inc! i) (continue))
+      (when (and strict (= (at s i) 10)) (return (Err (format/error-at s i "use CRLF to end a record"))))
+      (when (= (at s i) 13)
+        (unless (= (str/byte-at s (+ i 1)) 10) (return (Err (format/error-at s i "use CRLF to end a record"))))
+        (inc! i))
+      (unless (= (at s i) 10) (return (Err (format/error-at s i "expected a comma or the end of a record"))))
+      (inc! i)
+      (break))
+    (when (and strict (> (.len rows) 0) (!= (.len (at rows 0)) (.len row)))
+      (return (Err (format/error-at s record "expected as many fields as in the first record"))))
+    (.push rows row))
+  (Ok rows))
+
+;; Read a table. Accept LF as well as CRLF, preserving both inside quotes.
+(defn parse [s str] -> (Result (Vec (Vec str)) format/Error) :with [pure] (records s false))
+
+;; Require the ASCII grammar of RFC 4180, CRLF and a consistent field count.
+(defn parse-strict [s str] -> (Result (Vec (Vec str)) format/Error) :with [pure]
+  (for [i 0 (.len s)]
+    (def c (at s i))
+    (when (and (!= c 10) (!= c 13) (or (< c 32) (> c 126)))
+      (return (Err (format/error-at s i "expected printable ASCII or a line break")))))
+  (records s true))
+
+;; Write CRLF after each record. A record has at least one field (default "").
+(defn write [rows (Vec (Vec str))] -> str :with [pure]
+  (def out (new StringBuilder))
+  (each [row rows]
+    (each [i field row]
+      (when (> i 0) (.push-byte out 44))
+      (if (or (str/contains field ",") (str/contains field "\"") (str/contains field "\n") (str/contains field "\r"))
+          (do (.push-byte out 34)
+              (for [j 0 (.len field)]
+                (def c (at field j))
+                (when (= c 34) (.push-byte out 34))
+                (.push-byte out c))
+              (.push-byte out 34))
+          (.push out field)))
+    (.push out "\r\n"))
+  (.finish out))

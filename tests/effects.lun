@@ -1,5 +1,5 @@
 ;; effects.lun — std/effect: every use of a handler prints or checks an exact result.
-(use std/effect [defeffect handle resume Cont])
+(use std/effect [defeffect handle resume])
 
 (var log (new StringBuilder))
 (defn note [s str] (.push log s) (.push log " "))
@@ -107,9 +107,9 @@
 
 (defn next-of [n i64] -> i64 :with [Gen] (yield n) (+ n 1))
 (deftest "declared effects, floats and many values across a stop"
-  (var a 1.5) (var b 2.5) (var c 3) (var d 4) (var e 5)
+  (def a 1.5) (def b 2.5) (def c 3) (def d 4) (def e 5)
   (def out [0.0])
-  (handle (do (var x 1.5) (var y 2.5) (var i 3) (var j 4)
+  (handle (do (var x 1.5) (var y 2.5) (var i 3) (def j 4)
               (for [n 0 5] (def m (next-of n)) (set! x (+ x y)) (set! i (+ i j m)) (yield i) (set! y (+ y 0.5)))
               (set! (at out 0) (+ x y (as f64 (+ i j)))))
     (yield [x] k (resume k)))

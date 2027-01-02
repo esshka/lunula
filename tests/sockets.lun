@@ -35,7 +35,7 @@
   (def client (net/connect "127.0.0.1" port)) (def peer (ok (net/accept server)))
   (match (proc/start ["sleep" "20"])
     ((Err e) (panic e.text))
-    ((Ok p)
+    ((Ok _p)
      (net/close peer) (net/close server)
      (match (os/poll [client] (new (Vec i64)) 5000)
        ((Ok r) (assert= (.len r.read) 1))                 ; the end of the connection comes at once

@@ -10,17 +10,17 @@
   (set! (at p 4) 1)                                        ; fd 0, POLLIN
   (> (poll (.data p) 1 ms) 0))
 
-(defn setup [l lisp/Lisp]
-  (.bind l "now-ms" (fn [l lisp/Lisp, args i64] -> i64 (.float l (/ (as f64 (time/now-ns)) 1000000.0))))
-  (.bind l "exit" (fn [l lisp/Lisp, args i64] -> i64 (sys/exit (.to-i64 l (.car l args))) 0))
-  (.bind l "read-file" (fn [l lisp/Lisp, args i64] -> i64
-                         (def path (.to-str l (.car l args)))
-                         (if (fs/exists path) (.string l (fs/read-text path)) (.raise l (str "cannot read " path)))))
-  (.bind l "load" (fn [l lisp/Lisp, args i64] -> i64
-                    (def path (.to-str l (.car l args)))
-                    (if (fs/exists path)
-                        (match (.run l (fs/read-text path)) ((Ok v) v) ((Err e) (.raise l (str path ": " e))))
-                        (.raise l (str "cannot read " path))))))
+(defn setup [vm lisp/Lisp]
+  (.bind vm "now-ms" (fn [l lisp/Lisp, args i64] -> i64 (.float l (/ (as f64 (time/now-ns)) 1000000.0))))
+  (.bind vm "exit" (fn [l lisp/Lisp, args i64] -> i64 (sys/exit (.to-i64 l (.car l args))) 0))
+  (.bind vm "read-file" (fn [l lisp/Lisp, args i64] -> i64
+                          (def path (.to-str l (.car l args)))
+                          (if (fs/exists path) (.string l (fs/read-text path)) (.raise l (str "cannot read " path)))))
+  (.bind vm "load" (fn [l lisp/Lisp, args i64] -> i64
+                     (def path (.to-str l (.car l args)))
+                     (if (fs/exists path)
+                         (match (.run l (fs/read-text path)) ((Ok v) v) ((Err e) (.raise l (str path ": " e))))
+                         (.raise l (str "cannot read " path))))))
 
 (defn load-file [l lisp/Lisp, path str, src str] -> bool
   ;; check the whole file first, so a typo changes nothing

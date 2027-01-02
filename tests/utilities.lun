@@ -1,0 +1,101 @@
+;; Bad input must come back to the caller, which can then try again.
+(defn (must T) [r (Result T str)] -> T (match r ((Ok x) x) ((Err e) (panic e))))
+(defn (failure T) [r (Result T str)] -> str (match r ((Ok _) (panic "expected an error")) ((Err e) e)))
+
+(defn parse [words (Vec str)] -> (Result args/Parsed str) :with [pure]
+  (args/parse "tool" [(args/flag "--verbose" "show steps") (args/option "--output" "FILE" "write here")
+                      (args/command "copy" "copy files") (args/command "move" "move files")] words))
+
+(deftest "arguments and help share the declarations"
+  (def a (must (parse ["--verbose" "copy" "a" "--output" "b" "--" "--help" "-"])))
+  (assert= a.command "copy")
+  (assert (.has a.options "--verbose"))
+  (assert= (.get-or a.options "--output" "") "b")
+  (assert= (str/join a.positions "|") "a|--help|-")
+  (assert= a.help "")
+  (def b (must (parse ["move" "--output=a=b"])))
+  (assert= (.get-or b.options "--output" "") "a=b")
+  (assert (not (.has b.options "--verbose")))
+  (def h (.help (must (parse ["--help"]))))
+  (each [line ["Usage: tool" "--verbose  show steps" "--output FILE  write here" "copy  copy files" "move  move files" "--help"]]
+    (assert (str/contains h line)))
+  (assert (str/contains (failure (parse ["--outpu=file"])) "--output"))
+  (assert (str/contains (failure (parse ["--verbsoe"])) "--verbose"))
+  (assert (str/contains (failure (parse ["--output"])) "FILE"))
+  (assert (str/contains (failure (parse ["--verbose=no"])) "--verbose"))
+  (assert (str/contains (failure (parse ["cop"])) "copy"))
+  (def c (must (args/parse "echo" [(args/flag "-n" "no newline")] ["hi" "-n" "there"])))
+  (assert= (str/join c.positions "|") "hi|there")
+  (assert (.has c.options "-n")))
+
+(deftest "help takes no value and respects the end of options"
+  (each [word ["--help=x" "--help="]]
+    (assert= (failure (parse [word])) "--help takes no value")
+    (def a (must (parse ["copy" "--" word])))
+    (assert= (at a.positions 0) word)
+    (assert= a.help "")))
+
+(deftest "options with similar names, repeated values and missing arguments"
+  (def specs [(args/option "--count" "N" "how many") (args/flag "--counts" "list counts")])
+  (assert= (failure (args/parse "tool" specs ["--countss"])) "unknown option --countss, did you mean --counts?")
+  (def a (must (args/parse "tool" specs ["--count=1" "--count" "-2"])))
+  (assert= (.get-or a.options "--count" "") "-2")
+  (failure (parse ["--verbose"]))
+  (failure (parse ["--output" "--verbose" "move"]))
+  (failure (args/parse "tool" [(args/flag "--help" "reserved")] ["--help"]))
+  (failure (args/parse "tool" [(args/flag "-x" "one") (args/flag "-x" "two")] ["-x"])))
+
+(defn check-date [seconds i64, text str] :with [pure]
+  (assert= (must (time/format-iso seconds)) text)
+  (assert= (must (time/parse-iso text)) seconds)
+  (assert= (must (time/timestamp (must (time/date seconds)))) seconds))
+
+(deftest "UTC dates and negative Unix times"
+  (check-date -62135596800 "0001-01-01T00:00:00Z")
+  (check-date -2203891200 "1900-03-01T00:00:00Z")
+  (check-date -86401 "1969-12-30T23:59:59Z")
+  (check-date -1 "1969-12-31T23:59:59Z")
+  (check-date 0 "1970-01-01T00:00:00Z")
+  (check-date 951827696 "2000-02-29T12:34:56Z")
+  (check-date 4107542400 "2100-03-01T00:00:00Z")
+  (check-date 253402300799 "9999-12-31T23:59:59Z")
+  (assert= (must (time/parse-iso "1970-01-01T05:30:00+05:30")) 0)
+  (assert= (must (time/parse-iso "1969-12-31T23:00:00-01:00")) 0)
+  (assert= (must (time/timestamp (new time/Date 2000 2 29 12 34 56))) 951827696))
+
+(deftest "invalid UTC dates, times and offsets"
+  (each [s ["" "1900-02-29T00:00:00Z" "2100-02-29T00:00:00Z" "0000-01-01T00:00:00Z"
+            "2000-04-31T00:00:00Z" "2000-13-01T00:00:00Z" "2000-00-01T00:00:00Z" "2000-01-00T00:00:00Z"
+            "2000-01-01T24:00:00Z" "2000-01-01T00:60:00Z" "2000-01-01T00:00:60Z" "2000-0x-01T00:00:00Z"
+            "2000-01-01T00:00:00" "2000-01-01T00:00:00Z!" "2000-01-01T00:00:00+24:00" "2000-01-01T00:00:00-00:60"
+            "0001-01-01T00:00:00+00:01" "9999-12-31T23:59:59-01:00"]]
+    (failure (time/parse-iso s)))
+  (failure (time/date -9223372036854775808))
+  (failure (time/format-iso 9223372036854775807))
+  (failure (time/timestamp (new time/Date 2000 1 1 -1 0 0))))
+
+(defn wall [] -> i64 :with [pure] (must (time/now)))
+(deftest "UTC clock is permitted in pure code"
+  (assert (> (wall) 1700000000)))
+
+(deftest "signed decimal input and recoverable errors"
+  (each [s ["" "-" "+" "12.3" "1a" " 1" "1 " "++7" "5\0"]] (failure (bigint/parse s)))
+  (def zero (must (bigint/parse "-000000000000000000")))
+  (assert= (str zero) "0")
+  (def a (must (bigint/parse "+000001000000000000000001")))
+  (assert= (str a) "1000000000000000001")
+  (failure (bigint/div a zero))
+  (failure (bigint/mod zero zero))
+  (assert= (str (bigint/sub a a)) "0")
+  (assert= (bigint/add zero a) a)
+  (assert= (str (bigint/mul a a)) "1000000000000000002000000000000000001"))
+
+(deftest "division rounds down and the remainder has the divisor's sign"
+  (def a (must (bigint/parse "7")))
+  (def b (must (bigint/parse "-3")))
+  (def both (must (bigint/divmod a b)))
+  (assert= (bigint/add (bigint/mul both.quotient b) both.remainder) a)
+  (assert= (str (must (bigint/div a b))) "-3")
+  (assert= (str (must (bigint/mod a b))) "-2")
+  (assert= (str (must (bigint/div b a))) "-1")
+  (assert= (str (must (bigint/mod b a))) "4"))

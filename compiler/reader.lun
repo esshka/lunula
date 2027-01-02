@@ -76,11 +76,46 @@
 (defn is-delim [c i64] -> bool
   (or (<= c 32) (= c 40) (= c 41) (= c 91) (= c 93) (= c 34) (= c 59) (= c 44)))
 
+;; Keep leading comments by source position only on request. Most reads need no extra data on a Sexp.
+(var r-keep-comments false)
+(var r-comments (new (Map str str)))
+(var r-block (new StringBuilder))
+(defn leading-comment [e Sexp] -> str
+  (.get-or r-comments (str (.file e) ":" (.line e) ":" (.col e)) ""))
+
+(defn r-first [] -> bool                                  ; only indentation before this token
+  (var i r-pos)
+  (while (> i 0)
+    (dec! i)
+    (def c (str/byte-at r-src i))
+    (when (= c 10) (break))
+    (when (> c 32) (return false)))
+  true)
+
+(defn r-line-comment []
+  (while (and (< r-pos r-len) (!= (r-peek) 10)) (r-adv)))
+
+(defn r-comment-text [] -> str                             ; keep indentation in Markdown examples
+  (while (= (r-peek) 59) (r-adv))
+  (when (= (r-peek) 32) (r-adv))
+  (def a r-pos)
+  (r-line-comment)
+  (var b r-pos)
+  (while (and (> b a) (<= (str/byte-at r-src (- b 1)) 32)) (dec! b))
+  (str/slice r-src a b))
+
 (defn r-skip []
+  (var last -1)
   (while (< r-pos r-len)
     (def c (r-peek))
     (cond ((or (<= c 32) (= c 44)) (r-adv))
-          ((= c 59) (while (and (< r-pos r-len) (!= (r-peek) 10)) (r-adv)))
+          ((= c 59)
+           (if (and r-keep-comments (r-first))
+               (do
+                 (if (= r-line (+ last 1)) (.push r-block "\n") (.clear r-block))
+                 (set! last r-line)
+                 (.push r-block (r-comment-text)))
+               (r-line-comment)))
           ((and (= c 35) (= (r-peek2) 124))           ; #| block comment |#
            (def l r-line) (def k r-col)
            (r-adv) (r-adv)
@@ -88,7 +123,10 @@
            (if (< r-pos r-len)
                (do (r-adv) (r-adv))
                (diag r-file l k "syntax" "unterminated #| comment")))
-          (else (return)))))
+          (else
+           (when (and (= r-line (+ last 1)) (= c 40) (r-first))
+             (.put r-comments (str r-file ":" r-line ":" r-col) (str/trim (.finish r-block))))
+           (return)))))
 
 (defn hex-val [c i64] -> i64
   (cond ((is-digit c) (- c 48))
@@ -257,6 +295,12 @@
         (do (r-adv) (r-adv) (r-form))
         (.push out (r-form))))
   out)
+
+(defn read-commented [path str, src str] -> (Vec Sexp)
+  (set! r-keep-comments true)
+  (def forms (read-source path src))
+  (set! r-keep-comments false)
+  forms)
 
 (defn hex16 [v i64] -> str
   (def sb (new StringBuilder))

@@ -26,38 +26,15 @@
 
 ;; --- how a definition looks
 
-(defn pairs [v lunula/Sexp] -> str                         ; [self, a i64, b str]
-  (def sb (new StringBuilder))
-  (.push sb "[")
-  (def self (if (and (> (lunula/nkids v) 0) (lunula/is-sym (lunula/kid v 0) "self")) 1 0))
-  (for [i 0 (lunula/nkids v)]
-    (when (> i 0) (.push sb (if (= (% (- i self) 2) 0) ", " " ")))
-    (.push sb (lunula/show (lunula/kid v i))))
-  (.push sb "]")
-  (.finish sb))
-(defn kid-is-key [e lunula/Sexp, i i64] -> bool (and (< (+ i 1) (lunula/nkids e)) (= (.tag (lunula/kid e i)) lunula/S-KW)))
-(defn function-text [e lunula/Sexp, clauses bool] -> str   ; (defn name [params] -> type) with its contract
-  (def sb (new StringBuilder))
-  (.push sb (str "(" (.s (lunula/kid e 0)) " " (lunula/show (lunula/kid e 1))))
-  (when (> (lunula/nkids e) 2) (.push sb (str " " (pairs (lunula/kid e 2)))))
-  (var i 3)
-  (when (and (> (lunula/nkids e) 4) (lunula/is-sym (lunula/kid e 3) "->"))
-    (.push sb (str " -> " (lunula/show (lunula/kid e 4))))
-    (set! i 5))
-  (while (and clauses (kid-is-key e i))
-    (.push sb (str "\n  :" (.s (lunula/kid e i)) " " (lunula/show (lunula/kid e (+ i 1)))))
-    (+= i 2))
-  (.push sb ")")
-  (.finish sb))
 (defn type-text [t i64] -> str (str/replace (lunula/ty-name t) "main/" ""))
 (defn def-text [d lunula/Def, clauses bool] -> str
   (def e d.sx)
-  (cond ((= d.kind lunula/D-FN) (function-text e clauses))
-        ((= d.kind lunula/D-STRUCT) (str "(defstruct " (lunula/show (lunula/kid e 1)) " " (pairs (lunula/kid e 2)) ")"))
+  (cond ((= d.kind lunula/D-FN) (lunula/function-text e clauses ""))
+        ((= d.kind lunula/D-STRUCT) (lunula/struct-text e))
         ((= d.kind lunula/D-GLOBAL) (str (.s (lunula/kid e 1)) " " (type-text (.ty (at lunula/g-globals d.x)))))
         (else (lunula/show e))))
 (defn macro-text [name str, m lunula/Sexp] -> str
-  (str "(defmacro " name " " (lunula/show (lunula/kid m 0)) ")"))
+  (lunula/macro-text name (lunula/kid m 0)))
 
 ;; --- what a name means
 
@@ -274,7 +251,7 @@
         (def label (str/slice key (.len pre) (.len key)))
         (.add self label 3 (macro-text label (at lunula/g-macros.vals i)))))))
 
-(def MODULES ["str" "fs" "os" "proc" "term" "sys" "time" "math" "json" "sort" "hash" "crypto" "enc" "net" "ui" "lisp" "hot" "effect" "url" "derive"])
+(def MODULES ["str" "fs" "os" "proc" "term" "sys" "args" "time" "log" "bigint" "math" "json" "csv" "format" "toml" "yaml" "sort" "hash" "crypto" "enc" "net" "ui" "lisp" "hot" "effect" "url" "derive"])
 
 (defn complete [root str, path str, text str, line i64, unit i64] -> str
   (def l (line-at text line))

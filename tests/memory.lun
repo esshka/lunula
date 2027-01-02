@@ -79,8 +79,8 @@
   (assert= (count (fn [] (ignore (two true)))) 1))
 
 (deftest "match takes a new value apart, and leaves a stored one"
-  (assert= (count (fn [] (match (Full (Res 1)) ((Full r) (assert= gone 0)) (_ (do))))) 1)
-  (assert= (count (fn [] (match (Both (Res 1) (Res 2)) ((Both _ r) (assert= gone 1)) (_ (do))))) 3)
+  (assert= (count (fn [] (match (Full (Res 1)) ((Full _r) (assert= gone 0)) (_ (do))))) 1)
+  (assert= (count (fn [] (match (Both (Res 1) (Res 2)) ((Both _ _r) (assert= gone 1)) (_ (do))))) 3)
   (assert= (count (fn [] (match (Both (Res 1) (Res 2)) (Empty (do)) (_ (assert= gone 3))))) 3)
   (def s (Full (Res 1)))
   (def v (new (Vec Res)))

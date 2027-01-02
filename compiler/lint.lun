@@ -1,0 +1,487 @@
+;; lint.lun — warnings about source forms, before a macro can copy or invent a binding.
+
+(var lint-count 0)
+(var lint-allowed (new (Map str bool)))
+(var lint-reported (new (Map str bool)))
+
+;; Only a line comment can give permission. Tokens such as strings can span several lines.
+(defn lint-comments [file i64, src str]
+  (unless (str/contains src "lint: allow ") (return))
+  (def tokens (fm-scan (at g-files file) src))
+  (var line 1) (var pos 0)
+  (for [i 0 (.len tokens)]
+    (def t (at tokens i))
+    (when (= (.kind t) FT-LINE)
+      (while (< pos (.a t)) (when (= (str/byte-at src pos) 10) (inc! line)) (inc! pos))
+      (def text (str/trim (str/slice src (+ (.a t) 1) (.b t))))
+      (def prefix "lint: allow ")
+      (when (str/starts-with text prefix)
+        (def rule (str/trim (str/slice text (str/len prefix) (str/len text))))
+        (.put lint-allowed (str file ":" line ":" rule) true)))))
+
+(defn lint-warn [e Sexp, rule str, msg str]
+  (def key (str (.file e) ":" (.line e) ":" rule))
+  (def place (str key ":" (.col e)))
+  (unless (or (.has lint-allowed key) (.has lint-reported place))
+    (.put lint-reported place true)
+    (inc! lint-count)
+    (eprintln (at g-files (.file e)) ":" (.line e) ":" (.col e) ": warning[" rule "]: " msg)))
+
+;; A folder can contain many modules. Only 'include' shares a scope.
+(defstruct LintFile [name str, dir str, forms (Vec Sexp), included bool, reading bool])
+(var lint-files (new (Vec LintFile)))
+(var lint-paths (new (Map str i64)))
+
+(defn lint-load [path str, site Sexp] -> i64
+  (def key (open-key path))
+  (def old (.get-or lint-paths key -1))
+  (when (>= old 0)
+    (def f (at lint-files old))
+    (when (.reading f) (err site "circular_include" "this file includes itself; use a module instead") (return -1))
+    (when (> (.line site) 0) (set! (.included f) true))
+    (return old))
+  (def text (new (Vec str)))
+  (unless (load-file path text) (eprintln "lunula: " (cannot-read path)) (return -1))
+  (def file (.len g-files))
+  (def forms (read-source path (at text 0)))
+  (when (> g-errors 0) (return -1))
+  (lint-comments file (at text 0))
+  (when (> g-errors 0) (return -1))
+  (def id (.len lint-files))
+  (def out (new (Vec Sexp)))
+  (def base (base-of path))
+  (def dot (str/last-index base 46))
+  (def name (if (> dot 0) (str/slice base 0 dot) base))
+  (def unit (LintFile :name name :dir (dir-of path) :forms out :included (> (.line site) 0) :reading true))
+  (.put lint-paths key id)
+  (.push lint-files unit)
+  (for [i 0 (.len forms)]
+    (unless (lint-top (at forms i) out) (return -1)))
+  (set! (.reading unit) false)
+  id)
+
+(defn lint-top [e Sexp, out (Vec Sexp)] -> bool
+  (cond ((head-is e "do")
+         (for [i 1 (nkids e)] (unless (lint-top (kid e i) out) (return false))))
+        ((and (head-is e "include") (= (nkids e) 2))
+         (def sub (lint-load (str (dir-of (at g-files (.file e))) "/" (.s (kid e 1))) e))
+         (when (< sub 0) (return false))
+         (def more (.forms (at lint-files sub)))
+         (for [j 0 (.len more)] (.push out (at more j))))
+        (else (.push out e)))
+  true)
+
+(defn cmd-lint [names (Vec str)] -> i64
+  (def files (new (Vec str)))
+  (def tmp (temp-path "lint"))
+  (var ok true)
+  (for [i 0 (.len names)] (unless (find-files (at names i) "" tmp files) (set! ok false)))
+  (sys/exec (str "rm -f " (quote-arg (str tmp ".list"))))
+  (unless ok (return 1))
+  (when (= (.len files) 0) (eprintln "lunula: no .lun file to lint") (return 1))
+  (for [i 0 (.len files)] (when (< (lint-load (at files i) g-nosx) 0) (return 1)))
+  ;; Imports supply declarations, but only the requested programs get warnings.
+  (def roots (new (Vec LintFile)))
+  (for [i 0 (.len lint-files)]
+    (def unit (at lint-files i))
+    (unless (.included unit) (.push roots unit)))
+  (for [i 0 (.len roots)] (unless (lint-module (at roots i)) (return 1)))
+  ;; Standard modules can also call each other's private helpers by qualified name.
+  (for [i 0 (.len lint-private)]
+    (def candidate (at lint-private i))
+    (when (.has lint-qualified (.full candidate)) (lint-used (.site candidate))))
+  (for [i 0 (.len lint-private)]
+    (def name (.site (at lint-private i)))
+    (unless (.has lint-referenced (lint-site name))
+      (lint-warn name "unused-function" (str "remove the unused private function `" (.s name) "`"))))
+  (if (= lint-count 0) 0 1))
+
+;; A use belongs to the nearest binding. Keep locals on the stack while visiting closures.
+(defstruct LintLocal [site Sexp, kind str, used bool, changed bool, value Sexp])
+(var lint-scope (new (Vec LintLocal)))
+(var lint-refs (new (Map str bool)))
+(var lint-current "")
+(defstruct LintPrivate [site Sexp, full str])
+(var lint-private (new (Vec LintPrivate)))
+(var lint-qualified (new (Map str bool)))
+(var lint-referenced (new (Map str bool)))
+(var lint-imports (new (Map str str)))
+(var lint-records (new (Map str bool)))
+(var lint-factories (new (Map str bool)))
+(var lint-drops (new (Map str bool)))
+(var lint-constants (new (Map str Sexp)))
+(var lint-macros (new (Map str Sexp)))
+
+(defn lint-find [name str] -> i64
+  (var i (.len lint-scope))
+  (while (> i 0)
+    (dec! i)
+    (when (= (.s (.site (at lint-scope i))) name) (return i)))
+  -1)
+
+(defn lint-bind [site Sexp, kind str, value Sexp]
+  (def name (.s site))
+  (when (or (!= (.tag site) S-SYM) (= name "_")) (return))
+  (when (>= (lint-find name) 0)
+    (lint-warn site "shadow" (str "`" name "` hides an outer binding; rename the inner one")))
+  (.push lint-scope (LintLocal :site site :kind kind :used false :changed false :value value)))
+
+(defn lint-pop [mark i64]
+  (for [i mark (.len lint-scope)]
+    (def b (at lint-scope i))
+    (def name (.s (.site b)))
+    (def k (.kind b))
+    (when (and (not (.used b)) (!= k "param") (!= k "index") (not (str/starts-with name "_")))
+      (lint-warn (.site b) "unused-local" (str "nobody reads `" name "`; remove the binding or prefix its name with _")))
+    (when (and (not (.changed b)) (or (= k "var") (= k "mut")))
+      (lint-warn (.site b) "never-mutated" (str "`" name "` never changes; " (if (= k "var") "use def instead of var" "remove mut")))))
+  (while (> (.len lint-scope) mark) (.pop lint-scope) (do)))
+
+(defn lint-ref [s str, write bool, read bool]
+  (var end 0)
+  (while (and (< end (str/len s)) (!= (str/byte-at s end) 46)) (inc! end))
+  (when (= end 0) (return))
+  (when (and (< end (str/len s)) (>= (lint-find s) 0)) (set! end (str/len s)))
+  (def name (if (= end (str/len s)) s (str/slice s 0 end)))
+  (def id (lint-find name))
+  (when (>= id 0)
+    (def b (at lint-scope id))
+    (when (or read (!= s name)) (set! (.used b) true))
+    (when (and write (= s name)) (set! (.changed b) true))
+    (return))
+  (unless (= name lint-current) (.put lint-refs name true))
+  (when (> (str/last-index name 47) 0) (.put lint-qualified name true))
+  (for [i 1 end]
+    (when (= (str/byte-at name i) 47)
+      (.put lint-refs (str/slice name 0 (+ i 1)) true)
+      (.put lint-refs (str/slice name 0 i) true))))
+
+;; A macro template can refer to a private helper. It is data until expansion.
+(defn lint-refs-in [e Sexp]
+  (when (= (.tag e) S-SYM) (lint-ref (.s e) false true))
+  (for [i 0 (nkids e)] (lint-refs-in (kid e i))))
+
+(defn lint-import [e Sexp]
+  (def path (kid e 1))
+  (var used (.has lint-refs (str (base-of (.s path)) "/")))
+  (def named (new (Vec Sexp)))
+  (for [i 2 (nkids e)]
+    (def x (kid e i))
+    (when (and (= (.tag x) S-SYM) (.has lint-refs (str (.s x) "/"))) (set! used true))
+    (when (= (.tag x) S-VEC)
+      (for [j 0 (nkids x)] (.push named (kid x j)))))
+  (for [i 0 (.len named)]
+    (def n (at named i))
+    (unless (.has lint-refs (.s n))
+      (lint-warn n "unused-import" (str "remove `" (.s n) "` from the import"))))
+  (when (and (not used) (= (.len named) 0))
+    (lint-warn path "unused-import" (str "remove the unused import of `" (.s path) "`"))))
+
+(defn lint-name [e Sexp] -> Sexp
+  (def n (kid e 1))
+  (if (and (is-list n) (> (nkids n) 0)) (kid n 0) n))
+
+(defn lint-site [e Sexp] -> str (str (.file e) ":" (.line e) ":" (.col e)))
+(defn lint-used [e Sexp] (.put lint-referenced (lint-site e) true))
+
+(defn lint-type-key [prefix str, ty Sexp] -> str
+  (def name (if (and (is-list ty) (> (nkids ty) 0)) (.s (kid ty 0)) (.s ty)))
+  (if (= prefix "") (lint-key name) (str prefix name)))
+
+;; Holding a struct keeps its fields alive too. Field types can be declared in either order.
+(defn lint-field-drops [forms (Vec Sexp), prefix str]
+  (var more true)
+  (while more
+    (set! more false)
+    (for [i 0 (.len forms)]
+      (def e (at forms i))
+      (unless (and (head-is e "defstruct") (> (nkids e) 2)) (continue))
+      (def name (str prefix (.s (lint-name e))))
+      (when (.has lint-drops name) (continue))
+      (def fields (kid e 2))
+      (var j 1)
+      (while (< j (nkids fields))
+        (when (.has lint-drops (lint-type-key prefix (kid fields j)))
+          (.put lint-drops name true)
+          (set! more true)
+          (break))
+        (+= j 2)))))
+
+;; Keep declarations from each imported file under its own prefix, even with two aliases.
+(defn lint-index [forms (Vec Sexp), prefix str]
+  (for [i 0 (.len forms)]
+    (def e (at forms i))
+    (when (< (nkids e) 2) (continue))
+    (def name (str prefix (.s (lint-name e))))
+    (cond ((head-is e "defstruct") (.put lint-records name true))
+          ((head-is e "defmacro") (.put lint-macros name e))
+          ((and (= prefix "") (head-is e "def") (= (nkids e) 3) (is-literal (kid e 2))) (.put lint-constants name (kid e 2)))
+          ((head-is e "impl")
+           (for [j 2 (nkids e)]
+             (def method (kid e j))
+             (when (and (> (nkids method) 1) (is-sym (kid method 1) "drop"))
+               (.put lint-drops name true))))))
+  (lint-field-drops forms prefix)
+  (for [i 0 (.len forms)]
+    (def e (at forms i))
+    (when (and (or (head-is e "defn") (head-is e "defn-")) (> (nkids e) 4)
+               (is-sym (kid e 3) "->"))
+      (def key (lint-type-key prefix (kid e 4)))
+      (when (or (.has lint-drops key)
+                (and (.has lint-records key) (not (and (= (nkids e) 6) (head-is (kid e 5) (.s (kid e 4)))))))
+        (.put lint-factories (str prefix (.s (lint-name e))) true)))))
+
+(defn lint-use [unit LintFile, e Sexp] -> bool
+  (def module (.s (kid e 1)))
+  (def dir (if (and (str/starts-with module "std/") (in-std module)) (find-home) (.dir unit)))
+  (def path (str dir "/" module ".lun"))
+  (unless (fs/exists path) (return true))
+  (def id (lint-load path g-nosx))
+  (when (< id 0) (return false))
+  (def prefix (str id "/"))
+  (lint-index (.forms (at lint-files id)) prefix)
+  (.put lint-imports (str (base-of module) "/") prefix)
+  (for [i 2 (nkids e)]
+    (def x (kid e i))
+    (when (= (.tag x) S-SYM) (.put lint-imports (str (.s x) "/") prefix))
+    (when (= (.tag x) S-VEC)
+      (for [j 0 (nkids x)]
+        (def name (.s (kid x j)))
+        (.put lint-imports name (str prefix name)))))
+  true)
+
+(defn lint-key [name str] -> str
+  (def slash (str/last-index name 47))
+  (when (< slash 1) (return (.get-or lint-imports name name)))
+  (def alias (str/slice name 0 (+ slash 1)))
+  (def prefix (.get-or lint-imports alias ""))
+  (if (= prefix "") name (str prefix (base-of name))))
+
+(defn lint-module [unit LintFile] -> bool
+  (def forms (.forms unit))
+  (set! lint-refs (new (Map str bool)))
+  (set! lint-records (new (Map str bool)))
+  (set! lint-factories (new (Map str bool)))
+  (set! lint-drops (new (Map str bool)))
+  (set! lint-constants (new (Map str Sexp)))
+  (set! lint-macros (new (Map str Sexp)))
+  (set! lint-imports (new (Map str str)))
+  (for [i 0 (.len forms)]
+    (def e (at forms i))
+    (when (and (head-is e "use") (> (nkids e) 1))
+      (unless (lint-use unit e) (return false))))
+  (lint-index forms "")
+  (for [i 0 (.len forms)]
+    (def e (at forms i))
+    (when (head-is e "use") (continue))
+    (cond ((and (or (head-is e "defn") (head-is e "defn-")) (> (nkids e) 2))
+           (set! lint-current (.s (lint-name e)))
+           (lint-fn e 2 false)
+           (set! lint-current ""))
+          ((head-is e "impl")
+           (for [j 1 (nkids e)]
+             (def x (kid e j))
+             (if (or (head-is x "defn") (head-is x "defn-")) (lint-fn x 2 true) (lint-refs-in x))))
+          ((head-is e "deftest") (lint-body e 2))
+          ((and (or (head-is e "var") (head-is e "def")) (= (nkids e) 3)) (lint-expr (kid e 2)))
+          (else (lint-refs-in e))))
+  (for [i 0 (.len forms)]
+    (def e (at forms i))
+    (when (< (nkids e) 2) (continue))
+    (when (head-is e "use") (lint-import e))
+    ;; Public functions can be called from other modules or exported to wasm.
+    (when (head-is e "defn-")
+      (def name (lint-name e))
+      (if (.has lint-refs (.s name))
+          (lint-used name)
+          (.push lint-private (LintPrivate :site name :full (str (.name unit) "/" (.s name)))))))
+  true)
+
+;; Keep only literal facts about immutable names. Never evaluate calls, float comparisons or division.
+(defn lint-value [e Sexp] -> Sexp
+  (when (or (= (.tag e) S-INT) (is-sym e "true") (is-sym e "false")) (return e))
+  (when (= (.tag e) S-SYM)
+    (def id (lint-find (.s e)))
+    (return (if (>= id 0) (.value (at lint-scope id)) (.get-or lint-constants (.s e) g-nosx))))
+  (unless (and (is-list e) (>= (nkids e) 2) (= (.tag (kid e 0)) S-SYM)) (return g-nosx))
+  (def h (.s (kid e 0)))
+  (when (>= (lint-find h) 0) (return g-nosx))
+  (when (and (= h "not") (= (nkids e) 2))
+    (def x (lint-value (kid e 1)))
+    (when (or (is-sym x "true") (is-sym x "false")) (return (ct-bool e (is-sym x "false")))))
+  (when (or (= h "and") (= h "or"))
+    (def stop (if (= h "and") "false" "true"))
+    (for [i 1 (nkids e)]
+      (def x (lint-value (kid e i)))
+      (when (is-sym x stop) (return x))
+      (unless (or (is-sym x "true") (is-sym x "false")) (return g-nosx)))
+    (return (ct-bool e (= h "and"))))
+  (unless (and (= (nkids e) 3) (str/contains " + - * = != < <= > >= " (str " " h " "))) (return g-nosx))
+  (def a (lint-value (kid e 1))) (def b (lint-value (kid e 2)))
+  (def op (op-of h))
+  ;; Two reads of an i64 parameter agree. The same reasoning would fail for a float.
+  (when (and (>= op O-EQ) (is-sym a "i64") (= (.tag (kid e 1)) S-SYM) (is-sym (kid e 2) (.s (kid e 1))))
+    (return (ct-bool e (holds op 0 0))))
+  (when (and (= (.tag a) S-INT) (= (.tag b) S-INT))
+    (if (< op O-EQ)
+        (return (mk-int e (calc op (.n a) (.n b))))
+        (return (ct-bool e (holds op (.n a) (.n b))))))
+  (when (and (or (= op O-EQ) (= op O-NE)) (or (is-sym a "true") (is-sym a "false")) (or (is-sym b "true") (is-sym b "false")))
+    (return (ct-bool e (= (= op O-EQ) (= (.s a) (.s b))))))
+  g-nosx)
+
+(defn lint-condition [e Sexp]
+  (def x (lint-value e))
+  (when (or (is-sym x "true") (is-sym x "false"))
+    (lint-warn e "constant-condition" (str "condition is always " (.s x) "; simplify the branch or correct the test"))))
+
+(defn lint-fn [e Sexp, p i64, method bool]
+  (when (>= p (nkids e)) (return))
+  (def ps (kid e p))
+  (def mark (.len lint-scope))
+  (var i 0)
+  (while (< i (nkids ps))
+    (def name (kid ps i))
+    (var ty g-nosx)
+    (unless (or (and method (= i 0) (is-sym name "self")) (>= (+ i 1) (nkids ps)))
+      (inc! i)
+      (set! ty (kid ps i))
+      (lint-refs-in ty))
+    (lint-bind name "param" (if (and (= p 2) (is-sym ty "i64")) ty g-nosx))
+    (inc! i))
+  (var start (+ p 1))
+  (while (and (< (+ start 1) (nkids e)) (or (is-sym (kid e start) "->") (= (.tag (kid e start)) S-KW)))
+    (lint-refs-in (kid e (+ start 1)))
+    (+= start 2))
+  (lint-body e start)
+  (lint-pop mark))
+
+(defn lint-init [site Sexp, kind str, init Sexp]
+  (lint-expr init)
+  ;; A drop can be the only use. For a factory call we cannot see what it keeps alive.
+  (def callee (if (and (is-list init) (> (nkids init) 0)) (lint-key (.s (kid init 0))) ""))
+  (def hold (or (.has lint-factories callee) (.has lint-drops callee)
+                (and (head-is init "new") (> (nkids init) 1) (.has lint-drops (lint-type-key "" (kid init 1))))))
+  (def mark (.len lint-scope))
+  (lint-bind site kind (if (= kind "def") (lint-value init) g-nosx))
+  (when (and hold (> (.len lint-scope) mark)) (set! (.used (at lint-scope mark)) true)))
+
+(defn lint-body [e Sexp, start i64]
+  (def mark (.len lint-scope))
+  (var stopped false)
+  (for [i start (nkids e)]
+    (def x (kid e i))
+    (when stopped
+      (lint-warn x "unreachable" "this code cannot run; remove it or move it before the exit")
+      (set! stopped false))
+    (cond ((and (or (head-is x "def") (head-is x "var")) (= (nkids x) 3))
+           (lint-init (kid x 1) (.s (kid x 0)) (kid x 2)))
+          (else
+           (lint-expr x)
+           (when (or (head-is x "return") (and (head-is x "panic") (not (.has lint-macros (lint-key "panic")))))
+             (set! stopped (< (lint-find (.s (kid x 0))) 0))))))
+  (lint-pop mark))
+
+(defn lint-let [e Sexp]
+  (def mark (.len lint-scope))
+  (def b (kid e 1))
+  (var i 0)
+  (while (< (+ i 1) (nkids b))
+    (def mut (is-sym (kid b i) "mut"))
+    (when mut (inc! i))
+    (when (>= (+ i 1) (nkids b)) (break))
+    (lint-init (kid b i) (if mut "mut" "def") (kid b (+ i 1)))
+    (+= i 2))
+  (lint-body e 2)
+  (lint-pop mark))
+
+(defn lint-loop [e Sexp]
+  (def mark (.len lint-scope))
+  (def b (kid e 1))
+  (def each (head-is e "each"))
+  (def names (if (and each (= (nkids b) 3)) 2 1))
+  (for [i names (nkids b)] (lint-expr (kid b i)))
+  (when (>= (nkids b) names)
+    (for [i 0 names]
+      (lint-bind (kid b i) (if (and each (= (+ i 1) names)) "item" "index") g-nosx)))
+  (lint-body e 2)
+  (lint-pop mark))
+
+(defn lint-arms [e Sexp, cases bool]
+  (when cases (lint-expr (kid e 1)))
+  (for [i (if cases 2 1) (nkids e)]
+    (def arm (kid e i))
+    (when (= (nkids arm) 0) (continue))
+    (def mark (.len lint-scope))
+    (def pat (kid arm 0))
+    (cond ((not cases) (lint-condition pat) (lint-expr pat))
+          ((and (is-list pat) (> (nkids pat) 0))
+           (lint-refs-in (kid pat 0))
+           (for [j 1 (nkids pat)] (lint-bind (kid pat j) "pattern" g-nosx)))
+          (else (lint-refs-in pat)))
+    (lint-body arm 1)
+    (lint-pop mark)))
+
+(defn lint-write [h str] -> bool
+  (and (!= h "") (str/contains " set! inc! dec! += -= *= /= swap! " (str " " h " "))))
+
+;; A nested macro or a computed splice can put an argument in a write position.
+(defn lint-read-template [e Sexp, param str, read bool] -> bool
+  (when (head-is e "unquote")
+    (return (and (= (nkids e) 2) (= (.tag (kid e 1)) S-SYM) (or read (!= (.s (kid e 1)) param)))))
+  (when (head-is e "unquote-splicing") (return false))
+  (def h (if (and (is-list e) (> (nkids e) 0)) (.s (kid e 0)) ""))
+  (def reads (and (!= h "") (str/contains " println print eprintln eprint str + - * / % = != < <= > >= not and or do if " (str " " h " "))))
+  (for [i 0 (nkids e)]
+    (def value (or reads (and (lint-write h) (!= h "swap!") (> i 1))))
+    (unless (lint-read-template (kid e i) param value) (return false)))
+  true)
+
+(defn lint-read-arg [mac Sexp, i i64] -> bool
+  (unless (and (= (nkids mac) 4) (head-is (kid mac 3) "quasiquote") (= (nkids (kid mac 3)) 2)) (return false))
+  (def ps (kid mac 2))
+  (when (> i (nkids ps)) (return false))
+  (for [j 0 i] (when (is-sym (kid ps j) "&") (return false)))
+  (lint-read-template (kid (kid mac 3) 1) (.s (kid ps (- i 1))) true))
+
+(defn lint-may-write [e Sexp]
+  (when (= (.tag e) S-SYM)
+    (def id (lint-find (.s e)))
+    (when (>= id 0) (set! (.changed (at lint-scope id)) true)))
+  (for [i 0 (nkids e)] (lint-may-write (kid e i))))
+
+(defn lint-macro-call [e Sexp, mac Sexp]
+  (lint-ref (.s (kid e 0)) false true)
+  (for [i 1 (nkids e)]
+    (def arg (kid e i))
+    (lint-expr arg)
+    (unless (lint-read-arg mac i) (lint-may-write arg))))
+
+(defn lint-expr [e Sexp]
+  (when (= (.tag e) S-SYM) (lint-ref (.s e) false true) (return))
+  (def n (nkids e))
+  (when (= n 0) (return))
+  (def first (kid e 0))
+  (def h (if (and (is-list e) (= (.tag first) S-SYM)) (.s first) ""))
+  (cond
+    ((and (!= h "") (>= (lint-find h) 0)) (for [i 0 n] (lint-expr (kid e i))))
+    ((or (= h "quote") (= h "quasiquote")) (do))
+    ((or (= h "do") (= h "loop") (= h "defer")) (lint-body e 1))
+    ((= h "fn") (lint-fn e 1 false))
+    ((and (> n 1) (= h "let")) (lint-let e))
+    ((and (> n 1) (or (= h "for") (= h "dotimes") (= h "each"))) (lint-loop e))
+    ((and (> n 1) (or (= h "cond") (= h "match"))) (lint-arms e (= h "match")))
+    ((and (> n 1) (or (= h "if") (= h "when") (= h "unless") (= h "while")))
+     (def test (kid e 1))
+     ;; 'while true' is the usual spelling of an indefinite loop with a break.
+     (unless (and (= h "while") (is-sym test "true")) (lint-condition test))
+     (lint-expr test)
+     (if (= h "if") (for [i 2 n] (lint-expr (kid e i))) (lint-body e 2)))
+    ((and (> n 1) (lint-write h))
+     (for [i 1 n]
+       (def arg (kid e i))
+       (if (and (= (.tag arg) S-SYM) (or (= i 1) (= h "swap!")))
+           (lint-ref (.s arg) true (!= h "set!"))
+           (lint-expr arg))))
+    ((.has lint-macros (lint-key h)) (lint-macro-call e (.get-or lint-macros (lint-key h) g-nosx)))
+    (else (for [i 0 n] (lint-expr (kid e i))))))

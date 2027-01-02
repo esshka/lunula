@@ -421,7 +421,6 @@
   (try-sums)
   (try-stores)
   (when (or (= (.len pk-a) 0) (>= sl-best before)) (return false))
-  (def cls-n (.len (.cls f)))
   (unless (write-block f b) (return false))                ; registers without a definition do no harm
   (set! (.code x) sw-out)
   (for [k 0 (.len sl-edge)] (before-end (bk f (at sl-from k)) (at sl-edge k)))

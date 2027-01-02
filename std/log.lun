@@ -1,0 +1,32 @@
+;; Increasing severity. Off disables every level.
+(defenum Level Debug Info Warn Error Off)
+
+;; Each call writes one line of text or one JSON object.
+(defenum Format Text Json)
+
+;; Independent loggers can share stderr with different thresholds and formats.
+(defstruct Logger [minimum Level, format Format])
+
+(defn- rank [level Level] -> i64
+  (match level (Debug 0) (Info 1) (Warn 2) (Error 3) (Off 4)))
+(defn- label [level Level] -> str
+  (match level (Debug "DEBUG") (Info "INFO") (Warn "WARN") (Error "ERROR") (Off "OFF")))
+
+(impl Logger
+  ;; Include the minimum level itself.
+  (defn new [minimum Level, format Format] -> Logger (Logger minimum format))
+
+  ;; A disabled message makes no call to the clock or to the message builder.
+  (defn enabled? [self, level Level] -> bool (and (!= level Off) (>= (rank level) (rank self.minimum))))
+
+  ;; Return Ok false when disabled, Ok true after printing or Err for clock failure or invalid UTF-8 in JSON.
+  (defn write [self, level Level, message (fn [] str)] -> (Result bool str)
+    (unless (.enabled? self level) (return (Ok false)))
+    (def stamp (try! (time/format-iso (try! (time/now)))))
+    (def name (label level))
+    (def text (message))
+    (when (and (= self.format Json) (>= (format/bad-utf8 text) 0)) (return (Err "JSON log messages must be valid UTF-8")))
+    (if (= self.format Json)
+        (eprintln (str "{\"time\":\"" stamp "\",\"level\":\"" name "\",\"message\":" (json/quote-str text) "}"))
+        (eprintln (str stamp " " name " " (str/replace (str/replace text "\r" "\\r") "\n" "\\n"))))
+    (Ok true)))

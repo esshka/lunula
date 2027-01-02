@@ -59,7 +59,7 @@ Test it once, and the proof goes through:
   LLVM is one more code generator, for x86-64. A standalone `.wasm` file needs no linker either.
 - **Fast programs.** On Apple silicon, the [benchmarks](bench) take less time than their Rust twins. See [Speed](#speed).
 - **Hot reload.** `lunula watch` puts new code into the running program on each save. State survives.
-- **Small and readable.** The compiler is less than 16,000 lines of Lunula, with the code generators. It builds from source in some
+- **Small and readable.** The compiler is less than 16,500 lines of Lunula, with the code generators. It builds from source in some
   seconds, with no binary to trust.
 
 ## Quick start

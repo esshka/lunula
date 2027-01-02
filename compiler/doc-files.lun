@@ -1,0 +1,81 @@
+;; doc-files.lun — one page on stdout, or a folder tree under docs/.
+
+(defn doc-module [file str] -> str
+  (def n (str/len file))
+  (if (and (> n 4) (= (str/slice file (- n 4) n) ".lun")) (str/slice file 0 (- n 4)) file))
+
+;; Never allow part of a file name to become a path of its own.
+(defn doc-sources [root str, files (Vec str)] -> bool
+  (def tmp (fs/write-temp (temp-path "doc") ".list" ""))
+  (when (= tmp "") (eprintln "lunula: cannot make a temporary file") (return false))
+  (def q (quote-arg tmp))
+  (def find (str "find " (quote-arg root) " -name '.?*' -prune -o -type f -name '*.lun' -print0 > " q))
+  (def ok (= (sys/exec (str find " && LC_ALL=C sort -z -o " q " " q)) 0))
+  (def text (new (Vec str)))
+  (def read (and ok (load-file tmp text)))
+  (sys/exec (str "rm -f " q))
+  (unless read (eprintln "lunula: cannot list " root) (return false))
+  (def list (at text 0))
+  (var a 0)
+  (for [i 0 (str/len list)]
+    (when (= (str/byte-at list i) 0)
+      (.push files (str/slice list (+ a (str/len root) 1) i))
+      (set! a (+ i 1))))
+  (when (= (.len files) 0) (eprintln "lunula: no .lun file to document") (return false))
+  true)
+
+;; Refuse links even for intermediate directories. Existing pages must belong to this generator.
+(defn doc-folder [path str, made (Map str bool)] -> bool
+  (when (.has made path) (return true))
+  (unless (or (= path "docs") (doc-folder (dir-of path) made)) (return false))
+  (def q (quote-arg path))
+  (when (!= (sys/exec (str "test ! -L " q " && { test -d " q " || mkdir " q "; }")) 0)
+    (eprintln "lunula: cannot use " path " as a documentation folder") (return false))
+  (.put made path true)
+  true)
+
+(defstruct DocPage [path str, text str])
+
+;; Check every source and destination before replacing the first page.
+(defn doc-plan [path str, page str, changes (Vec DocPage)] -> bool
+  (def q (quote-arg path))
+  (when (!= (sys/exec (str "test ! -L " q " && { test ! -e " q " || test -f " q "; }")) 0)
+    (eprintln "lunula: refusing to replace " path) (return false))
+  (when (fs/exists path)
+    (def old (new (Vec str)))
+    (unless (and (load-file path old) (str/starts-with (at old 0) DOC-MARK))
+      (eprintln "lunula: refusing to replace " path " without a lunula doc header") (return false))
+    (when (= (at old 0) page) (return true)))
+  (.push changes (DocPage :path path :text page))
+  true)
+
+(defn doc-write [path str, page str] -> bool
+  (def tmp (fs/write-temp (str (dir-of path) "/.lunula-doc-") ".md" page))
+  (when (= tmp "") (eprintln "lunula: cannot write " path) (return false))
+  (when (!= (sys/exec (str "mv -f " (quote-arg tmp) " " (quote-arg path))) 0)
+    (sys/exec (str "rm -f " (quote-arg tmp))) (return false))
+  (println path)
+  true)
+
+(defn cmd-doc [path str] -> i64
+  (unless (and (!= path "") (fs/exists (str path "/.")))
+    (def page (doc-page path (doc-module (base-of path))))
+    (when (= page "") (return 1))
+    (print page)
+    (return 0))
+  (def root (fs/real-path path))
+  (def files (new (Vec str)))
+  (when (= (base-of root) "") (eprintln "lunula: give doc a source folder below /") (return 1))
+  (unless (doc-sources root files) (return 1))
+  (def made (new (Map str bool)))
+  (def changes (new (Vec DocPage)))
+  (for [i 0 (.len files)]
+    (def file (at files i))
+    (def module (str (base-of root) "/" (doc-module file)))
+    (def out (str "docs/" module ".md"))
+    (def page (doc-page (str path "/" file) module))
+    (unless (and (!= page "") (doc-folder (dir-of out) made) (doc-plan out page changes)) (return 1)))
+  (for [i 0 (.len changes)]
+    (def p (at changes i))
+    (unless (doc-write (.path p) (.text p)) (return 1)))
+  0)

@@ -1,0 +1,5 @@
+;; A separate module.
+(defn visit [f (fn [] void)] :runs [f] (f))
+(defcap Clock)
+;; Give a capability to a callback.
+(defn (supply T) [f (fn [] T)] -> (fn [] T) :performs [] :gives [Clock] f)

@@ -1,0 +1,33 @@
+;; Unrelated banner
+
+;; Stores a value.
+(defstruct (Box T) [value T])
+(impl (Box T)
+  ;; Read the value.
+  (defn get [self] -> T self.value)
+  (defn reset [self, value T] (set! self.value value)))
+;; Either a value or nothing.
+(defenum (Choice T) Empty (Full T))
+(deftype Names (Vec str))
+(defcap Db read write)
+
+;; Keep a nonnegative number.
+; The second line contains a ; semicolon.
+(defn keep [x i64] -> i64
+  :requires (>= x 0)
+  :strict-requires (< x 99)
+  :ensures (= result x)
+  :with [Db/read]
+  (def body-only ";; not a comment") ; lint: allow unused-local
+  x) ; trailing text
+(defn bare [] (do)) (defn neighbor [] (do))
+
+;; Private note
+(defn- hidden [] (do)) ; lint: allow unused-function
+;; Skipped note
+#_(defn skipped [] (do))
+#| ;; block note
+(defn imaginary [] (do)) |#
+(defn (identity T) [x T] -> T x)
+;; Repeat the body.
+(defmacro twice [& body] `(do ~@body ~@body))

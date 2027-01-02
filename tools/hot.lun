@@ -87,10 +87,10 @@
   (for [i 0 (word t 0)]
     (def e (raw/add fs (* i 32)))
     (def places (list-for slots (str-at e 0)))
-    (each [i s places]
+    (each [j s places]
       (if (= s.key (str-at e 1))
           (raw/store s.slot 0 (ptr-at e 3))
-          (when (and (= i (- (.len places) 1)) (!= (str-at e 0) "main/main") (!= (str-at e 0) "main/tick"))                  ; differs from the version just before
+          (when (and (= j (- (.len places) 1)) (!= (str-at e 0) "main/main") (!= (str-at e 0) "main/tick"))                  ; differs from the version just before
             (say (str (short (str-at e 0)) " changed how it is used; code already running keeps the old version")))))
     (.push places (Slot (str-at e 1) (ptr-at e 2))))
   (def fl (new (Vec str)))
