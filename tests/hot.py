@@ -74,6 +74,19 @@ a.w(BASE.replace('[n i64, log (Vec str)]', '[pad i64, n i64, log (Vec str)]').re
 a.w(BASE.replace('(defn step', '(def none (new (Weak State)))\n(defn look [] -> bool (.some? (.get (weak st))))\n(defn step')); a.want(r'State has a new layout; restarting'); a.want(r'^start'); a.want(r'^oneann n=10 log=1')
 a.stop()
 
+case('a hook for the end that only an older version installed sees all that the new version wrote')
+HOOK = '''(defstruct C [n i64, k i64])
+(var all (C 0 0)) (var tk 0)
+(defn f [c C, v (Vec i64)] (while true (+= c.n 1) (when (> c.n 50) (panic "x"))))
+(defn main [] (println "start"))
+'''
+h = App('h', HOOK + '''(extern __cxa_atexit [Ptr Ptr Ptr] -> i32)
+(defn at-end [p Ptr] (println "end n=" all.n) (core/flush-out))
+(defn start [] (__cxa_atexit (raw/callback at-end [Ptr]) (raw/null) (raw/null)) (do))
+(defn tick [] -> i64 (when (= tk 0) (start)) (inc! tk) (println "v1") 1)
+'''); h.want('^v1')
+h.w(HOOK + '(defn tick [] -> i64 (inc! tk) (println "v2") (f all [1 2 3]) 1)\n'); h.want('^end n=51$'); h.stop()
+
 case('a container whose length C code can write from now on restarts: old code trusts the length')
 LEN = '''(extern malloc [i64] -> Ptr) (var g [1 2 3])
 (defn poke [] -> i64 (raw/store (malloc 16) 8 7) 1)

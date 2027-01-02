@@ -509,6 +509,7 @@ program, `an argument has a byte 0`).
 | `(fs/list path)` | the names in a folder, sorted | `fs/Read` |
 | `(fs/info path)`, `(fs/link-info path)` | `kind` (`fs/File`, `fs/Folder`, `fs/Link`, `fs/Other`), `size`, and `modified` in nanoseconds since 1970; `link-info` does not follow a link | `fs/Read` |
 | `(fs/same-file a b)` | a `bool`: do two paths lead to one file? For example through a link, a hard link, or other letters on macOS. `false` if a file is missing. Also on wasm32, but there it does not find hard links | `fs/Read` |
+| `(fs/is-device path)` | a `bool`: does the path lead to a character device, such as a terminal or `/dev/null`? Writing there replaces nothing. `false` for a file, a folder, a pipe, and a missing path. On wasm32 it compiles, but is always `false` | `fs/Read` |
 | `(fs/write-temp start end text)` | the path of a new file `start??????end` with this text that only you can read, or `""` after an error. Remove it when you are done. Not on wasm32 | `fs/Write` |
 | `(fs/cwd)`, `(fs/read-link path)` | the current folder; the target of a link | `fs/Read` |
 | `(fs/make-folder path)`, `(fs/remove path)`, `(fs/rename from to)` | `remove` takes a file, a link or an empty folder; `rename` replaces a file `to` | `fs/Write` |
@@ -607,13 +608,16 @@ A reader takes its input in blocks and gives it line by line:
 | `(net/recv socket max)` | `Bytes`: what is there, at most `max` bytes; empty at the end of the connection | `net/Connect` |
 | `(net/recv-exact socket n)` | `(Result Bytes str)`: `n` bytes, or an `Err` if the connection ends before | `net/Connect` |
 | `(net/reader socket)` | a reader that gives [lines](#lines) and exact numbers of bytes | `net/Connect` |
-| `(net/close socket)` | nothing | `net/Connect` |
+| `(net/close socket)` | nothing. It closes only a socket | `net/Connect` |
 
 - The host of `net/listen` has no default, because it says who can connect: `"127.0.0.1"` is only programs on this computer, and `"0.0.0.0"`
   or `"::"` is everybody who can reach it. So you see in the code that a port is open to the network.
 - `net/Listen` opens a port and accepts clients. To talk to them, a server needs `net/Connect` too.
 - `net/listen-unix` makes the file `path` and needs no `fs/Write`. If there is already a file, it gives an error. The file stays after
   `net/close`: use `fs/remove` before you listen again.
+- A number that is no socket, such as the `fd` of a file reader or a pipe, stays as it is: `net/close` does nothing, `net/send` gives `false` (but
+  `true` for an empty text), `net/recv` gives empty `Bytes`, and `net/recv-exact` an `Err`. They read and write nothing. `os/poll` takes files and
+  sockets: it only waits, and needs `fs/Read`.
 - A program is single-threaded, so a server talks to one client after the other.
 
 ## Hot reload
@@ -666,8 +670,43 @@ Without a library name, `extern` finds only functions of the C library. `:from` 
   library if it does not call it. For a different file on each system, write two `extern`s and select one with `(sys/host)`.
 - If the library or the function is missing, that call stops the program. The message has the place of the call, both names, and the reason that
   the system gives.
+- The name of a library or of a C function cannot have a byte 0, because C ends the name there. It is an error also if nobody calls the function.
 - Such a function needs `ffi/Raw`, as each `extern` does. `lunula audit` lists the libraries of a program and the functions from them.
 - wasm32 has no shared libraries: such a call is a compile error there. Put it into `(if-target wasm32 other-code (call))`.
+
+### Functions that C calls
+
+Some C functions take the address of a function and call it. `(raw/callback f [types] -> type)` gives this address, as a `Ptr`. The types are the
+ones of C, as in an `extern`:
+
+```lisp
+(extern qsort [Ptr i64 i64 Ptr])
+(defn up [a Ptr, b Ptr] -> i64 (- (raw/load i64 a 0) (raw/load i64 b 0)))
+
+(extern signal [i32 Ptr] -> Ptr)
+(extern raise [i32] -> i32)
+(var alarms 0)
+(defn on-alarm [n i64] (set! alarms (+ alarms 1)))
+
+(defn main []
+  (def v [5 3 9])
+  (qsort v.data (.len v) 8 (raw/callback up [Ptr Ptr] -> i32))
+  (println (at v 0))                                       ; 3
+  (signal 14 (raw/callback on-alarm [i32]))
+  (raise 14)
+  (println alarms))                                        ; 1
+```
+
+- `f` is the name of a function. A closure is refused, because C cannot keep what it captures. C often has a `void *` for this: give it an address.
+- Each type is `i64`, `i32`, `f64` or `Ptr`. Where C has an `int`, write `i32` here and `i64` in `f`. Leave out `-> type` if C expects no result.
+  C reads only the lower half of a result `i32`. There can be at most 6 integers and addresses, and 8 `f64`.
+- The address stays valid until the program ends. In a hot build, C then calls the new version of `f`, with the same rules as for a closure.
+- It needs `ffi/Raw`, and the capabilities of `f` count where the callback is made. The compiler does not check that the types are the ones that C uses.
+- A handler for a signal can run between any two instructions, also in the middle of `malloc`. So let it only change a number in a `var` that no
+  index depends on: no text, no container, no output.
+- `(as Ptr f)` is the address of a closure and not of its code. Do not read the code out of it for C: the code gets the closure as its first
+  argument, and on x86-64 it also changes the stack of its caller.
+- wasm32 has no C: there, `raw/callback` is a compile error. Export a public function for the host.
 
 ### WebAssembly
 

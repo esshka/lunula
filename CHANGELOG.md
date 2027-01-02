@@ -6,6 +6,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- `net/close` closes only a socket, and does nothing for any other number. Before, code with only network rights could close a file or the input of the
+  program. The next connection then got its number, and a reader of the file gave what came from the network.
+
+### Added
+
+- `(raw/callback f [types] -> type)` gives C the address of a function, for example for `signal` or `qsort`. It works with both code generators and keeps its
+  address in a hot build. On x86-64, C could not call a Lunula function before: a program that read the code out of a closure with `raw/load` crashed. Use
+  `raw/callback` in its place. It needs `ffi/Raw`, and is an error on wasm32. See [Functions that C calls](docs/LANGUAGE.md#functions-that-c-calls).
+- `(fs/is-device path)`: does a path lead to a terminal, `/dev/null` or another character device? On wasm32 it is always `false`.
+
+### Fixed
+
+- On macOS, a build with `-o /dev/stdout` could write over its own source, if the standard output was this file. `fs/same-file` did not see that `/dev/stdout` or
+  `/dev/fd/1` leads to it. Now the build is refused, as on Linux.
+- `lunula build --emit-mir /dev/stdin -o /dev/stdout` works in a terminal again. 0.7.1 and 0.8.0 refused it.
+- On ARM64, a program could crash with no message if it used a global while the first value of this global was calculated, for example through a function with a
+  test such as `(when ready ...)`. The program read through the global before it did the test. Now it gives the same result as a build through LLVM.
+- On ARM64, the message of an index error could show the index where a search started, such as `index 0`, in place of the wrong one. The program stopped at the right place.
+- Under `lunula watch`, a function that an older version gave to `__cxa_atexit` could see the value of a field from before the last loop.
+  On ARM64, a normal program had the same fault if C got the hook through a function with `:from`, or through a library that calls `atexit` itself.
+- A very large function with thousands of range tests compiles as fast as in 0.7.1 again. With 4000 tests, 0.8.0 needed more than 3 times as much time.
+- A byte 0 in the name of a library or of a C function is an error at its place in the source, for each target, also if nobody calls the function. Before, a build through LLVM
+  stopped with an error of `clang`, and without `:from` our own generator used only the part before the byte 0.
+
 ## [0.8.0] - 2027-01-02
 
 This version reads lines fast, protects a `Map` against prepared keys, and proves more index checks. **Three things can stop what worked before:** commands

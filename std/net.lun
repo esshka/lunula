@@ -5,6 +5,7 @@
 (extern gai_strerror [i32] -> Ptr)
 (extern socket [i32 i32 i32] -> i32)
 (extern setsockopt [i32 i32 i32 Ptr i32] -> i32)
+(extern getsockopt [i32 i32 i32 Ptr Ptr] -> i32)
 (extern getsockname [i32 Ptr Ptr] -> i32)
 (extern bind [i32 Ptr i32] -> i32)
 (extern (c-listen "listen") [i32 i32] -> i32)
@@ -118,7 +119,10 @@
     (when (= k 0) (return (Err (str "the connection ended after " (.len b) " of " n " bytes"))))
     (set! (.len b) (+ (.len b) k)))
   (Ok b))
-(defn close [fd i64] :performs [net/Connect] (c-close fd) (do))
+(defn close [fd i64] :performs [net/Connect]               ; only a socket: the number of a file would go to the next connection, and its reader would read from there
+  (def kind (Bytes/zeroed 4)) (def size (Bytes/zeroed 4))
+  (set! (at size 0) 4)
+  (when (= (getsockopt fd (if MAC 65535 1) (if MAC 4104 3) (.data kind) (.data size)) 0) (c-close fd) (do))) ; SO_TYPE
 
 ;; Lines and exact numbers of bytes from a connection: the same as fs/Reader. It does not close the socket
 (defstruct Reader [fd i64, name str, data Ptr, from i64, end i64, cap i64])

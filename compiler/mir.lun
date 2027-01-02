@@ -65,7 +65,7 @@
 (defstruct Ins [op i64, d i64, a i64, b i64, c i64, n i64, w i64, k i64, args (Vec i64)])
 (defstruct Blk [code (Vec Ins), depth i64, cold bool, live bool])
 
-(def MK-FN 0) (def MK-COLD 1) (def MK-MAIN 2)             ; MK-MAIN: called by C as main(argc, argv)
+(def MK-FN 0) (def MK-COLD 1) (def MK-MAIN 2) (def MK-C 3) ; called by C: MK-MAIN as main(argc, argv), MK-C through its address
 (defstruct MFn [sym i64, kind i64, params (Vec i64), ret i64, cls (Vec i64), blks (Vec Blk), order (Vec i64)])
 
 ;; symbols: code, data and C functions

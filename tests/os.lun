@@ -38,6 +38,8 @@
   (each [n ["d/c" "./d/c" "d/../e/c" "d/l" "d/hard" (str was "/d/c")]] (assert (fs/same-file "d/c" n)) (assert (fs/same-file n "d/c")))
   (each [n ["d" "d/copy" "gone" ""]] (assert (not (fs/same-file "d/c" n))) (assert (not (fs/same-file n "d/c"))))
   (assert (not (fs/same-file "gone" "gone")))
+  (assert (fs/is-device "/dev/null"))
+  (each [n ["d/c" "d" "gone" "" "/dev/null\0"]] (assert (not (fs/is-device n))))
   (must (fs/remove "e"))
   (must (fs/set-cwd "d"))
   (assert= (must (fs/cwd)) (str was "/d"))

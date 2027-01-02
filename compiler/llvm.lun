@@ -272,7 +272,7 @@
     (def code (.code (at (.blks f) (at (.order f) bi))))
     (for [k 0 (.len code)] (def d (.d (at code k))) (when (>= d 0) (set! (at sets d) (+ (at sets d) 1)))))
   (def main (= (.kind f) MK-MAIN))
-  (.push g-out (str "\ndefine " (if main "i32" (str "internal tailcc " (lc (.ret f)))) " " (lsym (.sym f)) "("))
+  (.push g-out (str "\ndefine " (if main "i32" (str (if (= (.kind f) MK-C) "internal " "internal tailcc ") (lc (.ret f)))) " " (lsym (.sym f)) "("))
   (def over (over-slots (.params f)))
   (var first true)
   (for [k 0 (.len (.params f))]

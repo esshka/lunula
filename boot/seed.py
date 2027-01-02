@@ -55,7 +55,7 @@ def ty(x):
 BUILTIN = {
  'str/len': 'i64', 'str/slice': 'str', 'str/byte-at': 'i64', 'str/from-i64': 'str', 'str/to-i64': 'i64',
  'str/concat': 'str', 'str/trim': 'str', 'str/starts-with': 'bool', 'str/contains': 'bool', 'str/last-index': 'i64',
- 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/read-into': 'bool', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/write-temp': 'str', 'fs/exists': 'bool', 'fs/real-path': 'str', 'fs/same-file': 'bool',
+ 'str/f64-bits': 'i64', 'fs/read-text': 'str', 'fs/read-into': 'bool', 'fs/write-text': 'bool', 'fs/write-bytes': 'bool', 'fs/write-program': 'bool', 'fs/write-temp': 'str', 'fs/exists': 'bool', 'fs/real-path': 'str', 'fs/same-file': 'bool', 'fs/is-device': 'bool',
  'sys/arg': 'str', 'sys/argc': 'i64', 'sys/exec': 'i64', 'sys/env': 'str', 'sys/exit': 'never', 'sys/pid': 'i64', 'sys/host': 'str',
  'sys/read-line': 'str', 'panic': 'never', 'print-raw': 'void', 'eprint-raw': 'void',
 }
@@ -249,6 +249,7 @@ static I f_str_2f_f64_2d_bits(I s) { double d = strtod(cs(s), 0); I r; memcpy(&r
 static I f_fs_2f_exists(I p) { return access(cs(p), 0) == 0; }
 static I f_fs_2f_real_2d_path(I p) { char* v = realpath(cs(p), 0); return v ? mkstr(v, strlen(v)) : mkstr("", 0); }
 static I f_fs_2f_same_2d_file(I a, I b) { struct stat x, y; return stat(cs(a), &x) == 0 && stat(cs(b), &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino; }
+static I f_fs_2f_is_2d_device(I a) { struct stat x; return stat(cs(a), &x) == 0 && S_ISCHR(x.st_mode); }
 static I f_fs_2f_read_2d_text(I p) { FILE* f = fopen(cs(p), "rb"); if (!f) return mkstr("", 0); fseek(f, 0, 2); I n = ftell(f); rewind(f); char* b = malloc(n + 1); n = fread(b, 1, n, f); fclose(f); return mkstr(b, n); }
 static I f_fs_2f_write_2d_text(I p, I s) { FILE* f = fopen(cs(p), "wb"); if (!f) return 0; I r = fwrite(cs(s), 1, *P(s), f) == (size_t)*P(s); return fclose(f) == 0 && r; }
 static I f_fs_2f_write_2d_bytes(I p, I b) { FILE* f = fopen(cs(p), "wb"); if (!f) return 0; fwrite((void*)P(b)[0], 1, P(b)[1], f); return fclose(f) == 0; }
