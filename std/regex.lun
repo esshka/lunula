@@ -1,0 +1,74 @@
+;; regex — search text with patterns. The time of each function grows in proportion to the length of the text, for each
+;; pattern: nothing goes back. So there are no references to earlier groups. Patterns and places count bytes. All of it is pure.
+(include "regex/pattern.lun")
+(include "regex/search.lun")
+
+(defn- place [m Match, group i64, side i64] -> i64
+  (def i (+ (* group 2) side))
+  (if (and (>= group 0) (>= i 0) (< i (.len m.places))) (at m.places i) (panic (str "the pattern has no group " group))))
+;; A match. `places` has the start and the end of each group in `src`, or -1 and -1. Group 0 is the whole match.
+(defstruct Match [src str, places (Vec i64)])
+(impl Match
+  ;; The number of groups, with group 0.
+  (defn groups [self] -> i64 (/ (.len self.places) 2))
+  ;; The byte where a group starts, or -1 if the match did not use the group.
+  (defn start [self, group i64] -> i64 (place self group 0))
+  ;; The byte after the end of a group, or -1 if the match did not use the group.
+  (defn end [self, group i64] -> i64 (place self group 1))
+  ;; The text of a group, or `None` if the match did not use the group. A group that matched no text gives `(Some "")`.
+  (defn group [self, group i64] -> (Option str)
+    (def start (.start self group))
+    (if (< start 0) None (Some (str/slice self.src start (.end self group)))))
+  ;; The text of the match.
+  (defn show [self] -> str (str/slice self.src (.start self 0) (.end self 0))))
+
+(defn- seek [last (Vec i64), from i64] -> i64              ; the next place where a match starts, or -1
+  (for [i from (.len last)] (when (>= (get last i) 0) (return i)))
+  -1)
+
+(impl Regex
+  ;; Is there a match in the text?
+  (defn test [self, text str] -> bool (.run (new Machine self text 0) 0 -1))
+  ;; The first match.
+  (defn find [self, text str] -> (Option Match)
+    (def m (new Machine self text (* self.groups 2)))
+    (if (.run m 0 -1) (Some (Match text m.best)) None))
+  ;; All matches, from left to right. They do not overlap. The next one can start where the last one ends, or one byte later if that was empty.
+  (defn find-all [self, text str] -> (Vec Match)
+    (def out (new (Vec Match)))
+    (def last (ends self text))
+    (def m (new Machine self text (* self.groups 2)))
+    (var i (seek last 0))
+    (while (>= i 0)
+      (def end (get last i))
+      (def places (new (Vec i64) (* self.groups 2)))
+      (if (= self.groups 1)
+          (do (.push places i) (.push places end))
+          (do (unless (.run m i end) (panic "std/regex: the two searches do not agree"))
+              (each [x m.best] (.push places x))))
+      (.push out (Match text places))
+      (set! i (seek last (max end (+ i 1)))))
+    out)
+  ;; Put `with` in the place of each match. Its bytes have no special meaning.
+  (defn replace [self, text str, with str] -> str
+    (def out (new StringBuilder (.len text)))
+    (def last (ends self text))
+    (var from 0) (var i (seek last 0))
+    (while (>= i 0)
+      (.push out (str/slice text from i))
+      (.push out with)
+      (set! from (get last i))
+      (set! i (seek last (max from (+ i 1)))))
+    (.push out (str/slice text from (.len text)))
+    (.finish out))
+  ;; The pieces between the matches: always one more than there are matches.
+  (defn split [self, text str] -> (Vec str)
+    (def out (new (Vec str)))
+    (def last (ends self text))
+    (var from 0) (var i (seek last 0))
+    (while (>= i 0)
+      (.push out (str/slice text from i))
+      (set! from (get last i))
+      (set! i (seek last (max from (+ i 1)))))
+    (.push out (str/slice text from (.len text)))
+    out))

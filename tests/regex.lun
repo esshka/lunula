@@ -1,0 +1,256 @@
+;; regex.lun — std/regex without other tools; tests/regex.py compares it with a second matcher and with Python.
+;; It prints nothing that depends on the system, so that native and wasm can be compared.
+(defn compile [pattern str] -> regex/Regex :with [pure]
+  (match (regex/compile pattern) ((Ok re) re) ((Err e) (panic (str pattern ": " e)))))
+(defn show [m regex/Match] -> str :with [pure]             ; 0-2(0-1,-) is a match with two groups, the second one not used
+  (def out (new StringBuilder 32))
+  (for [k 0 (.groups m)]
+    (.push out (cond ((= k 0) "") ((= k 1) "(") (else ",")))
+    (.push out (if (< (.start m k) 0) "-" (str (.start m k) "-" (.end m k)))))
+  (when (> (.groups m) 1) (.push out ")"))
+  (.finish out))
+
+;; All matches, after a test that the other functions agree with them.
+(defn answer [pattern str, text str] -> str :with [pure]
+  (def re (compile pattern))
+  (def all (.find-all re text)) (def pieces (.split re text))
+  (assert= (.test re text) (> (.len all) 0))
+  (assert= (match (.find re text) ((Some m) (show m)) (None "none")) (if (> (.len all) 0) (show (at all 0)) "none"))
+  (assert= (.replace re text "<>") (str/join pieces "<>"))
+  (assert= (.len pieces) (+ (.len all) 1))
+  (def same (new StringBuilder (.len text)))
+  (each [i piece pieces]
+    (.push same piece)
+    (when (< i (.len all)) (.push same (str (at all i)))))
+  (assert= (.finish same) text)
+  (def out (new (Vec str)))
+  (each [m all] (.push out (show m)))
+  (str/join out " "))
+(defn check [pattern str, text str, want str] :with [pure]
+  (def got (answer pattern text))
+  (unless (= got want) (panic (str "/" pattern "/ on \"" text "\": got " got ", expected " want))))
+(defn refuse [pattern str, want str] :with [pure]
+  (match (regex/compile pattern)
+    ((Ok _) (panic (str pattern " was accepted")))
+    ((Err e) (unless (= (str e) want) (panic (str pattern ": " e))))))
+
+(defn test-parts [] :with [pure]
+  (check "abc" "xabcabc" "1-4 4-7")
+  (check "abc" "ab" "")
+  (check "" "ab" "0-0 1-1 2-2")
+  (check "a.c" "abc a\nc a\x00c" "0-3 8-11")               ; all bytes but a line break
+  (check "[a-c]+" "xabcdcba" "1-4 5-8")
+  (check "[^a-c]+" "xabcd\n" "0-1 4-6"))
+
+(defn test-classes [] :with [pure]
+  (check "[-a]+" "-a-b" "0-3")
+  (check "[a-]+" "-a-b" "0-3")
+  (check "[a^]+" "^a" "0-2")
+  (check "[\\]\\\\]+" "x]\\" "1-3")
+  (check "[a-c-e]+" "abc-ed" "0-5")
+  (check "[.*(]+" "a.*(" "1-4")
+  (check "\\d+" "a12b3" "1-3 4-5")
+  (check "\\D+" "a12b3" "0-1 3-4")
+  (check "\\w+" "a_Z9-b" "0-4 5-6")
+  (check "\\W+" "a_Z9-b" "4-5")
+  (check "\\s+" "a \t\n\r\x0b\x0cb" "1-7")
+  (check "\\S+" " ab c" "1-3 4-5")
+  (check "[\\d.]+" "v1.25" "1-5")
+  (check "[^\\d\\s]+" "a 1b" "0-1 3-4")
+  (check "[\\x00-\\x1f]" "a\x00\x1f b" "1-2 2-3")
+  (check "[\\x80-\\xff]+" "aéb" "1-3")
+  (check "\\x41\\n\\t\\r" "A\n\t\r" "0-4")
+  (check "\\.\\*\\(\\[\\{\\|\\^\\$\\/" ".*([{|^$/" "0-9")
+  (check "}]" "}]" "0-2")
+  (check "é+" "éé" "0-4")                                  ; a letter of several bytes is one part
+  (check "é{2}x?" "ééx" "0-5"))
+
+(defn every-byte [] -> str :with [pure]
+  (def out (new StringBuilder 256))
+  (for [c 0 256] (.push-byte out c))
+  (.finish out))
+(defn test-bytes [] :with [pure]                           ; a set has 4 words of 64 bits
+  (def all (every-byte))
+  (check "[\\x3f\\x7f\\xbf\\xff]" all "63-64 127-128 191-192 255-256")
+  (check "[\\x00\\x40\\x80\\xc0]" all "0-1 64-65 128-129 192-193")
+  (check "[\\x3f-\\x40]+|[\\x7f-\\x80]+|[\\xbf-\\xc0]+|[\\xfe-\\xff]+" all "63-65 127-129 191-193 254-256")
+  (check "[^\\x01-\\xfe]" all "0-1 255-256")
+  (check "[\\x00-\\xff]+" all "0-256")
+  (check "[^\\x00-\\xff]" all "")
+  (check "[^\\x00-\\xff]*" "a" "0-0 1-1")
+  (check ".+" all "0-10 11-256")
+  (check "\\xff" all "255-256")
+  (check "a\x00b" "a\x00b a" "0-3")                        ; a byte 0 is a byte like any other
+  (check "\\x00+" "a\x00\x00b" "1-3")
+  (check "[\x00b]+" "a\x00b" "1-3")
+  (def cut (.replace (compile "b") "a\x00b\x00" "\x00c\x00"))
+  (assert= cut.len 6)
+  (assert= cut "a\x00\x00c\x00\x00")
+  (assert= (str/join (.split (compile "\\x00") "a\x00b\x00") "|") "a|b|")
+  (check "[a\\-c]+" "a-cb" "0-3")                          ; no range
+  (check "[\\--\\/]+" "-./0" "0-3")                        ; a range with an escape on each side
+  (check "[+-\\-]+" "+,-." "0-3")
+  (check "[\\^a]+" "^ab" "0-2")
+  (check "[^\\^]+" "^ab" "1-3"))
+
+(defn test-choice [] :with [pure]
+  (check "a|ab" "ab" "0-1")                                ; the first one that fits, not the longest one
+  (check "ab|a" "ab" "0-2")
+  (check "(a|ab)(c|bc)" "abc" "0-3(0-1,1-3)")
+  (check "a||b" "b" "0-0 1-1")
+  (check "(a)|(b)" "ab" "0-1(0-1,-) 1-2(-,1-2)")
+  (check "x(a|b|cd)y" "xcdy" "0-4(1-3)")
+  (check "a+b|a" "aaab" "0-4")
+  (check "a+b|a" "aaac" "0-1 1-2 2-3")
+  (check "a.*Z|a" "aaZa" "0-3 3-4"))
+
+(defn test-repeats [] :with [pure]
+  (check "a*" "ab" "0-1 1-1 2-2")                          ; an empty match can follow a match
+  (check "a*" "" "0-0")
+  (check "a?b" "aab b" "1-3 4-5")
+  (check "a{2}" "aaaaa" "0-2 2-4")
+  (check "a{2,}" "aaaaa a" "0-5")
+  (check "a{1,3}" "aaaaa" "0-3 3-5")
+  (check "a{0,1}b" "aab" "1-3")
+  (check "a{0}b" "ab" "1-2")
+  (check "(a){0}b" "ab" "1-2(-)")
+  (check "(ab){2,3}" "abababab" "0-6(4-6)")
+  (check "(a+)+b" "aaab" "0-4(0-3)")
+  (check "(a+)(a*)" "aaa" "0-3(0-3,3-3)")
+  (check "(a|b)*" "abx" "0-2(1-2) 2-2(-) 3-3(-)")
+  (check "((a)|b)*" "ab" "0-2(1-2,0-1) 2-2(-,-)")          ; a group keeps its last text
+  (check "(a)?(b?)" "" "0-0(-,0-0)")
+  (check "a{0}" "aa" "0-0 1-1 2-2")
+  (check "a{0,0}b" "ab" "1-2")
+  (check "(a){0,0}" "a" "0-0(-) 1-1(-)")
+  (check "a{1000}" (text-of "a" 2001) "0-1000 1000-2000")
+  (check "a{0,1000}b" (str (text-of "a" 1001) "b") "1-1002")
+  (check "a{1000}" (str/join [(text-of "a" 999) "ba"] "") "")
+  (check "(a{10}){100}" (text-of "a" 1000) "0-1000(990-1000)"))
+(defn text-of [piece str, n i64] -> str :with [pure]
+  (def out (new StringBuilder (* n (.len piece))))
+  (for [i 0 n] (.push out piece))
+  (.finish out))
+
+;; An optional round that matches no text does not count. The next choice has its turn.
+(defn test-empty-rounds [] :with [pure]
+  (check "(|a)*" "aa" "0-2(1-2) 2-2(-)")
+  (check "(|a)+" "aa" "0-2(1-2) 2-2(2-2)")
+  (check "(|a)?" "a" "0-1(0-1) 1-1(-)")
+  (check "(|a){2}" "a" "0-0(0-0) 1-1(1-1)")
+  (check "(|a){1,2}" "a" "0-1(0-1) 1-1(1-1)")
+  (check "(|a){2,}" "aaa" "0-3(2-3) 3-3(3-3)")
+  (check "(a*)*" "ab" "0-1(0-1) 1-1(-) 2-2(-)")
+  (check "(a*)+" "ab" "0-1(0-1) 1-1(1-1) 2-2(2-2)")
+  (check "((a?)(|b))*" "ab" "0-2(1-2,1-1,1-2) 2-2(-,-,-)")
+  (check "((a?)+b)*" "b" "0-1(0-1,0-0) 1-1(-,-)")
+  (check "((a*)*b*)*c" "aabbac" "0-6(4-5,4-5)")
+  (check "(^|a)*b" "aab" "0-3(1-2)")
+  (check "(a|$)+" "aa" "0-2(1-2) 2-2(2-2)"))
+
+(defn test-anchors [] :with [pure]
+  (check "^a" "aa" "0-1")                                  ; the start of the text, not of the rest of it
+  (check "a$" "aa" "1-2")
+  (check "^a|$" "a" "0-1 1-1")
+  (check "^$" "" "0-0")
+  (check "^$" "\n" "")
+  (check "a$" "a\n" "")
+  (check "^" "ab" "0-0")
+  (check "$" "ab" "2-2")
+  (check "(^a|b)+" "abab" "0-2(1-2) 3-4(3-4)")
+  (check "b^a|a$b|ab" "ab" "0-2"))
+
+(defn test-functions [] :with [pure]
+  (def re (compile "(\\w+)@(\\w+)(\\.\\w+)?"))
+  (match (.find re "to: ann@home, bob@work.org")
+    (None (panic "no match"))
+    ((Some m)
+     (assert= (str m) "ann@home")
+     (assert= (.start m 0) 4)
+     (assert= (.end m 0) 12)
+     (assert= (.or-else (.group m 1) "?") "ann")
+     (assert= (.or-else (.group m 2) "?") "home")
+     (assert (not (.some? (.group m 3))))
+     (assert= (.start m 3) -1)))
+  (match (.find (compile "(a)?(b?)") "")
+    (None (panic "no match"))
+    ((Some m)
+     (assert (not (.some? (.group m 1))))                  ; not used
+     (assert= (.or-else (.group m 2) "?") "")))            ; used, and empty
+  (assert= (.replace (compile "\\s+") " a  b " "-") "-a-b-")
+  (assert= (.replace (compile "(a)") "aba" "$1\\1") "$1\\1b$1\\1") ; the new text has no codes
+  (assert= (.replace (compile "a*") "ab" "-") "--b-")
+  (assert= (.replace (compile "x") "ab" "-") "ab")
+  (assert= (str/join (.split (compile ",\\s*") "a, b,,c,") "|") "a|b||c|")
+  (assert= (str/join (.split (compile "") "ab") "|") "|a|b|")
+  (assert= (.len (.split (compile ",") "")) 1))
+
+(defn test-bad [] :with [pure]
+  (refuse "a(b" "byte 1: this ( has no )")
+  (refuse "(a)(b(c)" "byte 3: this ( has no )")
+  (refuse "ab)" "byte 2: this ) has no (; write \\) for the character")
+  (refuse "a[bc" "byte 1: this [ has no ]")
+  (refuse "a[" "byte 1: this [ has no ]")
+  (refuse "a[b\\]" "byte 1: this [ has no ]")
+  (refuse "a[]" "byte 1: a class needs at least one character; write \\] for the character ]")
+  (refuse "a[^]" "byte 1: a class needs at least one character; write \\] for the character ]")
+  (refuse "[xb-a]" "byte 2: the end of this range is before its start")
+  (refuse "[\\d-z]" "byte 1: a range needs one character on each side")
+  (refuse "[a-\\d]" "byte 1: a range needs one character on each side")
+  (refuse "[aé]" "byte 2: a class holds single bytes; write (é|è) for letters outside ASCII")
+  (refuse "*a" "byte 0: there is nothing to repeat here")
+  (refuse "a|+" "byte 2: there is nothing to repeat here")
+  (refuse "(?:a)" "byte 1: there is nothing to repeat here")
+  (refuse "^*" "byte 1: there is nothing to repeat here")
+  (refuse "a**" "byte 2: a repeat cannot follow a repeat; put the first one in ( )")
+  (refuse "a+?" "byte 2: a repeat cannot follow a repeat; put the first one in ( )")
+  (refuse "a{2}{3}" "byte 4: a repeat cannot follow a repeat; put the first one in ( )")
+  (each [s ["a{" "a{}" "a{x}" "a{,2}" "a{1" "a{1,x}" "a{1,2" "a{ 1}" "a{-1}"]]
+    (refuse s "byte 1: a repeat is {m}, {m,} or {m,n}; write \\{ for the character"))
+  (refuse "a{3,2}" "byte 1: the repeat {m,n} needs m <= n")
+  (refuse "a{1001}" "byte 1: a repeat can count to 1000 at most")
+  (refuse "a{1,99999999999999999999999}" "byte 1: a repeat can count to 1000 at most")
+  (refuse "ab\\" "byte 2: there is no character after this \\")
+  (refuse "a\\1" "byte 1: this escape has no meaning; write \\\\ for the character \\")
+  (refuse "\\b" "byte 0: this escape has no meaning; write \\\\ for the character \\")
+  (refuse "\\x4" "byte 0: \\x needs two hex digits")
+  (refuse "[\\xg0]" "byte 1: \\x needs two hex digits")
+  (refuse "[^" "byte 0: this [ has no ]")
+  (refuse "x[a-" "byte 1: this [ has no ]")
+  (refuse "x[a\\" "byte 3: there is no character after this \\")
+  (refuse "x[a-\\" "byte 4: there is no character after this \\")
+  (refuse "x\\x" "byte 1: \\x needs two hex digits")
+  (refuse "x[a\\x4" "byte 3: \\x needs two hex digits")
+  (refuse "x[a-\\x4]" "byte 4: \\x needs two hex digits")
+  (refuse "x[\\q]" "byte 2: this escape has no meaning; write \\\\ for the character \\")
+  (refuse "x[a\\xffz-b]" "byte 7: the end of this range is before its start")
+  (refuse "(ab){2,1" "byte 4: a repeat is {m}, {m,} or {m,n}; write \\{ for the character")
+  (refuse "(ab){2,1}" "byte 4: the repeat {m,n} needs m <= n")
+  (refuse "[ab]{2,1001}" "byte 4: a repeat can count to 1000 at most")
+  (refuse "a{0}{0}" "byte 4: a repeat cannot follow a repeat; put the first one in ( )")
+  (refuse "a|{2}" "byte 2: there is nothing to repeat here")
+  (refuse "(((a{100}){100}){100})" "byte 10: the pattern is too large")
+  (refuse "x((|){1000}){1000}" "byte 12: the pattern is too large")
+  (refuse (text-of "ab" 6000) "byte 10000: the pattern is too large")
+  (refuse (text-of "(" 20000) "byte 100: a pattern can have 100 groups at most")
+  (refuse (text-of "(a)" 101) "byte 300: a pattern can have 100 groups at most")
+  (check (str (text-of "(" 100) "a" (text-of ")" 100)) "b" ""))
+
+;; With a search that starts again or goes back, each of these needs minutes.
+(defn test-time [] :with [pure]
+  (def n 50000)
+  (def text (text-of "a" n))
+  (assert= (answer "(a+)+b" text) "")
+  (assert= (answer "(a*)*b" text) "")
+  (assert= (answer "(a|a)*b" text) "")
+  (each [p ["a+b|a" "a.*Z|a" "(a+b|a)" "(a.*Z)|a" "(a|a)*b|a"]]
+    (def re (compile p))
+    (assert= (.len (.find-all re text)) n)
+    (assert= (.len (.split re text)) (+ n 1))
+    (assert= (.replace re text "b") (text-of "b" n)))
+  (assert= (.len (.find-all (compile "(a*)*") text)) 2)
+  (assert= (answer "(.*)(.*)(.*)x" text) ""))
+
+(defn main [] :with [pure]
+  (test-parts) (test-classes) (test-bytes) (test-choice) (test-repeats) (test-empty-rounds) (test-anchors) (test-functions) (test-bad) (test-time)
+  (println "regex: all ok"))

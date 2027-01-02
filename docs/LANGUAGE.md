@@ -519,7 +519,7 @@ first one counts; two equal keys of a `Map` are an error. An `i64` needs a numbe
 (use ops [twice])            ; twice, unprefixed; macros too
 ```
 
-Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash cpu crypto compress enc
+Standard modules load on first use, no `use` needed: `str fs os proc term sys args time log bigint math json csv format toml yaml sort hash cpu crypto compress regex enc
 net ui lisp hot effect url derive`. Each file in `std/` is short and is its own reference.
 
 A JSON document gives values by name, such as `(.get-str doc "name")`. The name is the text without escapes: `"a\""` finds `{"a\"":1}`. For an
@@ -775,6 +775,60 @@ DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952). All of it is `:with [pu
 - The encoders have one level, near level 6 of `gzip`. Content that cannot be made shorter grows by 5 bytes for each 32 KB, and the header.
   Equal content gives equal bytes: gzip data has no name and no time.
 - All of the input and the output is in memory. There is no streaming, and a zlib stream with a preset dictionary is refused.
+
+### `regex`
+
+Search text with patterns. All of it is `:with [pure]` and works on wasm32.
+
+```lisp
+(defn mails [text str] -> (Result i64 regex/Error) :with [pure]
+  (def re (try! (regex/compile "(\\w+)@(\\w+)(\\.\\w+)?")))  ; in a string, \\ is one \
+  (each [m (.find-all re text)]
+    (println m " at byte " (.start m 0))                   ; ann@home at byte 4
+    (match (.group m 3)
+      ((Some end) (println "ends with " end))
+      (None (println "has no ending"))))
+  (Ok (.len (.split re text))))
+```
+
+| Call | Result |
+|---|---|
+| `(regex/compile pattern)` | `(Result regex/Regex regex/Error)`. Do it once, and use the result for many texts |
+| `(.test re text)` | `bool`: is there a match? |
+| `(.find re text)` | `(Option regex/Match)`: the first match |
+| `(.find-all re text)` | `(Vec regex/Match)`: all matches, which do not overlap |
+| `(.replace re text with)` | `str` with the text `with` in the place of each match. `$1` and `\1` in it are normal text |
+| `(.split re text)` | `(Vec str)`: the pieces between the matches, always one more than there are matches |
+| `(str m)` | the text of a match |
+| `(.group m k)` | `(Option str)`: the text of group `k`. Group 0 is the whole match |
+| `(.start m k)` `(.end m k)` | the first byte of group `k`, and the byte after its last one, from 0. Both are -1 if the match did not use the group |
+| `(.groups m)` | the number of groups, with group 0. A larger `k` stops the program |
+| `e.pos` `e.message` | what is wrong with a pattern, and the byte of the pattern where it is, from 0. `(str e)` has both |
+
+| Pattern | Matches |
+|---|---|
+| `a` `\.` | this character. `\` in front of punctuation takes away its meaning. `\n` `\r` `\t` `\x41` are bytes |
+| `.` | each byte but a line break |
+| `[a-z_]` `[^a-z]` | one byte of a class, or one that is not in it. To put in `]`, `\` or a first `^`, write `\` in front of it |
+| `\d` `\w` `\s` | a digit, one of `A-Za-z0-9_`, white space. `\D` `\W` `\S`: each other byte. They work in `[ ]` too |
+| `(a)` | a group. They have numbers from 1, in the order of their `(` |
+| `a\|b` | `a`, or else `b` |
+| `a*` `a+` `a?` `a{2}` `a{2,}` `a{2,5}` | 0 or more, 1 or more, 0 or 1, exactly 2, 2 or more, 2 to 5 |
+| `^` `$` | the start and the end of the text, not of a line |
+
+- **Time.** It grows in proportion to the length of the text, whatever the pattern is: `(a+)+b` needs no more time for a text without a `b`. So there are no references
+  to earlier groups, such as `\1`. The time also grows with the size of the pattern, where `a{100}` counts as 100 letters. So patterns from outside can be slow, but not by surprise.
+- **Which match.** The one that starts first. From there, the first choice that fits wins and not the longest: `a|ab` finds `a` in `ab`. Repeats take as much as
+  they can, and there are no lazy ones.
+- **Groups.** A group that the match did not use is `None`, and one that matched no text is `(Some "")`: `(a)?(b?)` has both on an empty text. A group
+  in a repeat has the text of its last round. Each round keeps the other groups: `((a)|b)*` on `ab` gives `b` and `a`.
+- **Empty rounds.** A round of a repeat that is not necessary must match some text, or it does not count: `(|a)*` finds `aa`. The necessary rounds, such as the first one of `+`, can be empty.
+- **Empty matches.** The next search starts where the last match ended, or one byte later if it was empty. So `a*` finds `a`, and then two empty texts, in `ab`.
+- **Bytes.** Patterns see bytes, like `str`. A letter outside ASCII is one part for a repeat: `é+` works. But `.` takes one byte of it, and a class refuses it: write `(é|è)`.
+- **Limits.** 100 groups, 1000 in `{ }`, and 10,000 steps in a pattern after all its repeats are written out. More is an error and not a slow search.
+- **Memory.** `test` and `find` need an amount that depends only on the pattern. `find-all`, `replace` and `split` also need memory in proportion to the text:
+  a table of 8 bytes for each byte of it while they work, and the result. Many short matches make a large result, because `find-all` makes an object with the
+  places of all groups for each match, and `split` a string for each piece. For a long text with a few interesting places, `find` is cheaper.
 
 ## Windows x86-64
 

@@ -200,6 +200,7 @@ or stage 0 and stage 1 compile the same code in different ways.
 | `libraries` | calls into a shared library, what happens without it, and calls from C to the program, with both native backends and in a hot build |
 | `crypto` | known vectors, observed CPU dispatch and portable results compared across native backends and wasm |
 | `compress` | `std/compress` against zlib of Python and `gzip`, in both directions; hand-made, cut, changed and random streams; natively and as wasm |
+| `regex` | `std/regex` against a small matcher that goes back, `re` of Python and RegExp of node; bad patterns; the time for longer texts; natively and as wasm |
 | `keys` | chosen keys do not make a `Map` slow; each run has a different secret, and the output of programs and of the compiler does not depend on it |
 | `hot` | edits to a running program |
 | `lsp` | a small editor talks with `lunula lsp`: errors, definitions, types, names, and messages and programs that are broken |

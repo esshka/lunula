@@ -1,0 +1,115 @@
+;; search.lun — two ways through a text, a part of regex.lun. Both visit each instruction at most twice for each byte.
+;;
+;; A `Machine` goes forward with all possible searches at the same time, the preferred one first. It finds one match and its
+;; groups, and can stop early. But a preferred search can go on to the end of the text and fail there. If each of many short
+;; matches waited for that, the time would grow with the square of the text. So `ends` first finds all matches from the back.
+(defn- filled [n i64, x i64] -> (Vec i64) (def v (new (Vec i64) n)) (for [i 0 n] (.push v x)) v)
+(defn- reads? [re Regex, x i64, c i64] -> bool             ; does the instruction x read the byte c?
+  (if (= (bit-and x 15) BYTE) (= (>> x 4) c) (and (= (bit-and x 15) SET) (>= c 0) (bit? re.sets (>> x 4) c))))
+
+;; The end of the preferred match from each instruction at the place i, or -1. `old` has the ends for i + 1 in mode 1, `in` those of
+;; mode 0 at i. In mode 0, `in` and `out` are the same. An instruction needs only later ones, or `in`.
+(defn- sweep [re Regex, text str, i i64, old (Vec i64), in (Vec i64), out (Vec i64), mode i64]
+  (def c (if (and (>= i 0) (< i (.len text))) (at text i) -1))
+  (var pc (- (.len re.code) 1))
+  (while (>= pc 0)
+    (def x (get re.code pc))
+    (def op (bit-and x 15)) (def arg (>> x 4))
+    (put out pc
+         (cond ((<= op SET) (if (reads? re x c) (get old (+ pc 1)) -1))
+               ((= op SPLIT) (either (get out (+ pc 1)) (get out (+ pc arg))))
+               ((= op LOOP) (either (get in (+ pc 1)) (get out (+ pc arg))))
+               ((= op AGAIN) (if (= mode 0) -1 (either (get in (- pc arg)) (get out (+ pc 1)))))
+               ((= op CHECK) (if (= mode 0) -1 (get out (+ pc 1))))
+               ((= op JUMP) (get out (+ pc arg)))
+               ((= op SAVE) (get out (+ pc 1)))
+               ((= op START) (if (= i 0) (get out (+ pc 1)) -1))
+               ((= op END) (if (= i (.len text)) (get out (+ pc 1)) -1))
+               (else i)))
+    (dec! pc)))
+(defn- either [a i64, b i64] -> i64 (if (>= a 0) a b))
+
+;; For each place in the text, the end of the match that starts there, or -1.
+(defn- ends [re Regex, text str] -> (Vec i64)
+  (def n (.len text)) (def size (.len re.code))
+  (def all (filled (+ n 1) -1))
+  (def in (filled size -1))
+  (var old (filled size -1)) (var out (filled size -1))
+  (var i n)
+  (while (>= i 0)
+    (sweep re text i old in in 0)
+    (sweep re text i old in out 1)
+    (put all i (get out 0))
+    (swap! old out)
+    (dec! i))
+  all)
+
+;; The searches that wait for the next byte: their instructions, and the slots of each.
+(defstruct Threads [pcs (Vec i64), slots (Vec i64)])
+;; `slots` belongs to the search that runs now, `best` to the best match. `seen` has the last `step` of each instruction and
+;; mode. `todo` has pc * 2 + mode, or -1 - slot on top of the old value of this slot.
+(defstruct Machine [re Regex, text str, slots (Vec i64), best (Vec i64), seen (Vec i64), step i64, todo (Vec i64), now Threads, next Threads])
+(impl Machine
+  (defn new [re Regex, text str, slots i64] -> Machine     ; without slots, `run` only tells if there is a match
+    (Machine re text (filled slots -1) (filled slots -1) (filled (* (.len re.code) 2) 0) 0 (new (Vec i64))
+             (Threads (new (Vec i64)) (new (Vec i64))) (Threads (new (Vec i64)) (new (Vec i64)))))
+  ;; Go from an instruction in mode 1 to all that read a byte, the preferred one first. True at a match: what comes after it in the order is out.
+  (defn follow [self, start i64, pos i64, to i64, out Threads] -> bool
+    (def todo self.todo)
+    (.clear todo)
+    (.push todo (+ (* start 2) 1))
+    (while (> (.len todo) 0)
+      (def id (.pop todo))
+      (if (< id 0)
+          (when (> (.len todo) 0) (put self.slots (- -1 id) (.pop todo)))
+          (when (!= (get self.seen id) self.step)
+            (put self.seen id self.step)
+            (def pc (>> id 1)) (def mode (bit-and id 1))
+            (def x (get self.re.code pc))
+            (def op (bit-and x 15)) (def arg (>> x 4))
+            (def next (+ id 2))
+            (cond ((<= op SET)
+                   (when (!= (get self.seen (bit-xor id 1)) self.step) ; after a byte, both modes are the same
+                     (.push out.pcs pc)
+                     (each [s self.slots] (.push out.slots s))))
+                  ((= op SPLIT) (.push todo (+ id (* arg 2))) (.push todo next))
+                  ((= op LOOP) (.push todo (+ id (* arg 2))) (.push todo (- next mode)))
+                  ((= op AGAIN) (when (= mode 1) (.push todo next) (.push todo (* (- pc arg) 2))))
+                  ((= op CHECK) (when (= mode 1) (.push todo next)))
+                  ((= op JUMP) (.push todo (+ id (* arg 2))))
+                  ((= op SAVE)
+                   (when (< arg (.len self.slots))
+                     (.push todo (get self.slots arg))
+                     (.push todo (- -1 arg))
+                     (put self.slots arg pos))
+                   (.push todo next))
+                  ((= op START) (when (= pos 0) (.push todo next)))
+                  ((= op END) (when (= pos (.len self.text)) (.push todo next)))
+                  ((or (< to 0) (= pos to))
+                   (each [i s self.slots] (put self.best i s))
+                   (when (> (.len self.best) 1) (put self.best 1 pos))
+                   (return true))))))
+    false)
+  ;; Find the first match, or with `to` >= 0 the preferred one of those from `from` to `to`. Its places are in `best`.
+  (defn run [self, from i64, to i64] -> bool
+    (def text self.text) (def size (.len self.slots))
+    (var now self.now) (var next self.next)
+    (.clear now.pcs) (.clear now.slots)
+    (var pos from) (var found false)
+    (inc! self.step)
+    (loop
+      (unless (or found (and (>= to 0) (> pos from)))      ; a later start is the last choice
+        (for [i 0 size] (put self.slots i -1))
+        (when (> size 0) (put self.slots 0 pos))
+        (set! found (.follow self 0 pos to now)))
+      (when (or (and found (= size 0)) (= pos to) (and (= (.len now.pcs) 0) (or found (>= to 0)))) (return found))
+      (def c (if (and (>= pos 0) (< pos (.len text))) (at text pos) (return found)))
+      (inc! pos)
+      (inc! self.step)
+      (.clear next.pcs) (.clear next.slots)
+      (for [k 0 (.len now.pcs)]
+        (def pc (get now.pcs k))
+        (when (reads? self.re (get self.re.code pc) c)
+          (for [i 0 size] (put self.slots i (get now.slots (+ (* k size) i))))
+          (when (.follow self (+ pc 1) pos to next) (set! found true) (break))))
+      (swap! now next))))
