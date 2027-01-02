@@ -164,6 +164,7 @@ smallest one, which is less than each length. No container is longer than 2^57, 
 
 For a parameter `i`, test it first: `(and (>= i 0) (< i (.len a)) (< (+ i 1) (.len a)))`. The prover does not use the limit for a container type
 whose values the program reaches by an address (`as`, `raw/...`) or shares with C code, alone or inside another type, because such a length can be wrong.
+The same is true for a container that an operation of an [effect](#effects) takes or gives.
 
 **Fields.** Facts about `p.n`, `p.inner.n` and `(.len p.items)` work as for locals, if `p` is a local or a parameter:
 
@@ -672,7 +673,7 @@ Without a library name, `extern` finds only functions of the C library. `:from` 
 
 With `--target wasm32`, public functions become exports (`days-in-month` is `days_in_month`). i64s
 are BigInts in JavaScript. A module imports `env.lunula_write` for its output, `env.lunula_dom` if it uses `ui`, `env.lunula_random` if it
-uses a `Map`, and each `extern` that it calls. `lunula_random` takes nothing and gives 64 random bits:
+uses a `Map` or `std/lisp`, and each `extern` that it calls. `lunula_random` takes nothing and gives 64 random bits:
 `() => crypto.getRandomValues(new BigInt64Array(1))[0]`. Each instance calls it two times for the secret of its `Map`s, often before the host has the
 memory of the module. If it gives the same number two times, the module stops. There is no weaker source. A failure prints its message and then traps. Floats print with up to 9 decimals.
 `web/host.js` is a ready browser host, and `web/app.html` is a page for it.

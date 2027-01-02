@@ -59,7 +59,7 @@ Test it once, and the proof goes through:
   LLVM is one more code generator, for x86-64. A standalone `.wasm` file needs no linker either.
 - **Fast programs.** On Apple silicon, the [benchmarks](bench) take less time than their Rust twins. See [Speed](#speed).
 - **Hot reload.** `lunula watch` puts new code into the running program on each save. State survives.
-- **Small and readable.** The compiler is about 13,000 lines of Lunula, with the code generators. It builds from source in some
+- **Small and readable.** The compiler is less than 16,000 lines of Lunula, with the code generators. It builds from source in some
   seconds, with no binary to trust.
 
 ## Quick start
@@ -83,7 +83,7 @@ sudo ln -s "$PWD/bin/lunula" /usr/local/bin/lunula
 ## Learn it in your browser
 
 Open **[esshka.github.io/lunula](https://esshka.github.io/lunula/)**. Its [tutorial](https://esshka.github.io/lunula/tutorial.html) has an editor
-and a console. The compiler runs in the page, as 510 KB of WebAssembly that it made itself, so there is no server behind it. To have the
+and a console. The compiler runs in the page, as 540 KB of WebAssembly that it made itself, so there is no server behind it. To have the
 same pages on your computer:
 
 ```sh
@@ -174,7 +174,7 @@ CPU time on an Apple M1 Max, one core, `rustc 1.101 -Copt-level=3`:
 | `words` | cut a text into 1M words and count them | 45 ms | 56 ms | 0.82 |
 
 Lunula wins most with loops that do several trips at once, searches without wrong guesses of the processor, and its own allocator for small
-blocks. `closures` and `nbody` are almost equal. The default map of Rust also protects against keys that an attacker selects; ours does not.
+blocks. `closures` and `nbody` are almost equal. The default map of Rust also protects against keys that an attacker selects, and so does ours.
 These programs are small, and a large program can give a different result.
 
 ## Status

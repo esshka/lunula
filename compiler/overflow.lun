@@ -28,7 +28,7 @@
 (defn share [t i64]
   (when (and (>= t 0) (is-ref t) (bit-add g-shared t))
     (def ty (at g-tys t))
-    (when (= (.kind ty) K-FN) (share (.decl ty)))           ; its result
+    (when (= (.kind ty) K-FN) (share (.decl ty)) (for [i 0 (.len (.caps ty))] (share (at (.caps ty) i)))) ; its result, and what closures hold
     (for [i 0 (.len (.args ty))] (share (at (.args ty) i)))
     (for [i 0 (.len (.fields ty))] (share (at (.fields ty) i)))))
 (defn share-in [n Node]
@@ -38,6 +38,9 @@
          (when (= (.ty n) TY-PTR) (share (.ty (nk n 0)))))
         ((= k N-LOAD) (share (.ty n)))
         ((= k N-STORE) (share (.ty (nk n 2))))
+        ((= k N-SIDE) (share (.ty (nk n 0))))
+        ((= k N-EXT) (for [i 0 (.len (.kids n))] (share (.ty (nk n i))))) ; also what comes after `&`
+        ((and (= k N-FIELD) (= (.name (at g-defs (.decl (at g-tys (.ty (nk n 0)))))) "core/Weak")) (share (.ty (nk n 0)))) ; (.at w) is an address
         ((and (= k N-FIELD) (= (.ty n) TY-PTR))            ; (.data v) leads to the elements
          (def as (.args (at g-tys (.ty (nk n 0)))))
          (for [i 0 (.len as)] (share (at as i)))))

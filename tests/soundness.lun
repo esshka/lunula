@@ -251,7 +251,7 @@
     (def CLEAR " (defn wipe [v (Vec i64)] (.clear v)) ")
     (def IN "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 1) (.len a))) (do ")
     (def BOX "(defstruct Box [v (Vec i64)]) ")
-    (def RAW "(extern malloc [i64] -> Ptr) (extern (own \"memcpy\") [Ptr Ptr i64] -> (Vec i64)) (defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 2) (.len a))) (at a (+ i 2)) 0)) (defn lie [] -> Ptr (def p (malloc 24)) (raw/store p 0 p) (raw/store p 8 9223372036854775807) (raw/store p 16 9) p) ")
+    (def RAW "(extern malloc [i64] -> Ptr) (defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 2) (.len a))) (at a (+ i 2)) 0)) (defn lie [] -> Ptr (def p (malloc 24)) (raw/store p 0 p) (raw/store p 8 9223372036854775807) (raw/store p 16 9) p) ")
     (each [i code [(str "(defn f [a (Vec i64), i i64] -> i64 (if (< (+ i 1) (.len a)) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] " MAX ")))")
                    (str "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< (+ i 1) (.len a))) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] " MAX ")))")
                    (str "(defn f [a (Vec i64), i i64] -> i64 :requires (>= i 0) (if (< (+ i 1) (.len a)) (at a i) 0)) (defn main [] (def m " MAX ") (when (>= m 0) (println (f [1 2 3] m))))")
@@ -277,14 +277,19 @@
                    ;; a length that came from an address or from C can be a lie
                    (str RAW "(defn main [] (println (f (as (Vec i64) (lie)) (- " MAX " 1))))")
                    (str RAW "(defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (println (f (raw/load (Vec i64) q 0) (- " MAX " 1))))")
-                   (str RAW "(defn main [] (println (f (own (malloc 24) (lie) 24) (- " MAX " 1))))")
+                   (str RAW "(extern (own \"memcpy\") [Ptr Ptr i64] -> (Vec i64)) (defn main [] (println (f (own (malloc 24) (lie) 24) (- " MAX " 1))))")
                    ;; the same for a container inside a value that came from there, and for the elements of one
                    (str RAW BOX "(extern (row \"memcpy\") [Ptr Ptr i64] -> Box) (defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (println (f (.v (row (malloc 8) q 8)) (- " MAX " 1))))")
                    (str RAW BOX "(defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (def b (as Box q)) (println (f b.v (- " MAX " 1))))")
                    (str RAW BOX "(var kept (new (Vec Box))) (defn bad [b Box] (.push kept b) (raw/store (as Ptr b) 0 (lie))) (defn main [] (bad (Box [1])) (println (f (.v (at kept 0)) (- " MAX " 1))))")
                    (str RAW "(defenum E (A (Vec i64)) B) (var kept (new (Vec E))) (defn bad [b E] (.push kept b) (raw/store (as Ptr b) 8 (lie))) (defn main [] (bad (A [1])) (match (at kept 0) ((A v) (println (f v (- " MAX " 1)))) (B (do))))")
                    (str RAW "(defn main [] (def q [[1]]) (raw/store (raw/load Ptr (as Ptr q) 0) 0 (lie)) (println (f (at q 0) (- " MAX " 1))))")
-                   (str RAW "(defn main [] (def q [[1]]) (raw/store (.data q) 0 (lie)) (println (f (at q 0) (- " MAX " 1))))")]]
+                   (str RAW "(defn main [] (def q [[1]]) (raw/store (.data q) 0 (lie)) (println (f (at q 0) (- " MAX " 1))))")
+                   ;; C code gets it after `&`; its address comes from a weak reference, from its block, or from a closure
+                   (str RAW "(extern sscanf [Ptr Ptr &] -> i32) (defn main [] (def v [1]) (def b (Bytes/zeroed 17)) (for [i 0 16] (set! (at b i) (if (= i 15) 127 255))) (sscanf b.data (core/cstr \"%16c\") v) (println (f v (- " MAX " 1))))")
+                   (str RAW "(extern (put \"memcpy\") [Ptr Ptr i64] -> Ptr) (defn main [] (def v [1]) (def w (weak v)) (put (as Ptr w.at) (lie) 16) (println (f v (- " MAX " 1))))")
+                   (str RAW BOX "(defn main [] (def v [1]) (def b (Box v)) (def w (weak b)) (def p (raw/side b)) (for [k 1 4] (def o (raw/load i64 p (* -8 k))) (when (> o 4294967296) (raw/store (as Ptr o) 8 9223372036854775807) (break))) (println (f v (- " MAX " 1))))")
+                   (str RAW "(defn main [] (def v [1]) (def h (fn [] -> i64 (f v (- " MAX " 1)))) (raw/store (raw/load Ptr (as Ptr h) 24) 8 9223372036854775807) (println (h)))")]]
       (traps (str "wrapped" i) code)
       (strict (str "wrapped" i) code "unproved_check")))
 

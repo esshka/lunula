@@ -9,8 +9,8 @@
 (defn read-request [client i64] -> (Result str os/Error) :with [net/Connect]
   (def in (net/reader client))
   (def first (.or-else (try! (.line-max in 8192)) ""))
-  (dotimes [_ 100]                                         ; an empty line ends the headers
-    (when (= (.or-else (try! (.line-max in 8192)) "") "") (break)))
+  (dotimes [_ 100]                                         ; an empty line ends the headers, and so does an error
+    (when (= (.or-else (.or-else (.line-max in 8192) None) "") "") (break)))
   (Ok first))
 
 (defn answer [request str] -> str

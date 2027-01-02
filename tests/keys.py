@@ -57,7 +57,9 @@ WebAssembly.instantiate(require('fs').readFileSync('{d}/order.wasm'), {{ env }})
     check(names('pure') == [b'getentropy', b'LUNULA_HASH_SEED'] and names('pure', '--target', 'wasm32') == [b'lunula_random'], 'a program with a Map', names('pure'))
     audit = sh('bin/lunula', 'audit', f'{d}/pure.lun')
     check('whole program: pure' in audit and 'main: pure -> pure' in audit, 'a Map needs no capability', audit)
-    open(f'{d}/draw.lun', 'w').write('(defn main [] :with [pure] (println (core/draw-secret 0)))')
-    r = sh('bin/lunula', 'run', f'{d}/draw.lun'); check('private_symbol' in r, 'random numbers without the capability sys/Random', r)
+    # nobody outside of std/ can read or change the secret, or another variable of the library
+    for code in ['(println (core/draw-secret 0))', '(println core/secret-a)', '(set! core/secret-b 0)', '(println (core/stir 0))', '(set! core/out-len 40)', '(set! fs/input (new (Vec fs/Reader)))']:
+        open(f'{d}/draw.lun', 'w').write(f'(defn main [] :with [pure] {code})')
+        r = sh('bin/lunula', 'check', f'{d}/draw.lun'); check('private_symbol' in r, 'a private part of the library', code, r)
 print(f'keys: {fails} failed')
 sys.exit(fails != 0)

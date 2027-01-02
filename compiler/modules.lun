@@ -211,7 +211,7 @@
          (do (def g (.len g-globals))
              (def nm (str pre (.s (kid e 1))))
              (.push g-globals (Global :name nm :ty -1 :mut (= h "var") :init -1 :sx (kid e 2) :def (.len g-defs) :reach false))
-             (add-def D-GLOBAL nm m e true tps g-nosx g 0) (do))))
+             (add-def D-GLOBAL nm m e (or (= h "def") (not (.std (at g-mods m)))) tps g-nosx g 0) (do))))
     ((= h "deftest")
      (def nm (str pre "test:" (.s (kid e 1))))
      (add-def D-FN nm m e false tps g-nosx 1 0) (do))

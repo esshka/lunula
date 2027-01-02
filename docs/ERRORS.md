@@ -130,7 +130,7 @@ A module can define a name only one time.
 
 ### `private_symbol`
 
-`defn-` makes a function private to its module. Use a public function.
+`defn-` makes a function private to its module, and each `var` of the library is private too. Use a public function.
 
 ```lisp
 (defn main [] (println (.len (enc/make-rev))))
