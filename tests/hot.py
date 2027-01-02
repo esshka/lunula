@@ -74,6 +74,17 @@ a.w(BASE.replace('[n i64, log (Vec str)]', '[pad i64, n i64, log (Vec str)]').re
 a.w(BASE.replace('(defn step', '(def none (new (Weak State)))\n(defn look [] -> bool (.some? (.get (weak st))))\n(defn step')); a.want(r'State has a new layout; restarting'); a.want(r'^start'); a.want(r'^oneann n=10 log=1')
 a.stop()
 
+case('a container whose length C code can write from now on restarts: old code trusts the length')
+LEN = '''(extern malloc [i64] -> Ptr) (var g [1 2 3])
+(defn poke [] -> i64 (raw/store (malloc 16) 8 7) 1)
+(defn main [] (def m (str/to-i64 "9223372036854775806")) (println "start")
+  (while true (hot/poll) (def k (poke)) (def v g) (when (and (>= m 0) (<= m (.len v)) (< (+ m 2) (.len v))) (println "wrong " (at v (+ m 2)))) (sys/sleep-ms 5)))
+'''
+n = App('n', LEN); n.want('^start')
+n.w(LEN.replace('(malloc 16) 8 7', '(as Ptr g) 8 9223372036854775807')); n.want(r'Vec i64\) has a new layout; restarting'); n.want('out of bounds')
+if any(x.startswith('wrong') for _, x in n.out): fails += 1; print('  FAIL an old proof was used')
+n.stop()
+
 case('own main loop with hot/poll, and a changed module')
 LOOP = '''(use part)
 (defn show [i i64] -> str (str "A" i " " (part/tag)))

@@ -470,6 +470,7 @@
 ;; user code first, so the counters reported by `verify` describe the user's program
 (defn analyze-octagon [fast bool]
   (find-writes)
+  (find-shared)
   (for [i 0 (.len g-fns)] (unless (.std (at g-fns i)) (oct-fn i)))
   (def a g-bounds-total) (def b g-bounds-proved) (def c g-div-total) (def d g-div-proved) (def t g-tail-calls)
   (def u g-arith-total) (def w g-arith-proved)

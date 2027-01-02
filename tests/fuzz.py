@@ -36,7 +36,7 @@ class G:
     def block(s, iv, vs, n):
         iv, vs, out = list(iv), list(vs), []
         s.depth += 1
-        for _ in range(n): out += [s.second(iv)] * (s.q.random() < .06) + [s.stmt(iv, vs)]
+        for _ in range(n): out += [s.second(iv)] * (s.q.random() < .06) + [s.ahead(iv, vs)] * (s.q.random() < .08) + [s.stmt(iv, vs)]
         s.depth -= 1
         return ' '.join(out)
     def near(s, iv, vs):
@@ -136,6 +136,24 @@ class G:
         use = lambda x: '(when {} {way} {})'.format(*test(x), way=way)
         body = q.choice([f'{put} {use(x)}'] * 3 + [f'(for [{t}i 0 2] (tick) {use(x)} {put})'] + [f'{put} (let [{t}n (take {n})] {use(f"{t}n")})'] * (x == n))
         return f'(do (var {n} {new()}) (def {w} {new()}) {body})'
+    def ahead(s, iv, vs):
+        """a test of i + c, then an access near i; i can be so near to an end of i64 that the sum wraps"""
+        q = s.q; z = s.zs = s.zs + 1; i, n, w = f'i{z}', f'n{z}', f'c{z}'
+        new = q.choice(vs) if vs and q.random() < .5 else q.choice([f'[{" ".join("12345678"[:q.randint(1, 8)])}]', f'(bytes {q.randint(0, 9)})', f'(str "{"abcdefgh"[:q.randint(0, 8)]}" {q.randint(0, 9)})'])
+        c = q.choice([1, 1, 2, 2, 3, 4, 8, -1, -2, -4]); add = lambda k: f'(+ {i} {k})' if k else i
+        far = q.random() < .4; end = lambda: f'(big {2**63 - 1 - q.randint(0, abs(c)) if (c > 0) == (q.random() < .9) else -2**63 + q.randint(0, abs(c))})'
+        size = q.choice([n, f'(.len {w})', f'(.len {w})'])
+        test = q.choice([f'(< {add(c)} {size})'] * 3 + [f'(<= {add(c)} {size})'] * 2 + [f'(> {size} {add(c)})']) if c > 0 else q.choice([f'(>= {add(c)} 0)', f'(> {add(c)} 0)', f'(< 0 {add(c)})'])
+        more = [f'(>= {i} 0)', f'(< {i} {size})', f'(<= {i} {size})', f'(> {i} {-c})', f'(< {add(-c)} {size})'] + [f'(<= {i} {x})' for x in iv[:2] + [f'm{z}'] * 2]
+        tests = [test] + [more[0] if c > 0 else q.choice(more[1:3])] * far + q.sample(more, q.choice([0, 0, 1, 1, 2])); q.shuffle(tests)
+        k = lambda: q.choice([0, c, c, c - 1 if c > 0 else c + 1, q.randint(min(c, 0), max(c, 0))])
+        use = lambda: f'(+= acc (at {w} {add(k())}))'
+        vec = new in vs or new[0] == '['
+        mid = q.choice([''] * 8 + [f'(+= {i} 1)', f'(-= {i} 1)'] + ([f'(.push {w} 1)', f'(.clear {w})', f'(shrink {w} {q.randint(0, 4)})', f'(when (> (.len {w}) 0) (+= acc (.pop {w})))', f'(do (def d{z} {w}) (.clear d{z}))'] if vec else []))
+        step = q.choice([c, c, 1, 2, -1, f'(big {2**63 - 1 - q.randint(0, 9)})', q.choice(iv)])
+        start = end() if far else q.choice(['0', '0', '0', '1', q.choice(iv), f'(.len {w})', f'(- (.len {w}) {q.randint(1, 4)})'])
+        body = f'{mid} {use()} {use()}' if q.random() < .7 else f'{use()} {mid} {use()}'
+        return f'(do (def {w} {new}) (def {n} (.len {w})) (def m{z} {end()}) (var {i} {start}) ' + (f'(when (and {" ".join(tests)}) {body}))' if q.random() < .5 else f'(while (and {" ".join(tests)}) (tick) {body} (+= {i} {step})))')
     def edge(s, iv, vs):
         """numbers near the limits of i64, tests that say something about them, then operations that can overflow"""
         r = s.r; n, m = s.name(), s.name()
@@ -176,6 +194,7 @@ class G:
         return f'(while {s.co(iv, vs)} (tick) {s.block(iv, vs, r.randint(1, 4))})'
 
 PRE = '''(var fuel 3000)
+(defn big [x i64] -> i64 x)
 (defn tick [] (-= fuel 1) (when (< fuel 0) (sys/exit 0)))
 (defn shrink [v (Vec i64), n i64] (when (and (>= n 0) (< n (.len v))) (.truncate v n)))
 (defstruct Box [v (Vec i64)])
@@ -220,10 +239,11 @@ def source(r, arith=False):
     if ps: g.struct('p', iv, vs); g.struct('q', iv, vs)
     body = ''.join(f'(var x{i} {g.ex(iv, vs, 1)}) ' for i in range(50)) if many else ''  # more than the prover follows at once
     if many: iv += [f'x{i}' for i in range(50)]
+    if g.q.random() < .5: body += g.ahead(iv, vs) + ' '
     body += g.block(iv, vs, r.randint(3, 9))
     same = r.random() < .5
     call = '(def v [1 2 3 4 5]) (def p (P :n 3 :m 4 :v v :in (Q :k 1 :w [1 2 3 4]))) ' + f'(println (f {g.lit()} {g.lit()} v{" v" if two else ""}{(" p p" if same else " p (make-p 4)") if ps else ""}))'
-    src = PRE + '(defn big [x i64] -> i64 x)\n' * arith + f'(defn f [a i64, b i64, v (Vec i64){", w (Vec i64)" if two else ""}{", p P, q P" if ps else ""}] -> i64 (var acc 0) {body} acc)\n(defn main [] {call})\n'
+    src = PRE + f'(defn f [a i64, b i64, v (Vec i64){", w (Vec i64)" if two else ""}{", p P, q P" if ps else ""}] -> i64 (var acc 0) {body} acc)\n(defn main [] {call})\n'
     return src
 
 def one(d, i):

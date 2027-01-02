@@ -22,7 +22,7 @@ tables: `g-defs` (declarations), `g-tys` (types), `g-fns` (functions), `g-global
 | 8 | `holds.lun`, `keep.lun` | what is inside each type; who owns each value, and where it is released: see [Memory](#memory) |
 | 9 | `caps.lun` | what each function can reach; the order of global initializers |
 | 10 | `oct.lun`, `verify.lun`, `contracts.lun` | the octagon domain; the prover that runs functions over it; calls and their contracts |
-| 10 | `overflow.lun` | `--checked-arith`: which operations have a check, and the proof that a result fits |
+| 10 | `overflow.lun` | `--checked-arith`: which operations have a check, and the proof that a result fits; the largest length of a container |
 | 10 | `places.lun`, `packs.lun`, `explain.lun` | the fields that the prover can follow, and who changes them; which variables each run gets; the text of a failed proof |
 | 10 | `output.lun` | after the last check: is the output of the command a file that the compiler read? |
 | 11 | `mir.lun` | MIR: functions of basic blocks with simple typed instructions; its checker and printer |

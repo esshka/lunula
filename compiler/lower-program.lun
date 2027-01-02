@@ -134,6 +134,7 @@
   (for [i 0 (.len (.fields ty))] (.push sb (str (ty-name (at (.fields ty) i)) " ")))
   (when (>= (.weak ty) 0) (.push sb "weak"))
   (when (if (= (.kind ty) K-ENUM) hd-null-enum (bit-has hd-null t)) (.push sb "null")) ; see is-good: old code reads it without a test
+  (when (and (has-len t) (not (true-len t))) (.push sb "shared")) ; old code trusts its length
   (.finish sb))
 
 (defn hot-closure [name str, f i64] -> i64                 ; a closure () -> i64 that runs symbol f, which is being lowered now

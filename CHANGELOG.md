@@ -37,11 +37,16 @@ add `lunula_random: () => crypto.getRandomValues(new BigInt64Array(1))[0]` to it
 
 ### Changed
 
+- The compiler proves `a[i + c]` after the test `(< (+ i c) (.len a))`, if `i` is at most a length, as in a loop from 0. So loops over pairs, loops that
+  take four elements for each trip, and parsers that look ahead lose these checks, and `--strict` accepts them. If `i + c` can wrap, the check stays.
+- `new` and `Bytes/zeroed` stop with `allocation size out of range` for more than 2^57 bytes. The limit was 2^60, and no computer has so much memory.
 - The new hash of a `Map` needs 8% more instructions in `bench/hashmap.lun` (11% as wasm), and 4% less in `bench/words.lun`. The other programs in `bench/` did not change
   by more than 0.2%, and the compiler needs 2% more.
 
 ### Fixed
 
+- In a wasm32 module, `(Bytes/zeroed n)` and `.reserve` with a size of 2^48 bytes or more could give a container with much less memory, so an index
+  could reach memory of other values. Now the module stops with `out of memory`.
 - `lunula check`, `verify`, `audit`, `expand` and `build` say `ok`, or nothing, only if they read the file and obeyed each option: see above.
 - `lunula test` with a folder says which file it cannot read, and its status is 1. Before, it left this file out with no message.
 - An output that cannot be written has a message for `--target wasm32`, `--emit-ir`, `--emit-mir`, `--emit-mir-opt` and `lunula emit-llvm` too. Before, only the

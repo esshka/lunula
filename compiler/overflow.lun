@@ -20,12 +20,39 @@
 
 ;; --- the proof ---------------------------------------------------------------------------------------
 
-(def LEN-MAX 144115188075855872)                           ; 2^57: no address space has room for a longer container
+(def LEN-MAX 144115188075855872)                           ; 2^57: `mem-alloc` in std/core.lun gives no more bytes, and an element has at least one
 (var oct-size (new (Vec bool)))                            ; octagon variable -> is it the length of a container?
+;; A program that has the address of a value, or gives the value to C code, can write any length there. So these types, and
+;; all that is inside, have no limit. The library is not scanned: it writes only true lengths.
+(var g-shared (new (Vec i64)))
+(defn share [t i64]
+  (when (and (>= t 0) (is-ref t) (bit-add g-shared t))
+    (def ty (at g-tys t))
+    (when (= (.kind ty) K-FN) (share (.decl ty)))           ; its result
+    (for [i 0 (.len (.args ty))] (share (at (.args ty) i)))
+    (for [i 0 (.len (.fields ty))] (share (at (.fields ty) i)))))
+(defn share-in [n Node]
+  (def k (.k n))
+  (cond ((= k N-CAST)
+         (when (= (.ty (nk n 0)) TY-PTR) (share (.ty n)))
+         (when (= (.ty n) TY-PTR) (share (.ty (nk n 0)))))
+        ((= k N-LOAD) (share (.ty n)))
+        ((= k N-STORE) (share (.ty (nk n 2))))
+        ((and (= k N-FIELD) (= (.ty n) TY-PTR))            ; (.data v) leads to the elements
+         (def as (.args (at g-tys (.ty (nk n 0)))))
+         (for [i 0 (.len as)] (share (at as i)))))
+  (for [i 0 (.len (.kids n))] (share-in (nk n i))))
+(defn find-shared []
+  (for [i 0 (.len g-fns)] (def f (at g-fns i)) (unless (.std f) (share-in (.body f))))
+  (for [i 0 (.len g-exts)]
+    (def x (at g-exts i))
+    (unless (.std x) (share (.ret x)) (for [j 0 (.len (.args x))] (share (at (.args x) j))))))
+(defn true-len [t i64] -> bool                             ; is the limit sure? A str has only 32 bits for its length
+  (or (= t TY-STR) (and (has-len t) (not (bit-has g-shared t)))))
 (defn note-sizes []
   (.clear oct-size)
   (for [x 0 (/ od 2)] (.push oct-size false))
-  (for [e 0 (ent-count)] (when (and (>= (ent-oct e) 0) (has-len (ent-ty e))) (set! (at oct-size (ent-oct e)) true))))
+  (for [e 0 (ent-count)] (when (and (>= (ent-oct e) 0) (true-len (ent-ty e))) (set! (at oct-size (ent-oct e)) true))))
 
 (defn sure-lo [f Form] -> i64 (def l (f-lo f)) (if (> l (- OINF)) l (i64-min))) ; limits that are always true
 (defn sure-hi [f Form] -> i64

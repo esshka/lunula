@@ -165,7 +165,7 @@
   (when (= (.len pl) 0) (set! pl-first n))
   (when (and (>= (.resl f) 0) (> (.len (.enss f)) 0) (is-var-ty (.ret f))) (ent-set-oct (.resl f) 0))
   (set! od (* n 2))
-  (when g-checked (note-sizes)))
+  (note-sizes))
 
 (defn analyse-packs [f Fn]
   (link-function f)

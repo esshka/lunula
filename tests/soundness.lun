@@ -88,6 +88,8 @@
 (def EFFECTS "(use std/effect [defeffect handle resume Cont]) (defeffect Gen (yield [x i64])) (defeffect Ask (ask [q str] -> i64) (tell [x i64])) ")
 (def PER-HEAD "(defn per-head [sum i64, heads i64] -> i64 :requires (> heads 0) (/ sum heads))\n")
 
+(defstruct Ahead [count str, out str, code str])           ; checks that are proved, what the program prints, the program
+
 (defn main [] -> i64
   (println "Lunula soundness audit")
 
@@ -233,6 +235,70 @@
     (traps "wrap-add" "(defn main [] (def v [1 2 3]) (def far (str/to-i64 \"9223372036854775807\")) (when (>= far 0) (def i (+ far 1)) (when (< i (.len v)) (println (at v i)))))")
     (traps "wrap-mul" "(defn main [] (def b (Bytes/zeroed 10)) (var i 3) (while (< i (.len b)) (println (at b i)) (set! i (* i 3074457345618258603))))")
     (prints "wrap-same" "(defn main [] (def k 4000000000) (def r (str/to-i64 \"4000000000\")) (println (* k k) \" \" (* r r) \" \" (< (* r k) 0)))" "-2446744073709551616 -2446744073709551616 true"))
+
+  (audit "the test (< (+ i c) (.len a)) proves a[i + c], if the sum surely fits"
+    (each [i p [(Ahead "2/2" "8" "(defn f [a (Vec i64)] -> i64 (var i 0) (var t 0) (while (< (+ i 1) (.len a)) (+= t (* (at a i) (at a (+ i 1)))) (+= i 1)) t) (defn main [] (println (f [1 2 3])))")
+                (Ahead "5/5" "45" "(defn f [a (Vec i64)] -> i64 (def n (.len a)) (var i 0) (var t 0) (while (<= (+ i 4) n) (+= t (+ (at a i) (at a (+ i 1)) (at a (+ i 2)) (at a (+ i 3)))) (+= i 4)) (while (< i n) (+= t (at a i)) (inc! i)) t) (defn main [] (println (f [1 2 3 4 5 6 7 8 9])))")
+                (Ahead "4/4" "aAb%4" "(defn hex [c i64] -> i64 (- (bit-or c 32) (if (> c 57) 87 48))) (defn f [s str] -> str (def o (new StringBuilder)) (var i 0) (while (< i (.len s)) (if (and (= (at s i) 37) (< (+ i 2) (.len s))) (do (.push-byte o (+ (* 16 (hex (at s (+ i 1)))) (hex (at s (+ i 2))))) (+= i 3)) (do (.push-byte o (at s i)) (inc! i)))) (.finish o)) (defn main [] (println (f \"a%41b%4\")))")
+                (Ahead "2/2" "3" "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (<= i (.len a)) (< (+ i 1) (.len a))) (- (at a (+ i 1)) (at a i)) 0)) (defn main [] (println (f [1 4] 0) ) (f [1 4] 1))")
+                (Ahead "2/2" "3" "(defn f [a (Vec i64)] -> i64 (var i (.len a)) (var t 0) (while (>= (- i 2) 0) (+= t (- (at a (- i 1)) (at a (- i 2)))) (-= i 2)) t) (defn main [] (println (f [9 1 2 3 5])))")
+                (Ahead "1/1" "5" "(defn f [a (Vec i64)] -> i64 (var i 0) (var t 0) (while (and (< (+ i 1) (.len a)) (< i 5)) (.push a 1) (+= t (at a (+ i 2))) (inc! i)) t) (defn main [] (println (f [1 2])))")]]
+      (proves (str "ahead" i) p.code (str "bounds_elided=" p.count " "))
+      (strict (str "ahead" i) p.code "")
+      (prints (str "ahead" i) p.code p.out)
+      (check! (= (sh (str CC " build --paranoid " T "ahead" i ".lun -o " T "ahead" i ".par && " T "ahead" i ".par > " T "ahead" i ".out")) 0) (str "ahead" i ": paranoid")))
+    (def MAX "(str/to-i64 \"9223372036854775807\")") (def MIN "(str/to-i64 \"-9223372036854775808\")")
+    (def CLEAR " (defn wipe [v (Vec i64)] (.clear v)) ")
+    (def IN "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 1) (.len a))) (do ")
+    (def BOX "(defstruct Box [v (Vec i64)]) ")
+    (def RAW "(extern malloc [i64] -> Ptr) (extern (own \"memcpy\") [Ptr Ptr i64] -> (Vec i64)) (defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< i (.len a)) (< (+ i 2) (.len a))) (at a (+ i 2)) 0)) (defn lie [] -> Ptr (def p (malloc 24)) (raw/store p 0 p) (raw/store p 8 9223372036854775807) (raw/store p 16 9) p) ")
+    (each [i code [(str "(defn f [a (Vec i64), i i64] -> i64 (if (< (+ i 1) (.len a)) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] " MAX ")))")
+                   (str "(defn f [a (Vec i64), i i64] -> i64 (if (and (>= i 0) (< (+ i 1) (.len a))) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] " MAX ")))")
+                   (str "(defn f [a (Vec i64), i i64] -> i64 :requires (>= i 0) (if (< (+ i 1) (.len a)) (at a i) 0)) (defn main [] (def m " MAX ") (when (>= m 0) (println (f [1 2 3] m))))")
+                   (str "(defn f [a (Vec i64), i i64] -> i64 (def n (.len a)) (if (and (>= i 0) (<= (+ i 4) n)) (at a (+ i 3)) 0)) (defn main [] (println (f [1 2 3] (- " MAX " 2))))")
+                   "(defn f [a (Vec i64), i i64] -> i64 (if (< (+ i 1) (.len a)) (at a i) 0)) (defn main [] (println (f [1 2 3] -1)))"
+                   ;; the smallest i64, and a sum with a negative number
+                   (str "(defn f [a (Vec i64), i i64] -> i64 (if (and (< i (.len a)) (>= (- i 2) 0)) (at a (- i 2)) 0)) (defn main [] (println (f [1 2 3] " MIN ")))")
+                   (str "(defn f [a (Vec i64), i i64] -> i64 (if (and (<= i (.len a)) (> (+ i -1) 0)) (at a (+ i -1)) 0)) (defn main [] (println (f [1 2 3] " MIN ")))")
+                   ;; a counter that wraps, or jumps over the limit
+                   (str "(defn f [a (Vec i64), by i64] -> i64 (var i 3) (while (!= i 0) (when (< (+ i 1) (.len a)) (return (at a i))) (+= i by)) 0) (defn main [] (println (f [1 2 3] (- " MAX " 3))))")
+                   "(defn f [a (Vec i64)] -> i64 (var i 0) (var t 0) (while (< i (.len a)) (+= t (+ (at a i) (at a (+ i 1)))) (+= i 2)) t) (defn main [] (println (f [1 2 3])))"
+                   "(defn f [a (Vec i64)] -> i64 (def n (.len a)) (var i 0) (var t 0) (while (!= i n) (+= t (at a (+ i 1))) (+= i 2)) t) (defn main [] (println (f [1 2 3])))"
+                   ;; the index or the length changes between the test and the use
+                   (str IN "(var k i) (set! k (+ k 1)) (at a (+ k 1))) 0)) (defn main [] (println (f [1 2 3] 1)))")
+                   (str IN "(.clear a) (at a (+ i 1))) 0)) (defn main [] (println (f [1 2 3] 1)))")
+                   (str IN "(.pop a) (at a (+ i 1))) 0)) (defn main [] (println (f [1 2 3] 1)))")
+                   (str IN "(def b a) (.clear b) (at a (+ i 1))) 0)) (defn main [] (println (f [1 2 3] 1)))")
+                   (str CLEAR IN "(wipe a) (at a (+ i 1))) 0)) (defn main [] (println (f [1 2 3] 1)))")
+                   "(defn f [a (Vec i64), b (Vec i64)] -> i64 (var i 0) (var t 0) (while (< (+ i 1) (.len a)) (.clear b) (+= t (at a (+ i 1))) (+= i 1)) t) (defn main [] (def v [1 2 3]) (println (f v v)))"
+                   ;; what is called `len` but is a number of the program has no limit
+                   (str "(defstruct Row [len i64]) (defn f [a (Vec i64), r Row, i i64] -> i64 (if (and (>= i 0) (<= i r.len) (< (+ i 1) (.len a))) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] (Row " MAX ") " MAX ")))")
+                   (str "(defstruct Row [n i64]) (impl Row (defn len [self] -> i64 self.n)) (defn f [a (Vec i64), r Row, i i64] -> i64 (def n (.len r)) (if (and (>= i 0) (<= i n) (< (+ i 1) (.len a))) (at a (+ i 1)) 0)) (defn main [] (println (f [1 2 3] (Row " MAX ") " MAX ")))")
+                   ;; a length that came from an address or from C can be a lie
+                   (str RAW "(defn main [] (println (f (as (Vec i64) (lie)) (- " MAX " 1))))")
+                   (str RAW "(defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (println (f (raw/load (Vec i64) q 0) (- " MAX " 1))))")
+                   (str RAW "(defn main [] (println (f (own (malloc 24) (lie) 24) (- " MAX " 1))))")
+                   ;; the same for a container inside a value that came from there, and for the elements of one
+                   (str RAW BOX "(extern (row \"memcpy\") [Ptr Ptr i64] -> Box) (defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (println (f (.v (row (malloc 8) q 8)) (- " MAX " 1))))")
+                   (str RAW BOX "(defn main [] (def q (malloc 8)) (raw/store q 0 (lie)) (def b (as Box q)) (println (f b.v (- " MAX " 1))))")
+                   (str RAW BOX "(var kept (new (Vec Box))) (defn bad [b Box] (.push kept b) (raw/store (as Ptr b) 0 (lie))) (defn main [] (bad (Box [1])) (println (f (.v (at kept 0)) (- " MAX " 1))))")
+                   (str RAW "(defenum E (A (Vec i64)) B) (var kept (new (Vec E))) (defn bad [b E] (.push kept b) (raw/store (as Ptr b) 8 (lie))) (defn main [] (bad (A [1])) (match (at kept 0) ((A v) (println (f v (- " MAX " 1)))) (B (do))))")
+                   (str RAW "(defn main [] (def q [[1]]) (raw/store (raw/load Ptr (as Ptr q) 0) 0 (lie)) (println (f (at q 0) (- " MAX " 1))))")
+                   (str RAW "(defn main [] (def q [[1]]) (raw/store (.data q) 0 (lie)) (println (f (at q 0) (- " MAX " 1))))")]]
+      (traps (str "wrapped" i) code)
+      (strict (str "wrapped" i) code "unproved_check")))
+
+  (audit "no container is longer than the limit that the prover uses"
+    (stops "huge1" "(defn main [] (def b (Bytes/zeroed (str/to-i64 \"144115188075855872\"))) (println (.len b)))" "allocation size out of range")
+    (stops "huge2" "(defn main [] (def b (Bytes/zeroed (str/to-i64 \"9223372036854775807\"))) (println (.len b)))" "allocation size out of range")
+    ;; wasm32: memory grows by 32 bits of a number, so a size with zeros there must not look like a small one
+    (def p (src "hugew" "(defn go [j i64, n i64] -> i64 (def keep (new (Vec Bytes))) (for [i 0 j] (.push keep (Bytes/zeroed 30000))) (.len (Bytes/zeroed n)))\n(defn room [j i64, n i64] -> i64 (def keep (new (Vec Bytes))) (for [i 0 j] (.push keep (Bytes/zeroed 30000))) (def b (new Bytes)) (.reserve b n) b.cap)"))
+    (check! (= (sh (str CC " build --target wasm32 " p " -o " p ".wasm")) 0) "hugew: wasm build")
+    (def js (str "const m = new WebAssembly.Module(require('fs').readFileSync('" p ".wasm')); const env = { lunula_write() {} }; let bad = 0, good = 0;"
+                 "for (const f of ['go', 'room']) for (let j = 0n; j < 33n; j++) for (const n of [1000n, 1n << 50n, 1n << 52n]) {"
+                 "const i = new WebAssembly.Instance(m, { env }); try { i.exports[f](j, n); n > 1000n ? bad++ : good++; } catch (e) { } } process.exit(bad === 0 && good === 66 ? 0 : 1);"))
+    (fs/write-text (str p ".js") js) (do)
+    (check! (= (sh (str "node " p ".js")) 0) "hugew: wasm32 gives a container that is longer than its memory"))
 
   (audit "containers with two names"
     (traps "alias1" "(defn main [] (def v [4 5 6]) (def w v) (for [i 0 (.len v)] (.truncate w 1) (println (at v i))))")

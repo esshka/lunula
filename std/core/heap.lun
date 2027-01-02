@@ -110,6 +110,7 @@
 (var heap-end 0)
 (var free-lists 0)
 (defn wasm-alloc [n i64] -> Ptr
+  (when (or (< n 0) (> n 4294967295)) (eprint-raw "panic: out of memory\n") (raw/trap)) ; raw/grow sees only 32 bits of a size
   (when (= heap-top 0)
     (set! free-lists (as i64 (raw/heap-base)))
     (raw/fill (raw/heap-base) 0 512)

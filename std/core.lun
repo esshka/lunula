@@ -63,7 +63,7 @@
 (extern lunula_write [i32 Ptr i64])      ; wasm import, only when a program prints
 
 (defn mem-alloc [n i64] -> Ptr
-  (when (or (< n 0) (> n 1152921504606846976)) (panic "allocation size out of range"))
+  (when (or (< n 0) (> n 144115188075855872)) (panic "allocation size out of range"))
   (if-target wasm32 (wasm-alloc n)
     (do (def p (malloc n))
         (when (= p (raw/null)) (panic "out of memory"))

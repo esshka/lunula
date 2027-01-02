@@ -213,7 +213,7 @@
      (def t (+ (.c f) c))
      (def j (f-idx f))
      (def safe
-       (cond ((> c 0) (or (<= t 0) (< (f-hi f) OINF) (below-some j t 1)))
+       (cond ((> c 0) (or (<= t 0) (not (overflows O-ADD (sure-hi f) c)) (below-some j t 1)))
              (else (or (>= t 0) (> (f-lo f) (- OINF)) (below-some (bit-xor j 1) (- t) 0)))))
      (if (and safe (< t OMAX) (> t (- OMAX)))
          (Form :v (.v f) :s (.s f) :c t :lo 0 :hi 0)

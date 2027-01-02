@@ -152,6 +152,19 @@ It tracks sums and differences of two variables, through branches and loops, and
 arithmetic did not overflow. It does not track elements of a container. When it
 cannot see something, test it: `(when (> d 0) (safe-div n d))`.
 
+**An index with a sum.** `(< (+ i 1) (.len a))` proves `(at a (+ i 1))` only if `i + 1` cannot wrap: after the largest `i64` comes the
+smallest one, which is less than each length. No container is longer than 2^57, so it is sufficient that `i` is at most a length. A loop from 0 knows that:
+
+```lisp
+(defn pairs [a (Vec i64)] -> i64
+  (var i 0) (var t 0)
+  (while (< (+ i 1) (.len a)) (+= t (* (at a i) (at a (+ i 1)))) (inc! i))
+  t)
+```
+
+For a parameter `i`, test it first: `(and (>= i 0) (< i (.len a)) (< (+ i 1) (.len a)))`. The prover does not use the limit for a container type
+whose values the program reaches by an address (`as`, `raw/...`) or shares with C code, alone or inside another type, because such a length can be wrong.
+
 **Fields.** Facts about `p.n`, `p.inner.n` and `(.len p.items)` work as for locals, if `p` is a local or a parameter:
 
 ```lisp
@@ -624,6 +637,7 @@ does nothing. With neither, `main` runs again after each change.
   message says so. New code always uses new versions.
 - Changing the fields of a struct or enum restarts the program and loses its state, because existing
   objects have the old layout. So does the first `as` or `raw/load` that makes such a type from a `Ptr`: from then on, its values can be null.
+  And so does the first address or C function that can change the length of a type of container.
 - A crash stops the program; it starts again after the next save.
 - Old versions stay loaded, all values are counted, and `become` does not release what it passes on, so use it for
   development. It needs a system with `dlopen`, and does not apply to wasm32.
