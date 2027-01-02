@@ -51,7 +51,11 @@
 
 (defn sp [name str, id i64] (.put g-special name id))
 (defn on-target [s str] -> bool                            ; native system names
-  (or (= s g-target) (and (= g-target "native") (or (= s "darwin") (= s "linux") (= s "windows")) (str/starts-with g-host s))))
+  (or (= s g-target)
+      (and (= g-target "native")
+           (or (and (= s "accelerated") (cpu-target))
+               (and (= s "x86_64") (str/contains g-host "x86_64"))
+               (and (or (= s "darwin") (= s "linux") (= s "windows")) (str/starts-with g-host s))))))
 (defn check-init []
   (sp "do" X-DO) (sp "let" X-LET) (sp "if" X-IF) (sp "while" X-WHILE) (sp "for" X-FOR) (sp "loop" X-LOOP)
   (sp "break" X-BREAK) (sp "continue" X-CONT) (sp "return" X-RET) (sp "become" X-BECOME) (sp "set!" X-SET)
@@ -70,6 +74,7 @@
   (sp "raw/copy" X-RAW) (sp "raw/fill" X-RAW) (sp "raw/sqrt" X-RAW) (sp "raw/floor" X-RAW) (sp "raw/ceil" X-RAW)
   (sp "raw/abs" X-RAW) (sp "raw/trunc" X-RAW) (sp "raw/ctz" X-RAW) (sp "raw/f64-bits" X-RAW) (sp "raw/bits-f64" X-RAW)
   (sp "raw/switch" X-RAW) (sp "raw/argc" X-RAW) (sp "raw/argv" X-RAW) (sp "raw/heap-base" X-RAW) (sp "raw/grow" X-RAW) (sp "raw/trap" X-RAW)
+  (sp "raw/cpuid" X-RAW) (sp "raw/sha256-block" X-RAW) (sp "raw/crc32c" X-RAW) (sp "raw/json-scan" X-RAW) (sp "raw/base64" X-RAW)
   (sp "raw/callback" X-RAW) (sp "raw/frame" X-RAW) (sp "raw/calls" X-RAW))
 
 (defn need-args [e Sexp, lo i64, hi i64] -> bool
@@ -636,6 +641,7 @@
      (set! (.y out) (cond ((= s "raw/store") 8) ((= s "raw/store8") 1) (else 4)))
      (.push k (check-val (kid e 1) TY-PTR)) (.push k (check-val (kid e 2) TY-I64))
      (.push k (if (= s "raw/store") (check (kid e 3) -1) (check-val (kid e 3) TY-I64)))) ; a value of type void stores nothing
+    ((or (= s "raw/cpuid") (= s "raw/sha256-block") (= s "raw/crc32c") (= s "raw/json-scan") (= s "raw/base64")) (return (check-cpu e s)))
     ((= s "raw/switch")
      (unless (need-args e 2 2) (return bad))
      (set! (.k out) N-SWITCH) (set! (.ty out) TY-VOID)

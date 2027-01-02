@@ -165,6 +165,7 @@ def acceptance():
         ('examples', lambda: examples(expected)),
         ('errors', lambda: run(sys.executable, 'tests/errors.py')),
         ('platform', lambda: platform_tests(audit)),
+        ('cpu', lambda: run(sys.executable, 'tests/cpu.py')),
         ('soundness', lambda: run(compiler, 'run', 'tests/soundness.lun', env=audit)),
         ('sockets', lambda: run(compiler, 'test', 'tests/sockets.lun')),
         ('net', lambda: run(sys.executable, 'tests/net.py')),

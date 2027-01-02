@@ -15,6 +15,10 @@
   (when (!= (ch) 34) (return false))
   (inc! p-i)
   (def n (.len p-src))
+  (if-target accelerated
+    (when (and (>= (- n p-i) 16) (cpu/simd?))
+      (+= p-i (raw/json-scan (raw/add (core/cstr p-src) p-i) (- n p-i))))
+    (do))
   (while (< p-i n)
     (def c (ch))
     (inc! p-i)

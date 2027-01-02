@@ -2,7 +2,7 @@
 ;; Keep the normal calling convention. Only the last step, binding imports, changes.
 
 (defn linux-helper [name str] -> bool
-  (or (= name "malloc") (= name "realloc") (= name "free") (= name "calloc") (= name "madvise")
+  (or (and (not g-x64) (= name "getauxval")) (= name "malloc") (= name "realloc") (= name "free") (= name "calloc") (= name "madvise")
       (= name "memmove") (= name "memset") (= name "strlen") (= name "getenv") (= name "getentropy")
       (= name "getpagesize") (= name "write") (= name "exit")))
 
@@ -28,7 +28,7 @@
         (when (= (.op i) M-ADR) (set! (at data (.n i)) true))
         (when (= (.op i) M-EXT)
           (def x (at g-exts (.n i)))
-          (when (or (>= (.a i) 0) (not (.std x)) (not (linux-helper (.name x)))) (return order))))))
+          (when (or (>= (.a i) 0) (not (.std x)) (not (or (cpu-ext x) (linux-helper (.name x))))) (return order))))))
   (set! linux-live data)
   live)
 
@@ -78,7 +78,7 @@
   (for [s 0 (.len m-syms)]
     (def y (at m-syms s))
     (when (and (= (.kind y) Y-IMP) (not (linux-helper (.name y)))) (return (elf false))))
-  (def env (if (>= (sym-find "c getenv") 0) (sym-add "envp" "envp" Y-RW) -1))
+  (def env (if (or (>= (sym-find "c getenv") 0) (>= (sym-find "c getauxval") 0)) (sym-add "envp" "envp" Y-RW) -1))
   (when (>= env 0) (put-word env 0))
   (while (< (.len linux-live) (.len m-syms)) (.push linux-live false))
   (when (>= env 0) (set! (at linux-live env) true) (.push g-start -1))

@@ -43,7 +43,15 @@ jobs:
         id: bootstrap
         run: python tests/windows.py bootstrap
       - name: Run native Windows tests and check the extracted archive
-        run: python tests/windows.py acceptance
+        shell: pwsh
+        run: |
+          # Check the generated feature probe against the runner's CPUID, including SHA.
+          $env:TEST_CPU_ECX = [System.Runtime.Intrinsics.X86.X86Base]::CpuId(1, 0).Item3
+          $env:TEST_CPU_EBX = 0
+          if ([System.Runtime.Intrinsics.X86.X86Base]::CpuId(0, 0).Item1 -ge 7) {
+            $env:TEST_CPU_EBX = [System.Runtime.Intrinsics.X86.X86Base]::CpuId(7, 0).Item2
+          }
+          python tests/windows.py acceptance
       - name: Measure native Windows programs
         if: "!cancelled() && steps.bootstrap.outcome == 'success'"
         run: python tests/windows.py bench

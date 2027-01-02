@@ -89,6 +89,16 @@
     (a-cmpi 2 0) (arm-back NE next) (a-ret)))
 
 (defn arm-env [env i64]
+  (when (arm-import "getauxval")                           ; the kernel puts key/value pairs after envp
+    (a-addr 1 env) (a-mem true 1 1 0 8 15)
+    (def skip (.len ac))
+    (a-mem true 2 1 0 8 15) (a-addi 1 1 8) (a-cmpi 2 0) (arm-back NE skip)
+    (def pair (.len ac))
+    (a-mem true 2 1 0 8 15) (a-addi 1 1 16)
+    (a-cmpi 2 0) (def absent (arm-fwd EQ))
+    (a3 SUBS ZR 2 0) (arm-back NE pair)
+    (a-mem true 0 1 -8 8 15) (a-ret)
+    (arm-here absent) (a-int 0 0) (a-ret))
   (when (arm-import "getenv")
     (a-addr 1 env) (a-mem true 1 1 0 8 15)
     (def next (.len ac))

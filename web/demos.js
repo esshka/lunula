@@ -83,6 +83,6 @@ export const demos = [
 
 // Milliseconds for Lunula and for Rust, and Lunula / Rust, from the table in README.md.
 export const speed = {
-  closures: [72, 77, 0.94], fib: [240, 326, 0.74], hashmap: [133, 173, 0.77], letters: [202, 266, 0.76], mandelbrot: [18, 64, 0.28], matmul: [11, 13, 0.84], nbody: [137, 141, 0.97],
-  quicksort: [279, 374, 0.74], sieve: [126, 184, 0.68], strings: [85, 256, 0.33], tailcall: [4, 9, 0.39], trees: [68, 95, 0.71], words: [45, 56, 0.82],
+  base64: [12, 16, 0.75], closures: [72, 77, 0.94], crc32c: [10, 81, 0.13], fib: [240, 326, 0.74], hashmap: [133, 173, 0.77], json: [55, 23, 2.34], letters: [202, 266, 0.76], mandelbrot: [18, 64, 0.28], matmul: [11, 13, 0.84], nbody: [137, 141, 0.97],
+  quicksort: [279, 374, 0.74], sha256: [6, 42, 0.15], sieve: [126, 184, 0.68], strings: [85, 256, 0.33], tailcall: [4, 9, 0.39], trees: [68, 95, 0.71], words: [45, 56, 0.82],
 };

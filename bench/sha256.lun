@@ -1,0 +1,9 @@
+(defn main []
+  (def data (Bytes/zeroed 65537))
+  (for [i 0 (.len data)] (set! (at data i) (bit-and (* i 37) 255)))
+  (var sum 0)
+  (for [i 0 128]
+    (set! (at data i) (bit-and i 255))
+    (def digest (crypto/sha256-bytes data))
+    (for [j 0 (.len digest)] (+= sum (at digest j))))
+  (println sum))

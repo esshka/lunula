@@ -138,6 +138,8 @@
 ;; --- vectors: the operations of vops.lun ------------------------------------------------------------
 
 (defn a-size [w i64] -> i64 (<< (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 2) (else 3)) 22)) ; the field for the width of a lane
+(def SHA256H 0x5E004000) (def SHA256H2 0x5E005000) (def SHA256SU0 0x5E282800) (def SHA256SU1 0x5E006000)
+(def CRC32CX 0x9AC05C00) (def CRC32CB 0x1AC05000)
 (def V-MOVE 0x4EA01C00)
 (defn a-vmov [d i64, a i64] (when (!= d a) (a3 V-MOVE d a a)))
 

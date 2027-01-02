@@ -1,0 +1,13 @@
+(defn main []
+  (def data (Bytes/zeroed 65537))
+  (for [i 0 (.len data)] (set! (at data i) (bit-and (* i 37) 255)))
+  (var sum 0)
+  (for [i 0 256]
+    (set! (at data i) (bit-and i 255))
+    (def text (enc/base64-encode data))
+    (match (enc/base64-decode text)
+      ((Some decoded)
+       (unless (and (< i (.len text)) (< i (.len decoded))) (panic "short output"))
+       (+= sum (+ (at text i) (at decoded i) (.len decoded))))
+      (None (panic "base64 round trip"))))
+  (println sum))

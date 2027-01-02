@@ -150,7 +150,7 @@
     (if by-reg (x-indirect true 11) (x-jump (.n i)))
     (return))
   (cond (by-reg (x-indirect false 11))
-        (ext (x-call (imp-sym (.name (at g-exts (.n i))))))
+        (ext (x-call (ext-sym (at g-exts (.n i)))))
         (libc (x-call (imp-sym (if (= op M-COPY) "memmove" "memset"))))
         (else (x-call (.n i))))
   (if (or ext libc)

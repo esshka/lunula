@@ -78,9 +78,11 @@ tabs($('tabs'), $('bench'), demos, d => {
 });
 
 // 02
+const maxRatio = Math.max(1, ...Object.values(speed).map(row => row[2]));
+$('rows').style.setProperty('--rust-time', `${100 / maxRatio}%`);
 $('rows').append(...Object.entries(speed).sort((a, b) => a[1][2] - b[1][2]).map(([name, [ours, rust, ratio]]) => {
   const bar = make('i', {});
-  bar.style.width = `${100 * ratio}%`;
+  bar.style.width = `${100 * ratio / maxRatio}%`;
   return make('tr', {}, make('th', { scope: 'row', textContent: name }), make('td', { className: 'bar' }, make('span', {}, bar)),
     ...[`${(1 / ratio).toFixed(1)}×`, `${ours} ms`, `${rust} ms`].map(textContent => make('td', { textContent })));
 }));

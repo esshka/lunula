@@ -31,7 +31,7 @@
       <div class="line view" role="tabpanel"><pre tabindex="0"><b>$</b> <span class="cmd"></span></pre><button id="copy">Copy</button></div>
     </div>
     <dl id="numbers">
-      <div><dt>13 of 13</dt><dd>small programs need less CPU time than their Rust twins. <a href="#speed">See each one</a></dd></div>
+      <div><dt>16 of 17</dt><dd>programs used less CPU time than their Rust twins on an M1 Max. In the four library benchmarks, Lunula uses available CPU extensions and Rust uses portable code. <a href="#speed">See each one</a></dd></div>
       <div><dt><span id="proved-count"></span> of <span id="proved-all"></span></dt><dd>index and zero checks in these programs are proved, so the finished programs have none</dd></div>
       <div><dt><span id="megabytes"></span> MB</dt><dd>of WebAssembly is the full compiler with its library. It runs in this page</dd></div>
       <div><dt><span id="hello"></span> bytes</dt><dd>of WebAssembly is a program that prints &ldquo;Hello!&rdquo;</dd></div>
@@ -92,7 +92,7 @@
         <h2>Next to Rust</h2>
       </div>
       <div>
-        <p class="lead">Thirteen small programs and their Rust twins do the same work and print the same text.</p>
+        <p class="lead">Seventeen small programs and their Rust twins do the same work and print the same text.</p>
         <p class="hint">The line is Rust. A shorter bar is a faster Lunula program.</p>
       </div>
     </div>
@@ -100,7 +100,7 @@
         <thead><tr><th scope="col">Program</th><th scope="col">CPU time compared with Rust</th><th scope="col">Speed</th><th scope="col">Lunula</th><th scope="col">Rust</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
-      <p class="note">Apple M1 Max, one core, rustc 1.101 with opt-level 3. These programs are small, and a large program can give a different result. The default map of Rust also protects against keys that an attacker selects, and so does ours. Run <code>make bench-rust</code> to repeat the test.</p>
+      <p class="note">Apple M1 Max, one core, rustc 1.101 with opt-level 3. The Rust library benchmarks use portable code. Lunula uses the CPU instructions available on this machine. These programs are small, and a large program can give a different result. The default map of Rust also protects against keys that an attacker selects, and so does ours. Run <code>make bench-rust</code> to repeat the test.</p>
     </div>
   </section>
 

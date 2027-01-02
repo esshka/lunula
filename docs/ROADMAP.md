@@ -66,7 +66,7 @@ This works on ARM64 for macOS and Linux and on x86-64 for Linux and Windows. [Ar
 | 6 | Registers and optimizations | done; [Architecture](ARCHITECTURE.md#the-optimizer) lists the passes |
 | 7 | Default for all native builds on ARM64, and test groups that compare both generators on random programs | done |
 | 8 | Linux: ELF files | done for ARM64 and x86-64 |
-| 9 | More speed, measured with `make bench-rust` | done on Apple silicon: no program takes more time than its Rust twin |
+| 9 | More speed, measured with `make bench-rust` | the original 13 programs beat their Rust twins on Apple silicon. Of the four new library programs, JSON takes longer |
 | 10 | Remove LLVM: `llvm.lun`, `--emit-ir`, `emit-llvm`, `CC` | open: the word `clang` is only in `boot/` and `tests/`, and the README lists no tool that a user needs |
 
 **Next for speed:** no count for a value that is stored and then still used in the same function, values that live in two registers
@@ -130,7 +130,7 @@ These need a decision before they get a place above:
 - **Threads.** Capabilities and ownership can make them safe, but the output buffer, `var` globals and the wasm allocator are
   single-threaded now.
 - **Windows.** The language server still uses POSIX processes. File descriptors in `os/poll` need Windows support alongside sockets.
-- **SIMD.** Hashing, base64 and the map are portable code. Measure first.
+- **SIMD.** SHA-256, CRC-32C, Base64 encoding and JSON string scans use CPU instructions where available. Measure Base64 decoding and the map before adding more.
 - **Value structs.** A `Vec` of structs holds addresses, so a loop over it reads memory twice. With the structs inside the `Vec`,
   the Rust twin of `bench/nbody.lun` takes 136 ms, not 387 ms, and a drop of the `Vec` frees them too. But a value is copied
   when it is assigned, so the language gets two kinds of struct. Decide together with the rules in [Memory](LANGUAGE.md#memory).
