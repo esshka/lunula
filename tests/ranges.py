@@ -116,6 +116,22 @@ def checked(d):
         q = subprocess.run(['bin/lunula', 'run', '--checked-arith', f'{d}/c.lun'], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': backend})
         if q.stdout.split() != ['0', '1', '0', '0']: raise SystemExit(f'--checked-arith ({backend}): {q.stdout} {q.stderr}')
 
+DEAD = """(defn f [c i64, e i64] -> i64
+  (var n 0)
+  (when (and (>= c 9) (<= c 3)) (var j 0) (while (< j e) (when (or (= c 1) (= c 2) (= c 3)) (+= n j)) (inc! j)))
+  (when (and (>= c 20) (< c 20)) (for [i 0 e] (for [k 0 i] (when (and (>= c 5) (<= c 8)) (println k)))))
+  (if (and (>= c 5) (<= c 25)) (if (or (< c 5) (> c 25)) (while (< n e) (inc! n)) (+= n 100)) (when (or (= c 1) (= c 2)) (+= n 7)))
+  (when (or (= c 30) (= c 31) (= c 32)) (+= n 1000))
+  n)
+(defn main [] (def g f) (each [c [0 1 2 3 5 25 26 30 32 33]] (print (g c 4) " ")))
+"""
+def dead_loops(d):
+    """joined tests leave loops that nothing goes to; the tests after them still become one"""
+    open(f'{d}/d.lun', 'w').write(DEAD)
+    for backend in (['own'] if OWN else []) + ['llvm']:
+        q = subprocess.run(['bin/lunula', 'run', f'{d}/d.lun'], capture_output=True, text=True, env={**os.environ, 'LUNULA_BACKEND': backend, 'LUNULA_CHECK': '1'})
+        if q.stdout.split() != '0 7 7 0 100 100 0 1000 1000 0'.split(): raise SystemExit(f'loops that nothing goes to ({backend}): {q.stdout} {q.stderr}')
+
 def long_chain(d):
     """600 numbers that cannot become one test: the search must not take much longer than for two values in turn, which have no search"""
     def cost(names):                                       # processor time, so other programs on the computer do not count
@@ -150,7 +166,7 @@ def main():
     print(f'ranges: {N} programs, seed {SEED}', flush=True)
     with tempfile.TemporaryDirectory() as d:
         if OWN: shapes(d); long_chain(d)
-        checked(d)
+        checked(d); dead_loops(d)
         for i in range(N):
             src, want = program(i); open(f'{d}/p.lun', 'w').write(src)
             for target in (['own'] if OWN else []) + ['llvm', 'wasm']:

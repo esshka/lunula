@@ -282,6 +282,43 @@
   (var k 0)
   (while (= (.op (at code k)) M-PHI) (when (= (.d (at code k)) jt-x) (return false)) (inc! k))
   true)
+
+;; Only the blocks around a group change, so their lists are corrected here: a walk through the function for each group takes too long.
+(defn unlink [f MFn, b i64, to i64, dead (Vec i64)]        ; block b does not go to `to` any more; dead gets the blocks that nobody goes to now
+  (when (< (num-of to) 0) (return))
+  (def ps (at lo-pre to)) (def left (no-ints))
+  (var entered (or (= to (at lo-seq 0)) (not (is-loop-head to)))) ; does a way from outside the loop stay?
+  (for [k 0 (.len ps)]
+    (def p (at ps k))
+    (when (!= p b) (.push left p) (unless (or entered (in-loop (at lp-of to) p)) (set! entered true))))
+  (set! (at lo-pre to) left)
+  (when (or (= (.len left) 0) (not entered)) (set! (at lo-num to) -1) (.push dead to) (return))
+  (def code (.code (bk f to)))
+  (var k 0)
+  (while (= (.op (at code k)) M-PHI)
+    (def as (.args (at code k))) (def keep (no-ints))
+    (for [j 0 (/ (.len as) 2)] (when (!= (at as (* j 2)) b) (.push keep (at as (* j 2))) (.push keep (at as (+ (* j 2) 1)))))
+    (set! (.args (at code k)) keep)
+    (inc! k)))
+(defn link-next [f MFn, b i64]                             ; the lists of the blocks after b
+  (def next (no-ints))
+  (next-blocks (block-end (bk f b)) next)
+  (for [k 0 (.len next)]
+    (def t (at next k))
+    (when (= t (.len lo-pre)) (.push lo-pre (no-ints)) (.push lo-num (num-of b)) (link-next f t)) ; the block that join-group made
+    (unless (has-i (at lo-pre t) b) (.push (at lo-pre t) b))))
+(defn cut-group [f MFn, group (Vec i64), old (Vec i64)]    ; after join-group; old: where the first block went before
+  (def b (at group 0))
+  (def dead (no-ints)) (def next (no-ints))
+  (link-next f b)
+  (next-blocks (block-end (bk f b)) next)
+  (for [k 0 (.len old)] (unless (has-i next (at old k)) (unlink f b (at old k) dead)))
+  (var n 0)
+  (while (< n (.len dead))
+    (next-blocks (block-end (bk f (at dead n))) next)
+    (for [k 0 (.len next)] (unlink f (at dead n) (at next k) dead))
+    (inc! n)))
+
 (defn join-at [f MFn, b i64, late bool] -> bool            ; a group that starts with block b
   (def e (block-end (bk f b)))
   (unless (ends-in-test f e) (return false))
@@ -308,8 +345,10 @@
   (find-ways f group)
   (def ok (has-test late))
   (when ok
+    (def old (no-ints))
+    (next-blocks e old)
     (join-group f group late)
-    (drop-blocks f))
+    (cut-group f group old))
   ok)
 
 ;; --- choices in one block, after short branches became selections ------------------------------------------------------------------
@@ -351,10 +390,11 @@
     (def p (pre-of l))
     (.push jt-head (at lo-seq (at lp-head l))) (.push jt-pre (if (and (>= p 0) (= (.op (block-end (bk f p))) M-JMP)) p -1)))
   (def seq (copy-i lo-seq))
-  (var any false)
+  (var any false) (var joined false)
   (for [k 0 (.len seq)]
     (def b (at seq k))
     (when (and (>= (num-of b) 0) (not (.cold (bk f b))))
-      (when (join-at f b late) (set! any true))
+      (when (join-at f b late) (set! joined true))
       (when (and late (join-picks f b)) (set! any true))))
-  any)
+  (when joined (drop-blocks f))
+  (or any joined))
